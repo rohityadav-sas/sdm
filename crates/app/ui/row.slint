@@ -1,24 +1,24 @@
 import { Theme } from "theme.slint";
-import { DownloadItem } from "types.slint";
+import { DownloadItem, Status } from "types.slint";
 import { IconButton, ProgressBar, FileTile } from "components.slint";
 
 /// One row of the downloads list (a libadwaita-style list row).
 export component DownloadRow inherits Rectangle {
     in property <DownloadItem> item;
     in property <bool> first: false;
+    /// Pause, resume, start now or try again, depending on the status.
     callback toggle();
-    callback retry();
     callback open-folder();
     callback copy-link();
     callback remove();
     callback open-file();
 
     height: 76px;
-    property <bool> downloading: item.status == "downloading";
-    property <bool> paused: item.status == "paused";
-    property <bool> done: item.status == "done";
-    property <bool> failed: item.status == "error";
-    property <bool> queued: item.status == "queued";
+    property <bool> downloading: item.status == Status.downloading;
+    property <bool> paused: item.status == Status.paused;
+    property <bool> done: item.status == Status.done;
+    property <bool> failed: item.status == Status.error;
+    property <bool> queued: item.status == Status.queued;
     property <bool> hot: ta.has-hover || act.has-hover || b-main.hovered || b-folder.hovered || b-copy.hovered || b-del.hovered;
     property <color> tone: done ? Theme.success : paused ? Theme.warning : failed ? Theme.error : Theme.accent;
     property <string> amount: item.total == "" ? item.downloaded : item.downloaded + " of " + item.total;
@@ -67,7 +67,7 @@ export component DownloadRow inherits Rectangle {
                     tone: root.tone;
                     y: (parent.height - self.height) / 2;
                 }
-                Text { text: Math.round(item.progress * 100) + "%"; color: Theme.dim; font-size: 12px; width: 34px; horizontal-alignment: right; vertical-alignment: center; }
+                Text { text: item.percent; color: Theme.dim; font-size: 12px; width: 54px; horizontal-alignment: right; vertical-alignment: center; }
             }
             Text { text: root.subtitle; color: root.failed ? Theme.error : Theme.dim; font-size: 13px; overflow: elide; }
         }
@@ -82,23 +82,22 @@ export component DownloadRow inherits Rectangle {
                     alignment: center;
                     b-main := IconButton {
                         icon: root.downloading ? @image-url("icons/pause.svg") : root.failed ? @image-url("icons/retry.svg") : @image-url("icons/play.svg");
-                        tip: root.downloading ? "Pause" : root.failed ? "Try again" : root.queued ? "Start now" : "Resume";
                         opacity: root.done ? 0.0 : 1.0;
                         enabled: !root.done;
-                        clicked => { if (root.failed) { root.retry(); } else { root.toggle(); } }
+                        clicked => { root.toggle(); }
                     }
                 }
                 VerticalLayout {
                     alignment: center;
-                    b-folder := IconButton { icon: @image-url("icons/folder.svg"); tip: "Show in folder"; clicked => { root.open-folder(); } }
+                    b-folder := IconButton { icon: @image-url("icons/folder.svg"); tip: "Show in Folder"; clicked => { root.open-folder(); } }
                 }
                 VerticalLayout {
                     alignment: center;
-                    b-copy := IconButton { icon: @image-url("icons/copy.svg"); tip: "Copy link"; clicked => { root.copy-link(); } }
+                    b-copy := IconButton { icon: @image-url("icons/copy.svg"); tip: "Copy Link"; clicked => { root.copy-link(); } }
                 }
                 VerticalLayout {
                     alignment: center;
-                    b-del := IconButton { icon: @image-url("icons/trash.svg"); tip: "Remove from list"; tip-end: true; hover-tint: Theme.error; clicked => { root.remove(); } }
+                    b-del := IconButton { icon: @image-url("icons/trash.svg"); hover-tint: Theme.error; clicked => { root.remove(); } }
                 }
             }
         }

@@ -2,34 +2,45 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+/// Start a helper program without waiting for it, but reap it once it exits
+/// (otherwise every call would leave a zombie process behind).
+fn spawn(mut c: Command) {
+    c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    if let Ok(mut child) = c.spawn() {
+        std::thread::spawn(move || child.wait());
+    }
+}
+
 pub fn open(path: &Path) {
-    #[cfg(target_os = "linux")]
-    let mut c = Command::new("xdg-open");
-    #[cfg(target_os = "macos")]
-    let mut c = Command::new("open");
-    #[cfg(target_os = "windows")]
-    let mut c = Command::new("explorer");
-    c.arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    let _ = c.spawn();
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(windows) {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    let mut c = Command::new(program);
+    c.arg(path);
+    spawn(c);
+}
+
+fn escape_markup(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn escape_applescript(s: &str) -> String {
+    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"").replace('\r', " ").replace('\n', " ");
+    format!("\"{escaped}\"")
 }
 
 pub fn notify(title: &str, body: &str) {
-    #[cfg(target_os = "linux")]
-    {
-        let _ = Command::new("notify-send")
-            .args(["--app-name=SDM", "--icon=folder-download", title, body])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let script = format!("display notification {:?} with title {:?}", body, title);
-        let _ = Command::new("osascript").args(["-e", &script]).spawn();
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = (title, body);
+    if cfg!(target_os = "macos") {
+        let mut c = Command::new("osascript");
+        c.args(["-e", &format!("display notification {} with title {}", escape_applescript(body), escape_applescript(title))]);
+        spawn(c);
+    } else if cfg!(all(unix, not(target_os = "macos"))) {
+        let mut c = Command::new("notify-send");
+        c.args(["--app-name=SDM", "--icon=sdm", "--", &escape_markup(title), &escape_markup(body)]);
+        spawn(c);
     }
 }

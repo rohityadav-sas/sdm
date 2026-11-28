@@ -4,13 +4,14 @@ const assert = require('node:assert/strict');
 
 // ---- a tiny fake of the Chrome (callback style) extension API --------------
 function makeChrome(opts = {}) {
-  const calls = { native: [], cancel: [], erase: [], cookies: [] };
+  const calls = { events: [], native: [], pause: [], resume: [], cancel: [], erase: [], cookies: [] };
   const store = Object.assign({}, opts.storage || {});
   const chrome = {
     runtime: {
       id: 'test-id',
       lastError: null,
       sendNativeMessage(host, msg, cb) {
+        calls.events.push('native');
         calls.native.push({ host, msg });
         setImmediate(() => {
           if (opts.nativeError) { chrome.runtime.lastError = { message: opts.nativeError }; cb(undefined); chrome.runtime.lastError = null; }
@@ -24,8 +25,11 @@ function makeChrome(opts = {}) {
     } },
     cookies: { getAll(q, cb) { calls.cookies.push(q); cb(opts.cookies || []); } },
     downloads: {
-      cancel(id, cb) { calls.cancel.push(id); cb(); },
-      erase(q, cb) { calls.erase.push(q); cb([q.id]); },
+      pause(id, cb) { calls.events.push('pause'); calls.pause.push(id); cb(); },
+      resume(id, cb) { calls.events.push('resume'); calls.resume.push(id); cb(); },
+      cancel(id, cb) { calls.events.push('cancel'); calls.cancel.push(id); cb(); },
+      search(q, cb) { cb([{ id: q.id, danger: opts.danger || 'safe' }]); },
+      erase(q, cb) { calls.events.push('erase'); calls.erase.push(q); cb([q.id]); },
     },
   };
   return { chrome, calls, store };
@@ -41,9 +45,9 @@ function load(opts) {
   return Object.assign({ V }, env);
 }
 
-test('hands an http download to SDM, then cancels and erases the browser download', async () => {
-  const { V, calls } = load({ cookies: [{ name: 'sid', value: 'abc' }, { name: 'x', value: '1' }] });
-  const ok = await V.captureDownload({ id: 7, url: 'https://example.com/file.zip', referrer: 'https://example.com/page', filename: '/home/u/Downloads/file.zip', fileSize: 5000000, mime: 'application/zip' });
+test('hands an http download to SDM, cancels, and erases the browser entry', async () => {
+  const { V, calls, store } = load({ cookies: [{ name: 'sid', value: 'abc' }, { name: 'x', value: '1' }] });
+  const ok = await V.captureDownload({ id: 7, url: 'https://example.com/file.zip', referrer: 'https://example.com/page', filename: '/home/u/Downloads/file.zip', fileSize: 5000000, mime: 'application/zip' }, { eraseDelayMs: 0 });
   assert.equal(ok, true);
   assert.equal(calls.native.length, 1);
   const m = calls.native[0];
@@ -54,14 +58,20 @@ test('hands an http download to SDM, then cancels and erases the browser downloa
   assert.equal(m.msg.headers.Referer, 'https://example.com/page');
   assert.equal(m.msg.headers['User-Agent'], 'TestAgent/1.0');
   assert.equal(m.msg.filename, 'file.zip');
+  assert.deepEqual(calls.pause, [7]);
+  assert.deepEqual(calls.resume, []);
   assert.deepEqual(calls.cancel, [7]);
   assert.deepEqual(calls.erase, [{ id: 7 }]);
+  assert.deepEqual(calls.events, ['pause', 'native', 'cancel', 'erase']);
+  assert.equal(store.lastStatus.ok, true);
 });
 
 test('never cancels the browser download when SDM is unreachable', async () => {
   const { V, calls, store } = load({ nativeError: 'Specified native messaging host not found.' });
   const ok = await V.captureDownload({ id: 1, url: 'https://example.com/a.iso' });
   assert.equal(ok, false);
+  assert.deepEqual(calls.pause, [1]);
+  assert.deepEqual(calls.resume, [1]);
   assert.deepEqual(calls.cancel, []);
   assert.deepEqual(calls.erase, []);
   assert.equal(store.lastStatus.ok, false);
@@ -71,6 +81,8 @@ test('never cancels the browser download when SDM is unreachable', async () => {
 test('never cancels when SDM answers with an error', async () => {
   const { V, calls, store } = load({ reply: { ok: false, error: 'Not a web link' } });
   assert.equal(await V.captureDownload({ id: 2, url: 'https://example.com/a.iso' }), false);
+  assert.deepEqual(calls.pause, [2]);
+  assert.deepEqual(calls.resume, [2]);
   assert.deepEqual(calls.cancel, []);
   assert.equal(store.lastStatus.error, 'Not a web link');
 });
@@ -89,12 +101,19 @@ test('does nothing while capture is switched off', async () => {
   assert.equal(calls.native.length, 0);
 });
 
+test('leaves incognito downloads in the browser', async () => {
+  const { V, calls } = load();
+  assert.equal(await V.captureDownload({ id: 10, url: 'https://example.com/private.zip', incognito: true }), false);
+  assert.equal(calls.native.length, 0);
+  assert.equal(calls.pause.length, 0);
+});
+
 test('skips files below the minimum size, but not unknown sizes', async () => {
   const { V, calls } = load({ storage: { minSizeMB: 10 } });
   assert.equal(await V.captureDownload({ id: 5, url: 'https://example.com/small.zip', fileSize: 2 * 1048576 }), false);
   assert.equal(calls.native.length, 0);
-  assert.equal(await V.captureDownload({ id: 6, url: 'https://example.com/unknown.zip', fileSize: -1 }), true);
-  assert.equal(await V.captureDownload({ id: 8, url: 'https://example.com/big.zip', fileSize: 50 * 1048576 }), true);
+  assert.equal(await V.captureDownload({ id: 6, url: 'https://example.com/unknown.zip', fileSize: -1 }, { eraseDelayMs: 0 }), true);
+  assert.equal(await V.captureDownload({ id: 8, url: 'https://example.com/big.zip', fileSize: 50 * 1048576 }, { eraseDelayMs: 0 }), true);
 });
 
 test('right-click "Download with SDM" sends the link with the page as referer', async () => {
@@ -120,12 +139,12 @@ test('Firefox-style promise API works too', async () => {
     runtime: { id: 'ff', sendNativeMessage: async (h, m) => { sent.push(m); return { ok: true, version: 'x' }; } },
     storage: { local: { get: async (d) => d, set: async () => {} } },
     cookies: { getAll: async () => [{ name: 'a', value: 'b' }] },
-    downloads: { cancel: async () => {}, erase: async () => [] },
+    downloads: { pause: async () => {}, resume: async () => {}, cancel: async () => {}, search: async () => [], erase: async () => [] },
   };
   delete global.chrome;
   delete require.cache[require.resolve('../common.js')];
   const V = require('../common.js');
-  assert.equal(await V.captureDownload({ id: 9, url: 'https://example.com/z.zip' }), true);
+  assert.equal(await V.captureDownload({ id: 9, url: 'https://example.com/z.zip' }, { eraseDelayMs: 0 }), true);
   assert.equal(sent[0].headers.Cookie, 'a=b');
   delete global.browser;
 });

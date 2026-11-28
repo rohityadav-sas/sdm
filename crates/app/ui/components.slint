@@ -1,60 +1,26 @@
 import { Theme } from "theme.slint";
+import { FileKind } from "types.slint";
 
 export global Icons {
-    public pure function for-kind(kind: string) -> image {
-        if (kind == "archive") { return @image-url("icons/archive.svg"); }
-        if (kind == "video") { return @image-url("icons/video.svg"); }
-        if (kind == "audio") { return @image-url("icons/music.svg"); }
-        if (kind == "image") { return @image-url("icons/image.svg"); }
-        if (kind == "doc") { return @image-url("icons/doc.svg"); }
-        if (kind == "app") { return @image-url("icons/package.svg"); }
+    public pure function for-kind(kind: FileKind) -> image {
+        if (kind == FileKind.archive) { return @image-url("icons/archive.svg"); }
+        if (kind == FileKind.video) { return @image-url("icons/video.svg"); }
+        if (kind == FileKind.audio) { return @image-url("icons/music.svg"); }
+        if (kind == FileKind.image) { return @image-url("icons/image.svg"); }
+        if (kind == FileKind.doc) { return @image-url("icons/doc.svg"); }
+        if (kind == FileKind.app) { return @image-url("icons/package.svg"); }
         return @image-url("icons/file.svg");
     }
 }
 
-/// Hover tooltip: place inside any hoverable element and feed it the hover state.
-export component TipArea inherits Rectangle {
-    in property <bool> hovering;
-    in property <string> text;
-    /// Anchor to the right edge instead of centering (for buttons near the window edge).
-    in property <bool> align-end: false;
-    property <bool> open: false;
-
-    Timer {
-        interval: 500ms;
-        running: root.hovering && root.text != "" && !root.open;
-        triggered => {
-            root.open = true;
-            pop.show();
-        }
-    }
-    changed hovering => {
-        if (!root.hovering) {
-            root.open = false;
-            pop.close();
-        }
-    }
-    pop := PopupWindow {
-        x: root.align-end ? root.width - self.width : (root.width - self.width) / 2;
-        y: root.height + 6px;
-        width: label.preferred-width + 20px;
-        height: 28px;
-        close-policy: no-auto-close;
-        Rectangle {
-            background: #2d2d2df2;
-            border-radius: 6px;
-            label := Text {
-                x: 10px;
-                width: parent.width - 20px;
-                height: parent.height;
-                text: root.text;
-                color: #ffffff;
-                font-size: 12px;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-        }
-    }
+/// Shared state for non-blocking GNOME-style tooltips rendered in `MainWindow`.
+export global TipState {
+    in-out property <string> text;
+    in-out property <length> anchor-x;
+    in-out property <length> anchor-y;
+    in-out property <length> anchor-w;
+    in-out property <length> anchor-h;
+    in-out property <bool> shown: false;
 }
 
 /// White rounded container (libadwaita "boxed list" / card).
@@ -78,7 +44,6 @@ export component IconButton inherits Rectangle {
     in property <length> icon-size: 16px;
     in property <bool> enabled: true;
     in property <string> tip;
-    in property <bool> tip-end: false;
     out property <bool> hovered: ta.has-hover;
     callback clicked();
 
@@ -95,10 +60,29 @@ export component IconButton inherits Rectangle {
         colorize: ta.has-hover ? root.hover-tint : root.tint;
         animate colorize { duration: 120ms; }
     }
-    TipArea { width: parent.width; height: parent.height; hovering: ta.has-hover; text: root.tip; align-end: root.tip-end; }
+    Timer {
+        interval: 450ms;
+        running: ta.has-hover && root.tip != "" && !TipState.shown;
+        triggered => {
+            TipState.text = root.tip;
+            TipState.anchor-x = root.absolute-position.x;
+            TipState.anchor-y = root.absolute-position.y;
+            TipState.anchor-w = root.width;
+            TipState.anchor-h = root.height;
+            TipState.shown = true;
+        }
+    }
+    changed hovered => {
+        if (!root.hovered && TipState.shown && TipState.anchor-x == root.absolute-position.x && TipState.anchor-y == root.absolute-position.y) {
+            TipState.shown = false;
+        }
+    }
     ta := TouchArea {
         enabled: root.enabled;
-        clicked => { root.clicked(); }
+        clicked => {
+            TipState.shown = false;
+            root.clicked();
+        }
     }
 }
 
@@ -107,17 +91,13 @@ export component Button inherits Rectangle {
     in property <string> text;
     in property <image> icon;
     in property <bool> suggested: false;
-    in property <bool> flat: false;
-    in property <string> tip;
     callback clicked();
 
     height: 34px;
     border-radius: 8px;
     background: root.suggested
         ? (ta.pressed ? Theme.accent.darker(0.25) : ta.has-hover ? Theme.accent.brighter(0.12) : Theme.accent)
-        : root.flat
-            ? (ta.pressed ? Theme.control-hover : ta.has-hover ? Theme.control : transparent)
-            : (ta.pressed || ta.has-hover ? Theme.control-hover : Theme.control);
+        : (ta.pressed || ta.has-hover ? Theme.control-hover : Theme.control);
     animate background { duration: 120ms; }
 
     HorizontalLayout {
@@ -131,7 +111,6 @@ export component Button inherits Rectangle {
         }
         if root.text != "" : Text { text: root.text; color: root.suggested ? Theme.accent-fg : Theme.fg; font-size: 14px; font-weight: 600; vertical-alignment: center; }
     }
-    TipArea { width: parent.width; height: parent.height; hovering: ta.has-hover; text: root.tip; }
     ta := TouchArea {
         clicked => { root.clicked(); }
     }
@@ -141,8 +120,11 @@ export component Entry inherits Rectangle {
     in-out property <string> text;
     in property <string> placeholder;
     in property <image> icon;
-    out property <bool> focused: input.has-focus;
     callback accepted(string);
+
+    public function focus-input() {
+        input.focus();
+    }
 
     height: 40px;
     border-radius: 8px;
@@ -185,7 +167,6 @@ export component Entry inherits Rectangle {
 
 export component Toggle inherits Rectangle {
     in-out property <bool> checked;
-    callback toggled(bool);
 
     width: 48px;
     height: 26px;
@@ -206,10 +187,7 @@ export component Toggle inherits Rectangle {
         animate x { duration: 180ms; easing: ease-out; }
     }
     TouchArea {
-        clicked => {
-            root.checked = !root.checked;
-            root.toggled(root.checked);
-        }
+        clicked => { root.checked = !root.checked; }
     }
 }
 
@@ -217,7 +195,6 @@ export component ConnSlider inherits Rectangle {
     in-out property <int> value: 8;
     in property <int> min: 1;
     in property <int> max: 32;
-    callback changed(int);
 
     height: 28px;
     property <float> frac: (root.value - root.min) / (root.max - root.min);
@@ -253,7 +230,6 @@ export component ConnSlider inherits Rectangle {
     ta := TouchArea {
         function set-from(x: length) {
             root.value = Math.round(root.min + Math.clamp((x - 10px) / (root.width - 20px), 0, 1) * (root.max - root.min));
-            root.changed(root.value);
         }
         pointer-event(e) => {
             if (e.kind == PointerEventKind.down) { self.set-from(self.mouse-x); }
@@ -285,13 +261,13 @@ export component ProgressBar inherits Rectangle {
 }
 
 export component FileTile inherits Rectangle {
-    in property <string> kind;
-    property <color> tone: kind == "archive" ? (Theme.dark ? #ffa348 : #e66100)
-        : kind == "video" ? (Theme.dark ? #dc8add : #813d9c)
-        : kind == "audio" ? (Theme.dark ? #8ff0a4 : #26a269)
-        : kind == "image" ? (Theme.dark ? #99c1f1 : #1c71d8)
-        : kind == "doc" ? (Theme.dark ? #c0bfbc : #5e5c64)
-        : kind == "app" ? (Theme.dark ? #ff7b63 : #c01c28)
+    in property <FileKind> kind;
+    property <color> tone: kind == FileKind.archive ? (Theme.dark ? #ffa348 : #e66100)
+        : kind == FileKind.video ? (Theme.dark ? #dc8add : #813d9c)
+        : kind == FileKind.audio ? (Theme.dark ? #8ff0a4 : #26a269)
+        : kind == FileKind.image ? (Theme.dark ? #99c1f1 : #1c71d8)
+        : kind == FileKind.doc ? (Theme.dark ? #c0bfbc : #5e5c64)
+        : kind == FileKind.app ? (Theme.dark ? #ff7b63 : #c01c28)
         : Theme.dim;
 
     width: 40px;
@@ -359,6 +335,55 @@ export component Segmented inherits Rectangle {
         Text { text: opt; color: root.current == i ? Theme.fg : Theme.dim; font-size: 13px; font-weight: root.current == i ? 600 : 400; horizontal-alignment: center; vertical-alignment: center; }
         TouchArea {
             clicked => { root.current = i; root.changed(i); }
+        }
+    }
+}
+
+/// A row in a popup menu.
+export component MenuItem inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    callback clicked();
+    height: 36px;
+    border-radius: 6px;
+    background: ta.has-hover ? Theme.hover : transparent;
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 10px;
+        VerticalLayout { alignment: center; Image { source: root.icon; colorize: Theme.fg; width: 16px; height: 16px; } }
+        Text { text: root.text; color: Theme.fg; font-size: 14px; vertical-alignment: center; }
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+/// An icon button that opens a menu of `MenuItem`s below it, aligned to its right edge.
+export component MenuButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> tip;
+    in property <int> items: 3;
+    width: 34px;
+    VerticalLayout {
+        alignment: center;
+        IconButton { icon: root.icon; tip: root.tip; clicked => { popup.show(); } }
+    }
+    popup := PopupWindow {
+        x: root.width - self.width;
+        y: 50px;
+        width: 220px;
+        height: root.items * 36px + 16px;
+        Rectangle {
+            background: Theme.card;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.border;
+            drop-shadow-blur: 16px;
+            drop-shadow-color: #00000050;
+            drop-shadow-offset-y: 4px;
+            VerticalLayout {
+                padding: 8px;
+                @children
+            }
         }
     }
 }

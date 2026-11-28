@@ -1,9 +1,20 @@
+export enum Status { queued, downloading, paused, done, error }
+
+export enum FileKind { archive, video, audio, image, doc, app, other }
+
+export enum UpdateState { idle, checking, available, updating, updated, failed }
+
+export enum ExtState { not-set-up, ready, connected }
+
+export enum ResizeDir { n, s, e, w, ne, nw, se, sw }
+
 export struct DownloadItem {
     id: int,
     name: string,
-    kind: string,
-    status: string,
+    kind: FileKind,
+    status: Status,
     progress: float,
+    percent: string,
     downloaded: string,
     total: string,
     speed: string,

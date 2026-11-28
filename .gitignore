@@ -16,3 +16,7 @@ dist/
 *.part
 *.part.json
 *.tmp
+
+# Context
+context.md
+generate-context.sh

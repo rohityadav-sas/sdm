@@ -1,63 +1,169 @@
+//! The download engine: no UI, no globals.
+//!
+//! `download()` probes the server, picks the target file, then runs either the
+//! multi-connection engine (`multi.rs`, whenever the server supports ranges and
+//! the size is known) or a plain stream (`single.rs`). Progress is published in
+//! a shared [`Stats`]; cancelling the token pauses (state is kept for resuming).
+
+mod error;
 mod limiter;
 mod multi;
 mod probe;
 mod single;
-mod types;
+mod state;
 
+pub use error::Error;
 pub use limiter::RateLimiter;
-pub use probe::{name_from_url, probe, probe_with, Probe};
-pub use reqwest::{Client, Url};
+pub use probe::name_from_url;
+pub use reqwest::header::HeaderMap;
+pub use reqwest::{Client, StatusCode, Url};
+pub use state::discard;
 pub use tokio_util::sync::CancellationToken;
-pub use types::{fmt_size, Info, Options, Outcome, Progress};
 
-use anyhow::Result;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use types::locate;
 
-/// Files smaller than this use a single connection.
-const MIN_MULTI_SIZE: u64 = 1 << 20;
+pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// HTTP/1.1 only on purpose: HTTP/2 multiplexes everything over one TCP
 /// connection, which defeats multi-connection downloading.
-pub fn client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+pub fn client() -> reqwest::Result<Client> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    Client::builder()
         .http1_only()
-        .user_agent("Mozilla/5.0 (X11; Linux x86_64) SDM/1.0")
-        .redirect(reqwest::redirect::Policy::limited(10))
+        .user_agent(format!("Mozilla/5.0 (compatible; SDM/{}; {})", env!("CARGO_PKG_VERSION"), std::env::consts::OS))
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30))
-        .tcp_nodelay(true)
         .pool_max_idle_per_host(32)
-        .build()?)
+        .build()
 }
 
-/// Download `url` into `dir`. Cancel `cancel` to pause (progress is saved and
-/// the next call resumes). Uses up to `opts.connections` (max 32) connections
-/// when the server supports ranges, otherwise falls back to one.
-pub async fn download(
-    client: &reqwest::Client,
-    url: &str,
-    dir: &Path,
-    opts: &Options,
-    cancel: &CancellationToken,
-    mut on_progress: impl FnMut(Progress),
-) -> Result<Outcome> {
+/// Where the file goes.
+#[derive(Clone, Debug)]
+pub enum Target {
+    /// Pick the name from the server (`name (1).ext` if taken; resumes a matching partial).
+    Dir(PathBuf),
+    /// This file (e.g. resuming a known path). If something else has taken the
+    /// name in the meantime, a numbered sibling is used instead of overwriting it.
+    File(PathBuf),
+}
+
+#[derive(Clone)]
+pub struct Request {
+    pub url: String,
+    pub target: Target,
+    /// Preferred name for `Target::Dir` (e.g. what the browser would have used).
+    pub filename: Option<String>,
+    /// 1..=32
+    pub connections: usize,
+    /// Extra request headers (cookies, referer, ...).
+    pub headers: HeaderMap,
+    /// Optional shared bandwidth limiter.
+    pub limiter: Option<Arc<RateLimiter>>,
+}
+
+impl Request {
+    pub fn new(url: impl Into<String>, target: Target) -> Self {
+        Self { url: url.into(), target, filename: None, connections: 8, headers: HeaderMap::new(), limiter: None }
+    }
+}
+
+/// Build a header map, silently skipping names or values HTTP doesn't allow.
+pub fn header_map<K: AsRef<str>, V: AsRef<str>>(pairs: impl IntoIterator<Item = (K, V)>) -> HeaderMap {
+    pairs
+        .into_iter()
+        .filter_map(|(k, v)| Some((k.as_ref().parse().ok()?, v.as_ref().parse().ok()?)))
+        .collect()
+}
+
+/// Known once the server has been probed.
+#[derive(Clone, Debug)]
+pub struct Info {
+    /// Final file path (already de-duplicated, e.g. "name (1).zip").
+    pub path: PathBuf,
+    pub filename: String,
+    pub total: Option<u64>,
+}
+
+/// Live progress, shared between the download and whoever displays it.
+#[derive(Default, Debug)]
+pub struct Stats {
+    downloaded: AtomicU64,
+    received: AtomicU64,
+    connections: AtomicUsize,
+    info: OnceLock<Info>,
+}
+
+impl Stats {
+    pub fn downloaded(&self) -> u64 {
+        self.downloaded.load(Relaxed)
+    }
+    /// Monotonic bytes received over the network during this run.
+    pub fn received(&self) -> u64 {
+        self.received.load(Relaxed)
+    }
+    /// Connections currently transferring.
+    pub fn connections(&self) -> usize {
+        self.connections.load(Relaxed)
+    }
+    pub fn info(&self) -> Option<&Info> {
+        self.info.get()
+    }
+    pub fn total(&self) -> Option<u64> {
+        self.info()?.total
+    }
+}
+
+/// Counts one active connection while alive.
+pub(crate) struct ConnGuard<'a>(&'a AtomicUsize);
+impl<'a> ConnGuard<'a> {
+    pub(crate) fn new(c: &'a AtomicUsize) -> Self {
+        c.fetch_add(1, Relaxed);
+        Self(c)
+    }
+}
+impl Drop for ConnGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
+
+#[derive(Debug)]
+pub enum Outcome {
+    Done(PathBuf),
+    Paused,
+}
+
+/// Download `req.url`. Cancel `cancel` to pause (progress is saved and the next
+/// call resumes). Any error leaves the partial data so a retry resumes too.
+pub async fn download(client: &Client, req: &Request, stats: &Arc<Stats>, cancel: &CancellationToken) -> Result<Outcome> {
+    let dir = match &req.target {
+        Target::Dir(d) => d.as_path(),
+        Target::File(f) => f.parent().unwrap_or(Path::new(".")),
+    };
     tokio::fs::create_dir_all(dir).await?;
     let p = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Ok(Outcome::Paused),
-        r = probe_with(client, url, &opts.headers) => r?,
+        r = probe::probe(client, &req.url, &req.headers) => r?,
     };
-    let paths = locate(dir, url, &p.filename);
-    if let Some(f) = &opts.on_info {
-        f(Info { path: paths.dest.clone(), filename: p.filename.clone(), total: p.total });
+    let name = match &req.target {
+        Target::Dir(_) => req.filename.as_deref().map(probe::sanitize).filter(|n| !n.is_empty()).unwrap_or_else(|| p.filename.clone()),
+        Target::File(f) => f.file_name().ok_or_else(|| std::io::Error::other("not a file path"))?.to_string_lossy().into_owned(),
+    };
+    let paths = state::claim(dir, &req.url, &name)?;
+    let filename = paths.dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let _ = stats.info.set(Info { path: paths.dest.clone(), filename, total: p.total });
+    // A plain 200 where ranges used to work is usually an expired link or a login
+    // page: keep the partial data. A changed file that still has ranges restarts.
+    let partial = paths.saved.as_ref().is_some_and(|m| m.segments.is_some()) && paths.part.exists();
+    if partial && !p.accepts_ranges {
+        return Err(Error::NoResume);
     }
-    let conns = opts.connections.clamp(1, 32);
-    let multi = conns > 1 && p.accepts_ranges && p.total.is_some_and(|t| t >= MIN_MULTI_SIZE);
-    if multi {
-        multi::run(client, url, &p, &paths, conns, opts, cancel, &mut on_progress).await
-    } else {
-        single::run(client, url, &p, &paths, opts, cancel, &mut on_progress).await
+    match (p.accepts_ranges, p.total) {
+        (true, Some(total)) => multi::run(client, req, p, total, &paths, stats, cancel).await,
+        _ => single::run(client, req, p, &paths, stats, cancel).await,
     }
 }

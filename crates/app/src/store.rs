@@ -1,11 +1,11 @@
-use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+//! Settings and download history as small JSON files in the data directory.
+//! Only the UI thread reads or writes them.
 
-static SAVE_LOCK: Mutex<()> = Mutex::new(());
+use serde::{Deserialize, Serialize};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(default)]
 pub struct Settings {
     pub download_folder: String,
     pub connections: i32,
@@ -55,12 +55,60 @@ pub struct Saved {
     pub connections: i32,
     pub finished: Option<u64>,
     /// Cookies / referer captured by the browser extension (needed to resume).
-    #[serde(default)]
     pub headers: Vec<(String, String)>,
 }
 
+fn tmp_path(path: &Path) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(".tmp");
+    PathBuf::from(s)
+}
+
+/// Create `dir` (and set `0700` on Unix so cookies and the IPC socket stay private).
+pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+/// Write via a temporary file + rename, so a crash never leaves half a file.
+/// `private` files are readable by the user only (Unix).
+pub fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        create_private_dir(dir)?;
+    }
+    let tmp = tmp_path(path);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let _ = private;
+    let mut f = opts.open(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    std::fs::rename(tmp, path)
+}
+
+/// A file that no longer parses is renamed to `*.json.bad`, so the next save
+/// doesn't destroy it.
 fn read<T: for<'a> Deserialize<'a>>(path: &Path) -> Option<T> {
-    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice(&bytes)
+        .inspect_err(|_| {
+            let _ = std::fs::rename(path, path.with_extension("json.bad"));
+        })
+        .ok()
 }
 
 pub fn load_settings(dir: &Path) -> Settings {
@@ -68,10 +116,7 @@ pub fn load_settings(dir: &Path) -> Settings {
 }
 
 pub fn save_settings(dir: &Path, s: &Settings) {
-    let _g = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if let Ok(b) = serde_json::to_vec_pretty(s) {
-        let _ = ipc::write_atomic(&dir.join("settings.json"), &b);
-    }
+    let _ = write_atomic(&dir.join("settings.json"), &serde_json::to_vec_pretty(s).expect("serializable"), false);
 }
 
 pub fn load_history(dir: &Path) -> Vec<Saved> {
@@ -79,9 +124,6 @@ pub fn load_history(dir: &Path) -> Vec<Saved> {
 }
 
 pub fn save_history(dir: &Path, items: &[Saved]) {
-    let _g = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if let Ok(b) = serde_json::to_vec(items) {
-        // May contain session cookies: readable by the user only.
-        let _ = ipc::write_private(&dir.join("downloads.json"), &b);
-    }
+    // May contain session cookies: readable by the user only.
+    let _ = write_atomic(&dir.join("downloads.json"), &serde_json::to_vec(items).expect("serializable"), true);
 }

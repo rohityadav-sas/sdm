@@ -1,28 +1,30 @@
-//! Glue between the Slint UI and the download engine.
+//! The controller: owns the download list on the UI thread and glues the Slint UI
+//! to the engine.
 //!
-//! * Downloads run on a small tokio runtime; each task publishes progress into
-//!   atomics. A UI-thread timer (only while something is running) turns those
-//!   into model rows, so the UI never blocks and idle CPU stays at zero.
-//! * Settings and the download list are persisted as small JSON files.
+//! * Each download runs as a task on a small tokio runtime and publishes progress
+//!   in an `engine::Stats`. A UI timer, running only while something downloads,
+//!   turns that into list rows, so idle CPU stays at zero.
+//! * When a task ends it posts its result back to the UI thread (`Ctl::on_end`).
+//! * IPC requests arrive on another thread and are handled here the same way.
 
 use crate::format::*;
 use crate::store::{self, Saved, Settings};
-use crate::{sys, DownloadItem, MainWindow, Theme};
-use engine::{CancellationToken, Info, Options, Outcome, RateLimiter};
-use slint::winit_030::{winit, WinitWindowAccessor};
-use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
+use crate::{DownloadItem, ExtState, MainWindow, ResizeDir, Status, Theme, UpdateState, install, ipc, sys, update};
+use engine::{CancellationToken, Outcome, RateLimiter, Stats, Target};
+use slint::winit_030::{WinitWindowAccessor, winit};
+use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::fmt::Write;
 use std::path::PathBuf;
-use std::rc::{Rc, Weak as RcWeak};
-use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
-use std::sync::{Arc, Mutex};
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub struct Config {
-    /// Where settings.json, downloads.json and ipc.json live.
+    /// Where settings.json, downloads.json and the IPC socket live.
     pub data_dir: PathBuf,
-    /// Listen for the browser extension / command line (see the `ipc` crate).
+    /// Listen for the browser extension / second launches (see `ipc`).
     pub ipc: bool,
 }
 
@@ -35,36 +37,36 @@ impl Config {
 /// Speed-limit choices, indexed by the slider (bytes per second, 0 = unlimited).
 pub const SPEED_LIMITS: [u64; 8] = [0, 512 << 10, 1 << 20, 2 << 20, 5 << 20, 10 << 20, 20 << 20, 50 << 20];
 
-const RUNNING: u8 = 0;
-const DONE: u8 = 1;
-const PAUSED: u8 = 2;
-const FAILED: u8 = 3;
-
-#[derive(Default)]
-struct TaskMeta {
-    name: Option<String>,
-    path: Option<PathBuf>,
-    err: String,
+fn speed_limit(index: i32) -> u64 {
+    SPEED_LIMITS[index.clamp(0, SPEED_LIMITS.len() as i32 - 1) as usize]
 }
 
-/// Shared between a download task (any thread) and the UI timer.
-struct Task {
-    downloaded: AtomicU64,
-    total: AtomicU64,
-    conns: AtomicUsize,
-    state: AtomicU8,
-    meta: Mutex<TaskMeta>,
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// A running download task.
+struct Job {
+    stats: Arc<Stats>,
     cancel: CancellationToken,
+    /// Resolves to "finished the download".
+    handle: tokio::task::JoinHandle<bool>,
+    /// Pause requested; the task is still winding down.
+    pausing: bool,
+    /// ...and the user wants it back as soon as it has stopped.
+    resume: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum St {
+enum State {
     Queued,
-    Running,
+    Running(Job),
     Paused,
-    Done,
-    Error,
+    Done { at: u64 },
+    Failed(String),
 }
+
+const SPEED_WINDOW: Duration = Duration::from_secs(2);
+const SPEED_SMOOTH_TAU: f64 = 0.45;
 
 struct Item {
     id: i32,
@@ -75,25 +77,181 @@ struct Item {
     total: u64,
     done: u64,
     conns: i32,
-    st: St,
-    pausing: bool,
-    /// Resume was requested while a pause was still finishing.
-    resume_after: bool,
-    speed: f64,
-    last_done: u64,
-    active: usize,
-    err: String,
-    finished: Option<u64>,
-    task: Option<Arc<Task>>,
+    /// Cookies / referer from the browser (needed again to resume).
     headers: Vec<(String, String)>,
-    last_pushed_done: u64,
-    last_pushed_speed_fmt: SharedString,
-    last_pushed_st: St,
-    last_pushed_active: usize,
+    state: State,
+    speed: f64,
+    samples: VecDeque<(Instant, u64)>,
+    notify_capture: bool,
 }
 
-struct Inner {
-    ui: Weak<MainWindow>,
+impl Item {
+    fn job(&self) -> Option<&Job> {
+        match &self.state {
+            State::Running(j) => Some(j),
+            _ => None,
+        }
+    }
+
+    fn status(&self) -> Status {
+        match &self.state {
+            State::Queued => Status::Queued,
+            State::Running(j) if j.pausing && !j.resume => Status::Paused,
+            State::Running(_) => Status::Downloading,
+            State::Paused => Status::Paused,
+            State::Done { .. } => Status::Done,
+            State::Failed(_) => Status::Error,
+        }
+    }
+
+    fn reset_speed(&mut self) {
+        self.speed = 0.0;
+        self.samples.clear();
+    }
+
+    /// Update the displayed speed using a 2-second sliding window of received
+    /// bytes plus a light time-constant EWMA so transient TCP bursts don't
+    /// make the readout flicker.
+    fn update_speed(&mut self, now: Instant, received: u64, pausing: bool) {
+        if pausing {
+            self.reset_speed();
+            return;
+        }
+        if received == 0 && self.samples.is_empty() {
+            // Keep the anchor right before data starts arriving so connect/probe
+            // latency doesn't depress initial speed.
+            self.samples.push_back((now, 0));
+            return;
+        }
+        if received == 0 && self.samples.len() == 1 {
+            self.samples[0].0 = now;
+            return;
+        }
+        let prev_t = self.samples.back().map(|s| s.0);
+        self.samples.push_back((now, received));
+        while self.samples.len() > 2 && now.duration_since(self.samples[1].0) >= SPEED_WINDOW {
+            self.samples.pop_front();
+        }
+        let Some(&(old_t, old_b)) = self.samples.front() else { return };
+        let span = now.duration_since(old_t).as_secs_f64();
+        if span < 0.05 {
+            return;
+        }
+        let window_rate = received.saturating_sub(old_b) as f64 / span;
+        let dt = prev_t.map(|t| now.duration_since(t).as_secs_f64()).unwrap_or(span).max(0.001);
+        if self.speed < 1.0 {
+            self.speed = window_rate;
+        } else {
+            let alpha = 1.0 - (-dt / SPEED_SMOOTH_TAU).exp();
+            self.speed += alpha * (window_rate - self.speed);
+        }
+    }
+
+    /// Take over what the engine has learned so far. Returns the resolved name
+    /// once when a browser-captured item finishes probing.
+    fn absorb(&mut self, s: &Stats) -> Option<String> {
+        let info = s.info()?;
+        if self.path.as_ref() != Some(&info.path) {
+            self.name.clone_from(&info.filename);
+            self.path = Some(info.path.clone());
+        }
+        if let Some(t) = info.total {
+            self.total = t;
+        }
+        self.done = s.downloaded();
+        if self.notify_capture {
+            self.notify_capture = false;
+            Some(self.name.clone())
+        } else {
+            None
+        }
+    }
+
+    fn row(&self) -> DownloadItem {
+        let progress = if self.total == 0 { 0.0 } else { (self.done as f32 / self.total as f32).min(1.0) };
+        let percent = fmt_percent(progress);
+        let status = self.status();
+        let (speed, detail) = match (&self.state, status) {
+            (State::Running(job), Status::Downloading) => {
+                let detail = if self.done == 0 && self.speed < 1.0 {
+                    "Connecting…".to_string()
+                } else {
+                    let n = job.stats.connections().max(1);
+                    let conns = if n == 1 { "1 connection".to_string() } else { format!("{n} connections") };
+                    if self.total > 0 && self.speed > 1.0 {
+                        format!("{conns} · {}", fmt_eta((self.total.saturating_sub(self.done) as f64 / self.speed) as u64))
+                    } else {
+                        conns
+                    }
+                };
+                (fmt_speed(self.speed), detail)
+            }
+            (State::Queued, _) => (String::new(), "Queued".into()),
+            (State::Done { at }, _) => (String::new(), format!("Finished {}", fmt_ago(now_secs().saturating_sub(*at)))),
+            (State::Failed(e), _) => (String::new(), e.clone()),
+            _ => (String::new(), format!("Paused at {percent}")),
+        };
+        DownloadItem {
+            id: self.id,
+            name: self.name.as_str().into(),
+            kind: kind_of(&self.name),
+            status,
+            progress,
+            percent: percent.into(),
+            downloaded: if self.total == 0 && self.done == 0 { "Unknown size".into() } else { fmt_size(self.done).into() },
+            total: if self.total > 0 { fmt_size(self.total).into() } else { SharedString::new() },
+            speed: speed.into(),
+            detail: detail.into(),
+        }
+    }
+
+    fn saved(&self) -> Saved {
+        Saved {
+            id: self.id,
+            url: self.url.clone(),
+            name: self.name.clone(),
+            dir: self.dir.to_string_lossy().into_owned(),
+            path: self.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            total: self.total,
+            done: self.done,
+            complete: matches!(self.state, State::Done { .. }),
+            connections: self.conns,
+            finished: match self.state {
+                State::Done { at } => Some(at),
+                _ => None,
+            },
+            headers: self.headers.clone(),
+        }
+    }
+
+    fn from_saved(s: Saved) -> Self {
+        Item {
+            id: s.id,
+            name: s.name,
+            dir: PathBuf::from(s.dir),
+            path: s.path.map(PathBuf::from),
+            total: s.total,
+            done: s.done,
+            conns: s.connections,
+            state: if s.complete { State::Done { at: s.finished.unwrap_or_else(now_secs) } } else { State::Paused },
+            url: s.url,
+            headers: s.headers,
+            speed: 0.0,
+            samples: VecDeque::new(),
+            notify_capture: false,
+        }
+    }
+}
+
+#[derive(PartialEq, Clone, Copy, Debug)]
+enum Added {
+    New,
+    Existing,
+    Invalid,
+}
+
+pub(crate) struct Ctl {
+    ui: slint::Weak<MainWindow>,
     rt: tokio::runtime::Handle,
     client: engine::Client,
     limiter: Arc<RateLimiter>,
@@ -103,423 +261,390 @@ struct Inner {
     cfg: Config,
     tick: Timer,
     save: Timer,
+    settings: Timer,
     update_timer: Timer,
-    last_tick: Instant,
-    last_save: Instant,
     /// The window was closed while downloads keep running.
     background: bool,
     /// Recent total speed (bytes/s), for the sparkline.
     speeds: VecDeque<f32>,
     last_sample: Instant,
-    me: RcWeak<RefCell<Inner>>,
-    pending_update: Option<crate::update::UpdateInfo>,
-    last_win_size: Rc<Cell<(i32, i32)>>,
-}
-
-pub struct App {
-    inner: Rc<RefCell<Inner>>,
-    _slow: Timer,
-    _settings_timer: Rc<Timer>,
-    _ipc: Option<ipc::Server>,
-    _rt: tokio::runtime::Runtime,
+    pending_update: Option<update::UpdateInfo>,
+    /// Start the (updated) executable again once the event loop has ended.
+    restart: bool,
+    /// Last sensible window size (a minimised window reports a tiny one).
+    win_size: (i32, i32),
 }
 
 thread_local! {
-    /// How IPC requests (arriving on a background thread) find the UI-thread state.
-    static INNER: RefCell<Option<RcWeak<RefCell<Inner>>>> = const { RefCell::new(None) };
+    static CTL: RefCell<Weak<RefCell<Ctl>>> = const { RefCell::new(Weak::new()) };
 }
 
-#[derive(PartialEq, Clone, Copy, Debug)]
-enum AddResult {
-    Added,
-    Existing,
-    Invalid,
-}
-
-fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-}
-
-fn to_row(it: &Item) -> DownloadItem {
-    let progress = if it.total == 0 { 0.0 } else { (it.done as f32 / it.total as f32).min(1.0) };
-    let st = if it.pausing && !it.resume_after { St::Paused } else { it.st };
-    let (status, speed, detail) = match st {
-        St::Running => {
-            let detail = if it.done == 0 && it.speed < 1.0 {
-                "Connecting…".to_string()
-            } else {
-                let n = it.active.max(1);
-                let cn = if n == 1 { "1 connection".to_string() } else { format!("{n} connections") };
-                if it.total > 0 && it.speed > 1.0 {
-                    format!("{cn} · {}", fmt_eta(((it.total - it.done.min(it.total)) as f64 / it.speed) as u64))
-                } else {
-                    cn
-                }
-            };
-            ("downloading", fmt_speed(it.speed), detail)
-        }
-        St::Queued => ("queued", String::new(), "Waiting for a free slot".to_string()),
-        St::Paused => ("paused", String::new(), format!("Paused at {:.0}%", progress * 100.0)),
-        St::Done => {
-            let ago = it.finished.map(|f| fmt_ago(now_secs().saturating_sub(f))).unwrap_or_default();
-            ("done", String::new(), format!("Finished {ago}"))
-        }
-        St::Error => ("error", String::new(), it.err.clone()),
+/// Run `f` on the controller (UI thread only). If the controller is busy (a
+/// callback fired while it was already running), `f` runs right afterwards.
+fn with_ctl(f: impl FnOnce(&mut Ctl) + 'static) {
+    let Some(rc) = CTL.with(|c| c.borrow().upgrade()) else { return };
+    let Ok(mut c) = rc.try_borrow_mut() else {
+        Timer::single_shot(Duration::ZERO, move || with_ctl(f));
+        return;
     };
-    DownloadItem {
-        id: it.id,
-        name: it.name.clone().into(),
-        kind: kind_of(&it.name).into(),
-        status: status.into(),
-        progress,
-        downloaded: if it.total == 0 && it.done == 0 { "Size not known yet".into() } else { fmt_size(it.done) }.into(),
-        total: if it.total > 0 { fmt_size(it.total) } else { String::new() }.into(),
-        speed: speed.into(),
-        detail: detail.into(),
-    }
+    f(&mut c);
 }
 
-impl Inner {
+/// Ask the window manager to bring the window forward and focus it.
+fn bring_to_front(ui: &MainWindow) {
+    // show() does not raise a window that is already mapped. On X11
+    // focus_window brings it forward; on Wayland it is a no-op, so also
+    // request attention (which uses xdg-activation there).
+    ui.window().with_winit_window(|w| {
+        w.focus_window();
+        w.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+    });
+}
+
+/// IPC thread -> UI thread, and wait for the answer.
+fn dispatch_to_ui(msg: ipc::Message) -> ipc::Reply {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let queued = slint::invoke_from_event_loop(move || {
+        with_ctl(move |c| {
+            let _ = tx.send(c.handle_ipc(msg));
+        })
+    });
+    if queued.is_err() {
+        return ipc::Reply::err("SDM is shutting down");
+    }
+    rx.recv_timeout(Duration::from_secs(8)).unwrap_or_else(|e| match e {
+        std::sync::mpsc::RecvTimeoutError::Timeout => ipc::Reply::err("SDM did not answer in time"),
+        std::sync::mpsc::RecvTimeoutError::Disconnected => ipc::Reply::err("SDM is shutting down"),
+    })
+}
+
+impl Ctl {
     fn toast(&self, msg: &str) {
         if let Some(ui) = self.ui.upgrade() {
             ui.invoke_show_toast(msg.into());
         }
     }
 
+    fn notifications(&self) -> bool {
+        self.ui.upgrade().is_some_and(|u| u.get_notifications())
+    }
+
     fn idx(&self, id: i32) -> Option<usize> {
         self.items.iter().position(|i| i.id == id)
     }
 
-    fn push_row(&mut self, i: usize) {
-        let it = &mut self.items[i];
-        let row = to_row(it);
-        it.last_pushed_done = it.done;
-        it.last_pushed_speed_fmt = row.speed.clone();
-        it.last_pushed_st = it.st;
-        it.last_pushed_active = it.active;
-        self.model.set_row_data(i, row);
+    fn sync_row(&self, i: usize) {
+        let row = self.items[i].row();
+        if self.model.row_data(i).as_ref() != Some(&row) {
+            self.model.set_row_data(i, row);
+        }
     }
 
+    fn sync_all(&self) {
+        (0..self.items.len()).for_each(|i| self.sync_row(i));
+    }
+
+    /// Sidebar counters and the header's total speed. Returns the total speed.
     fn refresh_stats(&self) -> f64 {
-        let mut total_speed = 0.0f64;
-        let mut active = 0i32;
-        let mut done = 0i32;
-        let mut busy = 0i32;
-        let mut stopped = 0i32;
-        let all = self.items.len() as i32;
-
+        let (mut speed, mut active, mut done, mut busy, mut stopped) = (0.0, 0, 0, 0, 0);
         for it in &self.items {
-            match it.st {
-                St::Running => {
-                    if !it.pausing {
-                        total_speed += it.speed;
-                        active += 1;
-                    }
+            match it.status() {
+                Status::Downloading => {
+                    speed += it.speed;
+                    active += 1;
                     busy += 1;
                 }
-                St::Queued => {
-                    busy += 1;
-                }
-                St::Done => {
-                    done += 1;
-                }
-                St::Paused | St::Error => {
-                    stopped += 1;
-                }
+                Status::Queued => busy += 1,
+                Status::Done => done += 1,
+                Status::Paused | Status::Error => stopped += 1,
             }
         }
-
         if let Some(ui) = self.ui.upgrade() {
-            let speed_str = fmt_speed(total_speed);
-            if ui.get_total_speed() != speed_str {
-                ui.set_total_speed(speed_str.into());
-            }
-            if ui.get_active_count() != active {
-                ui.set_active_count(active);
-            }
-            if ui.get_done_count() != done {
-                ui.set_done_count(done);
-            }
-            if ui.get_count_all() != all {
-                ui.set_count_all(all);
-            }
-            if ui.get_count_busy() != busy {
-                ui.set_count_busy(busy);
-            }
-            if ui.get_count_stopped() != stopped {
-                ui.set_count_stopped(stopped);
-            }
+            // Slint ignores sets that don't change the value, so no need to compare first.
+            ui.set_total_speed(fmt_speed(speed).into());
+            ui.set_active_count(active);
+            ui.set_done_count(done);
+            ui.set_count_all(self.items.len() as i32);
+            ui.set_count_busy(busy);
+            ui.set_count_stopped(stopped);
         }
-        total_speed
+        speed
     }
 
-    fn ensure_tick(&self) {
-        if self.tick.running() {
-            return;
-        }
-        let me = self.me.clone();
-        self.tick.start(TimerMode::Repeated, Duration::from_millis(120), move || {
-            if let Some(rc) = me.upgrade() {
-                if let Ok(mut g) = rc.try_borrow_mut() {
-                    g.tick();
-                }
-            }
-        });
+    fn running_count(&self) -> usize {
+        self.items.iter().filter(|i| i.job().is_some()).count()
+    }
+
+    fn busy(&self) -> bool {
+        self.items.iter().any(|i| matches!(i.state, State::Running(_) | State::Queued))
+    }
+
+    fn max_active(&self) -> usize {
+        self.ui.upgrade().map_or(4, |u| u.get_max_active().clamp(1, 8) as usize)
     }
 
     fn save_soon(&self) {
-        let me = self.me.clone();
-        self.save.start(TimerMode::SingleShot, Duration::from_millis(500), move || {
-            if let Some(rc) = me.upgrade() {
-                if let Ok(g) = rc.try_borrow() {
-                    g.save_now();
-                }
-            }
-        });
-    }
-
-    fn collect_saved(&self) -> Vec<Saved> {
-        self.items
-            .iter()
-            .map(|i| Saved {
-                id: i.id,
-                url: i.url.clone(),
-                name: i.name.clone(),
-                dir: i.dir.to_string_lossy().into_owned(),
-                path: i.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
-                total: i.total,
-                done: i.done,
-                complete: i.st == St::Done,
-                connections: i.conns,
-                finished: i.finished,
-                headers: i.headers.clone(),
-            })
-            .collect()
+        self.save.start(TimerMode::SingleShot, Duration::from_millis(500), || with_ctl(|c| c.save_now()));
     }
 
     fn save_now(&self) {
-        let list = self.collect_saved();
-        let dir = self.cfg.data_dir.clone();
-        self.rt.spawn_blocking(move || {
-            store::save_history(&dir, &list);
-        });
+        store::save_history(&self.cfg.data_dir, &self.items.iter().map(Item::saved).collect::<Vec<_>>());
     }
 
-    fn save_sync(&self) {
-        let list = self.collect_saved();
-        store::save_history(&self.cfg.data_dir, &list);
+    fn settings_from_ui(&mut self, ui: &MainWindow) -> Settings {
+        let size = ui.window().size();
+        let f = ui.window().scale_factor().max(0.5);
+        let (w, h) = ((size.width as f32 / f) as i32, (size.height as f32 / f) as i32);
+        if w >= 760 && h >= 560 {
+            self.win_size = (w, h);
+        }
+        Settings {
+            download_folder: ui.get_download_folder().into(),
+            connections: ui.get_default_conns(),
+            max_active: ui.get_max_active(),
+            speed_limit: ui.get_speed_limit(),
+            theme: ui.global::<Theme>().get_mode(),
+            clipboard: ui.get_clipboard_capture(),
+            notifications: ui.get_notifications(),
+            keep_running: ui.get_background_mode(),
+            system_titlebar: ui.get_system_titlebar(),
+            window_width: self.win_size.0,
+            window_height: self.win_size.1,
+        }
     }
 
-    fn start_task(&mut self, idx: usize) {
-        let task = Arc::new(Task {
-            downloaded: AtomicU64::new(self.items[idx].done),
-            total: AtomicU64::new(self.items[idx].total),
-            conns: AtomicUsize::new(0),
-            state: AtomicU8::new(RUNNING),
-            meta: Mutex::new(TaskMeta::default()),
-            cancel: CancellationToken::new(),
-        });
-        let it = &mut self.items[idx];
-        let (client, url, dir, conns) = (self.client.clone(), it.url.clone(), it.dir.clone(), it.conns.clamp(1, 32) as usize);
-        let t_info = task.clone();
-        let opts = Options {
-            connections: conns,
-            limiter: Some(self.limiter.clone()),
-            headers: it.headers.clone(),
-            on_info: Some(Arc::new(move |i: Info| {
-                let mut m = t_info.meta.lock().unwrap();
-                m.name = Some(i.filename);
-                m.path = Some(i.path);
-                if let Some(t) = i.total {
-                    t_info.total.store(t, Relaxed);
-                }
-            })),
+    fn save_settings(&mut self) {
+        if let Some(ui) = self.ui.upgrade() {
+            let s = self.settings_from_ui(&ui);
+            store::save_settings(&self.cfg.data_dir, &s);
+        }
+    }
+
+    fn ensure_tick(&self) {
+        if !self.tick.running() {
+            self.tick.start(TimerMode::Repeated, Duration::from_millis(120), || with_ctl(|c| c.tick()));
+        }
+    }
+
+    // ---- downloads ----------------------------------------------------------
+
+    fn start(&mut self, i: usize) {
+        let it = &mut self.items[i];
+        let target = match &it.path {
+            Some(p) => Target::File(p.clone()),
+            None => Target::Dir(it.dir.clone()),
         };
-        let t = task.clone();
-        self.rt.spawn(async move {
-            let t2 = t.clone();
-            let res = engine::download(&client, &url, &dir, &opts, &t.cancel, move |p| {
-                t2.downloaded.store(p.downloaded, Relaxed);
-                if let Some(total) = p.total {
-                    t2.total.store(total, Relaxed);
-                }
-                t2.conns.store(p.connections, Relaxed);
-            })
-            .await;
-            match res {
-                Ok(Outcome::Done(path)) => {
-                    t.meta.lock().unwrap().path = Some(path);
-                    t.state.store(DONE, Release);
-                }
-                Ok(Outcome::Paused) => t.state.store(PAUSED, Release),
-                Err(e) => {
-                    t.meta.lock().unwrap().err = friendly(&e);
-                    t.state.store(FAILED, Release);
-                }
-            }
+        let req = engine::Request {
+            // A name that differs from the URL's own was supplied by the browser.
+            filename: (it.name != engine::name_from_url(&it.url)).then(|| it.name.clone()),
+            connections: it.conns.clamp(1, 32) as usize,
+            headers: engine::header_map(it.headers.iter().map(|(k, v)| (k.as_str(), v.as_str()))),
+            limiter: Some(self.limiter.clone()),
+            ..engine::Request::new(&it.url, target)
+        };
+        let (stats, cancel) = (Arc::new(Stats::default()), CancellationToken::new());
+        let (s, t, client, id) = (stats.clone(), cancel.clone(), self.client.clone(), it.id);
+        let handle = self.rt.spawn(async move {
+            let res = engine::download(&client, &req, &s, &t).await;
+            let finished = matches!(res, Ok(Outcome::Done(_)));
+            let _ = slint::invoke_from_event_loop(move || with_ctl(move |c| c.on_end(id, &s, res)));
+            finished
         });
-        it.task = Some(task);
-        it.st = St::Running;
-        it.pausing = false;
-        it.speed = 0.0;
-        it.last_done = it.done;
-        it.err.clear();
-        self.last_tick = Instant::now();
+        it.state = State::Running(Job { stats, cancel, handle, pausing: false, resume: false });
+        it.reset_speed();
         self.ensure_tick();
-        self.push_row(idx);
+        self.sync_row(i);
         self.refresh_stats();
     }
 
-    fn add(&mut self, url: &str, dir: Option<PathBuf>, conns: Option<i32>) -> bool {
-        self.add_inner(url, dir, conns, Vec::new(), None) == AddResult::Added
+    fn notify_captured(&self, name: &str) {
+        self.toast(&format!("Captured {name} from your browser"));
+        if self.notifications() {
+            sys::notify("SDM captured a download", name);
+        }
     }
 
-    fn add_inner(&mut self, url: &str, dir: Option<PathBuf>, conns: Option<i32>, headers: Vec<(String, String)>, name_hint: Option<String>) -> AddResult {
-        let url = url.trim().to_string();
-        let Some(ui) = self.ui.upgrade() else { return AddResult::Invalid };
-        match engine::Url::parse(&url) {
-            Ok(u) if u.scheme() == "http" || u.scheme() == "https" => {}
-            _ => {
-                self.toast(if url.is_empty() { "Nothing to download yet" } else { "That doesn't look like a web link" });
-                return AddResult::Invalid;
+    /// A download task finished, paused or failed.
+    fn on_end(&mut self, id: i32, stats: &Arc<Stats>, res: engine::Result<Outcome>) {
+        let Some(i) = self.idx(id) else { return };
+        let it = &mut self.items[i];
+        // Ignore results of tasks this item no longer runs (removed and re-added, shut down, ...).
+        let Some(job) = it.job().filter(|j| Arc::ptr_eq(&j.stats, stats)) else { return };
+        let resume = job.pausing && job.resume;
+        let captured = it.absorb(stats);
+        it.notify_capture = false;
+        it.reset_speed();
+        let (mut finished, mut failed) = (None, None);
+        it.state = match res {
+            Ok(Outcome::Done(path)) => {
+                it.path = Some(path);
+                it.total = it.total.max(it.done);
+                it.done = it.total;
+                it.headers.clear(); // cookies are only needed to resume
+                finished = Some(it.name.clone());
+                State::Done { at: now_secs() }
+            }
+            Ok(Outcome::Paused) if resume => State::Queued,
+            Ok(Outcome::Paused) => State::Paused,
+            Err(e) => {
+                let why = friendly(&e);
+                failed = Some(format!("{}: {why}", it.name));
+                State::Failed(why)
+            }
+        };
+        self.sync_row(i);
+        if let Some(name) = captured {
+            self.notify_captured(&name);
+        }
+        if let Some(name) = finished {
+            self.toast(&format!("Finished {name}"));
+            if self.notifications() {
+                sys::notify("Download complete", &name);
             }
         }
-        if let Some(i) = self.items.iter().position(|i| i.url == url && i.st != St::Done) {
+        // The browser's own copy is already cancelled, so a failure must be visible.
+        if let Some(msg) = failed {
+            self.toast(&msg);
+            if self.notifications() {
+                sys::notify("Download failed", &msg);
+            }
+        }
+        self.pump_queue();
+        self.refresh_stats();
+        self.save_soon();
+        // Window already closed and nothing left to do: finish quietly.
+        if self.background && !self.busy() {
+            if self.notifications() {
+                sys::notify("SDM finished", "Nothing left to download.");
+            }
+            self.quit();
+        }
+    }
+
+    /// Runs on the UI thread while at least one download is active.
+    fn tick(&mut self) {
+        let now = Instant::now();
+        let mut captured = Vec::new();
+        let mut resolved = false;
+        for i in 0..self.items.len() {
+            let it = &mut self.items[i];
+            let Some(job) = it.job() else { continue };
+            let (stats, pausing) = (job.stats.clone(), job.pausing);
+            let unnamed = it.path.is_none();
+            if let Some(name) = it.absorb(&stats) {
+                captured.push(name);
+            }
+            resolved |= unnamed && it.path.is_some();
+            it.update_speed(now, stats.received(), pausing);
+            self.sync_row(i);
+        }
+        for name in captured {
+            self.notify_captured(&name);
+        }
+        // Remember the file path right away, so a crash can't orphan the partial.
+        if resolved {
+            self.save_soon();
+        }
+        let speed = self.refresh_stats();
+        self.sample_speed(speed);
+        if self.running_count() == 0 {
+            self.tick.stop();
+            self.speeds.clear();
+            self.refresh_spark();
+        }
+    }
+
+    fn add(&mut self, url: &str, dir: Option<PathBuf>, conns: Option<i32>, headers: Vec<(String, String)>, name: Option<String>) -> Added {
+        let url = url.trim();
+        let Some(ui) = self.ui.upgrade() else { return Added::Invalid };
+        if !is_http_link(url) {
+            self.toast(if url.is_empty() { "Nothing to download yet" } else { "That doesn't look like a web link" });
+            return Added::Invalid;
+        }
+        if let Some(i) = self.items.iter().position(|i| i.url == url && !matches!(i.state, State::Done { .. })) {
             if !headers.is_empty() {
                 self.items[i].headers = headers; // fresher cookies
             }
-            if self.items[i].st != St::Running && self.items[i].task.is_none() {
-                self.start_task(i);
+            if self.items[i].job().is_none() {
+                self.start(i);
                 self.toast("Resuming download");
             } else {
                 self.toast("That download is already in your list");
             }
-            return AddResult::Existing;
+            return Added::Existing;
         }
-        let dir = dir.unwrap_or_else(|| PathBuf::from(ui.get_download_folder().as_str()));
-        let conns = conns.unwrap_or_else(|| ui.get_default_conns());
-        let id = self.next_id;
-        self.next_id += 1;
-        let name = name_hint.filter(|n| !n.is_empty()).unwrap_or_else(|| name_from_url(&url));
-        let mut item = Item {
-            id, url, name, dir, path: None, total: 0, done: 0, conns, st: St::Running, pausing: false, resume_after: false,
-            speed: 0.0, last_done: 0, active: 0, err: String::new(), finished: None, task: None, headers,
-            last_pushed_done: 0,
-            last_pushed_speed_fmt: SharedString::new(),
-            last_pushed_st: St::Running,
-            last_pushed_active: 0,
+        let item = Item {
+            id: self.next_id,
+            url: url.to_string(),
+            name: name.filter(|n| !n.is_empty()).unwrap_or_else(|| engine::name_from_url(url)),
+            dir: dir.filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| ui.get_download_folder().as_str().into()),
+            path: None,
+            total: 0,
+            done: 0,
+            conns: conns.unwrap_or_else(|| ui.get_default_conns()),
+            headers,
+            state: State::Queued,
+            speed: 0.0,
+            samples: VecDeque::new(),
+            notify_capture: false,
         };
-        let queued = self.running_count() >= self.max_active();
-        if queued {
-            item.st = St::Queued;
-        }
-        self.model.insert(0, to_row(&item));
+        self.next_id += 1;
+        self.model.insert(0, item.row());
         self.items.insert(0, item);
-        if queued {
-            self.toast("Added to the queue");
+        if self.running_count() < self.max_active() {
+            self.start(0);
         } else {
-            self.start_task(0);
+            self.toast("Added to the queue");
         }
         self.refresh_stats();
         self.save_soon();
-        AddResult::Added
+        Added::New
     }
 
-    /// Requests from the browser extension and the command line (UI thread).
-    fn handle_ipc(&mut self, req: ipc::Request) -> ipc::Reply {
-        let from_extension = req.source.as_deref() == Some("extension");
-        if from_extension {
-            if let Some(ui) = self.ui.upgrade() {
-                ui.set_ext_state(2);
-            }
-        }
-        match req.kind.as_str() {
-            "ping" => ipc::Reply { ok: true, version: Some(env!("CARGO_PKG_VERSION").into()), ..Default::default() },
-            "show" => {
-                self.raise();
-                ipc::Reply::ok()
-            }
-            "add" => {
-                let headers: Vec<(String, String)> = req.headers.into_iter().collect();
-                match self.add_inner(&req.url, None, None, headers, req.filename.clone()) {
-                    AddResult::Invalid => ipc::Reply::err("Not a web link"),
-                    AddResult::Existing => ipc::Reply::ok(),
-                    AddResult::Added => {
-                        let name = req.filename.filter(|n| !n.is_empty()).unwrap_or_else(|| name_from_url(&req.url));
-                        if from_extension {
-                            self.toast(&format!("Captured {name} from your browser"));
-                            if self.ui.upgrade().map(|u| u.get_notifications()).unwrap_or(false) {
-                                sys::notify("SDM captured a download", &name);
-                            }
-                        }
-                        ipc::Reply::ok()
-                    }
-                }
-            }
-            other => ipc::Reply::err(format!("unknown request '{other}'")),
+    fn add_quick(&mut self, url: &str) {
+        if self.add(url, None, None, Vec::new(), None) == Added::New
+            && let Some(ui) = self.ui.upgrade()
+        {
+            ui.set_link_text(SharedString::new());
         }
     }
 
-    fn raise(&mut self) {
-        self.background = false;
-        for i in 0..self.items.len() {
-            self.push_row(i);
+    fn pause(&mut self, i: usize) {
+        let it = &mut self.items[i];
+        if let State::Running(job) = &mut it.state {
+            job.cancel.cancel();
+            job.pausing = true;
+            job.resume = false;
+            it.reset_speed();
+        }
+        self.sync_row(i);
+    }
+
+    fn toggle(&mut self, id: i32) {
+        let Some(i) = self.idx(id) else { return };
+        match &mut self.items[i].state {
+            // Still stopping: remember whether the user wants it back.
+            State::Running(job) if job.pausing => {
+                job.resume = !job.resume;
+                self.sync_row(i);
+            }
+            State::Running(_) => self.pause(i),
+            // Paused, failed, or waiting in the queue: the user asked for it now.
+            State::Paused | State::Failed(_) | State::Queued => self.start(i),
+            State::Done { .. } => {}
         }
         self.refresh_stats();
-        if let Some(ui) = self.ui.upgrade() {
-            ui.window().set_minimized(false);
-            let _ = ui.show();
-        }
-    }
-
-    /// Register the native host with the installed browsers and unpack the extension.
-    fn setup_extension(&mut self) {
-        let host_name = if cfg!(windows) { "sdm-host.exe" } else { "sdm-host" };
-        let host = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join(host_name))).filter(|p| p.exists());
-        let Some(host) = host else {
-            self.toast("sdm-host is missing next to the app (run cargo build --release)");
-            return;
-        };
-        let names = match ipc::install::install_native_host(&host) {
-            Ok(n) => n,
-            Err(e) => {
-                self.toast(&format!("Setup failed: {e}"));
-                return;
-            }
-        };
-        if names.is_empty() {
-            self.toast("No supported browser found. Open one once, then try again");
-            return;
-        }
-        let dir = self.cfg.data_dir.join("extension");
-        if let Err(e) = ipc::install::extract_extension(&dir) {
-            self.toast(&format!("Couldn't write the extension files: {e}"));
-            return;
-        }
-        if let Some(ui) = self.ui.upgrade() {
-            if ui.get_ext_state() < 1 {
-                ui.set_ext_state(1);
-            }
-        }
-        sys::open(&dir);
-        self.toast(&format!("Linked with {}. Now load the extension", names.join(", ")));
+        self.save_soon();
     }
 
     fn pause_all(&mut self) {
         for i in 0..self.items.len() {
-            match self.items[i].st {
-                St::Running => {
-                    if let Some(t) = &self.items[i].task {
-                        t.cancel.cancel();
-                    }
-                    self.items[i].pausing = true;
-                    self.items[i].resume_after = false;
-                    self.items[i].speed = 0.0;
-                    self.push_row(i);
-                }
-                St::Queued => {
-                    self.items[i].st = St::Paused;
-                    self.push_row(i);
+            match self.items[i].state {
+                // Also covers "pausing, resume afterwards": pause() drops that wish.
+                State::Running(_) => self.pause(i),
+                State::Queued => {
+                    self.items[i].state = State::Paused;
+                    self.sync_row(i);
                 }
                 _ => {}
             }
@@ -532,16 +657,13 @@ impl Inner {
     fn resume_all(&mut self) {
         let mut n = 0;
         for i in (0..self.items.len()).rev() {
-            let it = &mut self.items[i];
-            if it.st == St::Running && it.pausing && !it.resume_after {
-                it.resume_after = true; // still stopping; comes back by itself
-                n += 1;
-                self.push_row(i);
-            } else if it.st == St::Paused && it.task.is_none() && !it.pausing {
-                it.st = St::Queued;
-                n += 1;
-                self.push_row(i);
+            match &mut self.items[i].state {
+                State::Running(job) if job.pausing && !job.resume => job.resume = true,
+                s @ State::Paused => *s = State::Queued,
+                _ => continue,
             }
+            n += 1;
+            self.sync_row(i);
         }
         self.pump_queue();
         self.refresh_stats();
@@ -551,11 +673,42 @@ impl Inner {
         self.save_soon();
     }
 
+    /// Start waiting downloads (oldest first) while there are free slots.
+    fn pump_queue(&mut self) {
+        while self.running_count() < self.max_active() {
+            let Some(i) = self.items.iter().rposition(|i| matches!(i.state, State::Queued)) else { break };
+            self.start(i);
+        }
+    }
+
+    fn remove(&mut self, id: i32) {
+        let Some(i) = self.idx(id) else { return };
+        let it = self.items.remove(i);
+        self.model.remove(i);
+        // Unfinished downloads take their partial files with them; finished files stay.
+        match it.state {
+            State::Running(job) => {
+                job.cancel.cancel();
+                self.rt.spawn(async move {
+                    let _ = job.handle.await;
+                    if let Some(p) = it.path.or_else(|| job.stats.info().map(|i| i.path.clone())) {
+                        engine::discard(&p);
+                    }
+                });
+            }
+            State::Done { .. } => {}
+            _ => it.path.iter().for_each(|p| engine::discard(p)),
+        }
+        self.pump_queue();
+        self.refresh_stats();
+        self.save_soon();
+    }
+
     /// Remove finished downloads from the list (the files stay on disk).
     fn clear_done(&mut self) {
         let mut n = 0;
         for i in (0..self.items.len()).rev() {
-            if self.items[i].st == St::Done {
+            if matches!(self.items[i].state, State::Done { .. }) {
                 self.items.remove(i);
                 self.model.remove(i);
                 n += 1;
@@ -566,24 +719,179 @@ impl Inner {
         self.toast(&if n == 0 { "Nothing to clear".to_string() } else { format!("Cleared {n} completed") });
     }
 
-    fn open_download_folder(&self) {
-        let Some(ui) = self.ui.upgrade() else { return };
-        let dir = PathBuf::from(ui.get_download_folder().as_str());
-        let _ = std::fs::create_dir_all(&dir);
-        sys::open(&dir);
+    fn apply_limits(&mut self) {
+        if let Some(ui) = self.ui.upgrade() {
+            self.limiter.set_rate(speed_limit(ui.get_speed_limit()));
+        }
+        self.pump_queue();
     }
 
-    fn busy(&self) -> bool {
-        self.items.iter().any(|i| i.task.is_some() || i.st == St::Queued)
+    // ---- row actions ----------------------------------------------------------
+
+    fn open_folder(&self, id: i32) {
+        let Some(it) = self.idx(id).map(|i| &self.items[i]) else { return };
+        let dir = it.path.as_ref().and_then(|p| p.parent()).unwrap_or(&it.dir);
+        if dir.exists() { sys::open(dir) } else { self.toast("That folder doesn't exist yet") }
     }
+
+    fn open_file(&self, id: i32) {
+        match self.idx(id).and_then(|i| self.items[i].path.as_ref()) {
+            Some(p) if p.exists() => sys::open(p),
+            _ => self.toast("The file is no longer there"),
+        }
+    }
+
+    fn copy_link(&self, id: i32) {
+        if let (Some(i), Some(ui)) = (self.idx(id), self.ui.upgrade()) {
+            ui.invoke_write_clipboard(self.items[i].url.as_str().into());
+            self.toast("Link copied");
+        }
+    }
+
+    fn paste(&mut self) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let links = links_in(&ui.invoke_read_clipboard());
+        if links.is_empty() {
+            self.toast("No download link found in the clipboard");
+            return;
+        }
+        let added: Vec<String> =
+            links.iter().filter(|l| self.add(l, None, None, Vec::new(), None) == Added::New).map(|l| engine::name_from_url(l)).collect();
+        match added.as_slice() {
+            [] => {}
+            [one] => self.toast(&format!("Capturing {one}")),
+            many => self.toast(&format!("Capturing {} downloads", many.len())),
+        }
+    }
+
+    fn open_download_folder(&self) {
+        if let Some(ui) = self.ui.upgrade() {
+            let dir = PathBuf::from(ui.get_download_folder().as_str());
+            let _ = std::fs::create_dir_all(&dir);
+            sys::open(&dir);
+        }
+    }
+
+    fn browse_folder(&self, for_dialog: bool) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let start = if for_dialog { ui.get_dialog_folder() } else { ui.get_download_folder() };
+        let w = self.ui.clone();
+        self.rt.spawn(async move {
+            let pick = rfd::AsyncFileDialog::new().set_title("Choose download folder").set_directory(start.as_str()).pick_folder().await;
+            let _ = w.upgrade_in_event_loop(move |ui| {
+                if let Some(f) = pick {
+                    let f: SharedString = f.path().to_string_lossy().as_ref().into();
+                    if for_dialog { ui.set_dialog_folder(f) } else { ui.set_download_folder(f) }
+                }
+            });
+        });
+    }
+
+    // ---- browser extension / IPC ------------------------------------------------
+
+    fn handle_ipc(&mut self, msg: ipc::Message) -> ipc::Reply {
+        let from_extension = msg.source == Some(ipc::Source::Extension);
+        if from_extension && let Some(ui) = self.ui.upgrade() {
+            ui.set_ext_state(ExtState::Connected);
+        }
+        match msg.req {
+            ipc::Request::Ping => ipc::Reply { ok: true, version: Some(ipc::VERSION.into()), ..Default::default() },
+            ipc::Request::Show => {
+                self.raise();
+                ipc::Reply::ok()
+            }
+            ipc::Request::Add { url, headers, filename } => {
+                // A download started in the browser should show SDM, even when
+                // it is already running behind the browser.
+                if from_extension {
+                    self.raise();
+                }
+                // Chrome restores interrupted downloads when it starts after a
+                // crash and offers them to the extension again. If SDM already
+                // finished this URL and the file is still there, keep the
+                // existing copy instead of downloading it a second time.
+                if from_extension
+                    && let Some(i) = self.items.iter().position(|it| {
+                        it.url == url.trim()
+                            && matches!(it.state, State::Done { .. })
+                            && it.path.as_ref().is_some_and(|p| p.exists())
+                    })
+                {
+                    let name = self.items[i].name.clone();
+                    self.toast(&format!("Already downloaded {name}"));
+                    return ipc::Reply::ok();
+                }
+                let has_name = filename.as_deref().is_some_and(|n| !n.is_empty());
+                match self.add(&url, None, None, headers.into_iter().collect(), filename) {
+                    Added::Invalid => ipc::Reply::err("Not a web link"),
+                    Added::Existing => ipc::Reply::ok(),
+                    Added::New => {
+                        if from_extension {
+                            if has_name || !matches!(self.items[0].state, State::Running(_)) {
+                                let name = self.items[0].name.clone();
+                                self.notify_captured(&name);
+                            } else {
+                                // Wait for probe() to resolve Content-Disposition filename.
+                                self.items[0].notify_capture = true;
+                            }
+                        }
+                        ipc::Reply::ok()
+                    }
+                }
+            }
+        }
+    }
+
+    fn raise(&mut self) {
+        self.background = false;
+        self.sync_all();
+        self.refresh_stats();
+        if let Some(ui) = self.ui.upgrade() {
+            ui.window().set_minimized(false);
+            let _ = ui.show();
+            bring_to_front(&ui);
+            // show() only queues the map, and winit will not focus a window
+            // that is not visible yet. Retry once the compositor has mapped
+            // it, so a capture also surfaces a window hidden in background
+            // mode.
+            let weak = self.ui.clone();
+            Timer::single_shot(Duration::from_millis(100), move || {
+                if let Some(ui) = weak.upgrade() {
+                    bring_to_front(&ui);
+                }
+            });
+        }
+    }
+
+    /// Register SDM with the installed browsers and unpack the extension.
+    fn setup_extension(&mut self) {
+        let Ok(exe) = update::exe() else { return };
+        let names = match install::install_native_host(exe) {
+            Ok(n) if n.is_empty() => return self.toast("No supported browser found. Open one once, then try again"),
+            Ok(n) => n,
+            Err(e) => return self.toast(&format!("Setup failed: {e}")),
+        };
+        let dir = self.cfg.data_dir.join("extension");
+        if let Err(e) = install::extract_extension(&dir) {
+            return self.toast(&format!("Couldn't write the extension files: {e}"));
+        }
+        if let Some(ui) = self.ui.upgrade()
+            && ui.get_ext_state() == ExtState::NotSetUp
+        {
+            ui.set_ext_state(ExtState::Ready);
+        }
+        sys::open(&dir);
+        self.toast(&format!("Linked with {}. Now load the extension", names.join(", ")));
+    }
+
+    // ---- window lifecycle ----------------------------------------------------------
 
     /// The window was closed: keep downloading in the background, or quit.
     fn on_window_close(&mut self) {
-        let Some(ui) = self.ui.upgrade() else { return };
-        store::save_settings(&self.cfg.data_dir, &settings_from_ui(&ui, &self.last_win_size));
-        if ui.get_background_mode() && self.busy() {
+        self.save_settings();
+        if self.ui.upgrade().is_some_and(|u| u.get_background_mode()) && self.busy() {
             self.background = true;
-            if ui.get_notifications() {
+            if self.notifications() {
                 sys::notify("SDM keeps downloading", "Open SDM again to see progress. It quits when everything is done.");
             }
         } else {
@@ -591,13 +899,52 @@ impl Inner {
         }
     }
 
+    fn restart(&mut self) {
+        self.restart = true;
+        self.quit();
+    }
+
     fn quit(&mut self) {
-        if let Some(ui) = self.ui.upgrade() {
-            store::save_settings(&self.cfg.data_dir, &settings_from_ui(&ui, &self.last_win_size));
-        }
+        self.save_settings();
         self.shutdown();
         let _ = slint::quit_event_loop();
     }
+
+    /// Pause everything and wait (briefly) for the engine to persist its state.
+    fn shutdown(&mut self) {
+        let mut jobs = Vec::new();
+        for (i, it) in self.items.iter_mut().enumerate() {
+            match std::mem::replace(&mut it.state, State::Paused) {
+                State::Running(job) => {
+                    job.cancel.cancel();
+                    jobs.push((i, job));
+                }
+                // Only active work is paused; finished and failed rows keep their state.
+                other => it.state = other,
+            }
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let finished: Vec<bool> = self.rt.block_on(async {
+            let mut v = Vec::new();
+            for (_, job) in &mut jobs {
+                v.push(tokio::time::timeout_at(deadline, &mut job.handle).await.is_ok_and(|r| r.unwrap_or(false)));
+            }
+            v
+        });
+        for ((i, job), done) in jobs.into_iter().zip(finished) {
+            let it = &mut self.items[i];
+            it.absorb(&job.stats);
+            if done {
+                it.total = it.total.max(it.done);
+                it.done = it.total;
+                it.headers.clear();
+                it.state = State::Done { at: now_secs() };
+            }
+        }
+        self.save_now();
+    }
+
+    // ---- sparkline ---------------------------------------------------------------
 
     fn sample_speed(&mut self, bytes_per_sec: f64) {
         if self.last_sample.elapsed() < Duration::from_millis(400) {
@@ -605,7 +952,7 @@ impl Inner {
         }
         self.last_sample = Instant::now();
         self.speeds.push_back(bytes_per_sec as f32);
-        while self.speeds.len() > 60 {
+        if self.speeds.len() > 60 {
             self.speeds.pop_front();
         }
         self.refresh_spark();
@@ -613,508 +960,119 @@ impl Inner {
 
     fn refresh_spark(&self) {
         let Some(ui) = self.ui.upgrade() else { return };
-        if self.speeds.len() < 2 {
-            ui.set_speed_path("".into());
-            ui.set_speed_fill("".into());
-            return;
+        let (mut line, mut fill) = (String::new(), String::new());
+        if self.speeds.len() >= 2 {
+            let (w, h) = (184.0f32, 36.0f32);
+            let max = self.speeds.iter().copied().fold(1_048_576.0f32, f32::max);
+            let step = w / (self.speeds.len() - 1) as f32;
+            for (i, v) in self.speeds.iter().enumerate() {
+                let _ = write!(line, "{}{:.1} {:.1} ", if i == 0 { 'M' } else { 'L' }, i as f32 * step, h - 3.0 - (v / max) * (h - 8.0));
+            }
+            fill = format!("{line}L{w:.1} {h:.1} L0 {h:.1} Z");
         }
-        let (w, h) = (184.0f32, 36.0f32);
-        let max = self.speeds.iter().cloned().fold(1_048_576.0f32, f32::max);
-        let step = w / (self.speeds.len() - 1) as f32;
-        let mut line = String::new();
-        for (i, v) in self.speeds.iter().enumerate() {
-            let (x, y) = (i as f32 * step, h - 3.0 - (v / max) * (h - 8.0));
-            line.push_str(&format!("{}{:.1} {:.1} ", if i == 0 { "M" } else { "L" }, x, y));
-        }
-        let fill = format!("{line}L{w:.1} {h:.1} L0 {h:.1} Z");
-        ui.set_speed_path(line.trim().into());
+        ui.set_speed_path(line.trim_end().into());
         ui.set_speed_fill(fill.into());
     }
 
-    fn running_count(&self) -> usize {
-        self.items.iter().filter(|i| i.task.is_some()).count()
-    }
+    // ---- self-update -------------------------------------------------------------
 
-    fn max_active(&self) -> usize {
-        self.ui.upgrade().map(|u| u.get_max_active().clamp(1, 8) as usize).unwrap_or(4)
-    }
-
-    /// Start waiting downloads (oldest first) while there are free slots.
-    fn pump_queue(&mut self) {
-        let max = self.max_active();
-        while self.running_count() < max {
-            let Some(i) = self.items.iter().rposition(|i| i.st == St::Queued && i.task.is_none()) else { break };
-            self.start_task(i);
-        }
-    }
-
-    fn apply_limits(&mut self) {
-        let Some(ui) = self.ui.upgrade() else { return };
-        let idx = ui.get_speed_limit().clamp(0, SPEED_LIMITS.len() as i32 - 1) as usize;
-        self.limiter.set_rate(SPEED_LIMITS[idx]);
-        self.pump_queue();
-    }
-
-    fn toggle(&mut self, id: i32) {
-        let Some(i) = self.idx(id) else { return };
-        match self.items[i].st {
-            St::Running if self.items[i].pausing => {
-                // Still stopping: remember that the user wants it back.
-                self.items[i].resume_after = !self.items[i].resume_after;
-                self.push_row(i);
-            }
-            St::Running => {
-                if let Some(t) = &self.items[i].task {
-                    t.cancel.cancel();
-                }
-                self.items[i].pausing = true;
-                self.items[i].resume_after = false;
-                self.items[i].speed = 0.0;
-                self.push_row(i);
-                self.refresh_stats();
-            }
-            // Paused, failed, or waiting in the queue: the user asked for it now.
-            St::Paused | St::Error | St::Queued => {
-                if self.items[i].task.is_none() {
-                    self.start_task(i);
-                }
-            }
-            St::Done => {}
-        }
-    }
-
-    fn remove(&mut self, id: i32) {
-        let Some(i) = self.idx(id) else { return };
-        let it = self.items.remove(i);
-        self.model.remove(i);
-        if it.st != St::Done {
-            if let Some(t) = &it.task {
-                t.cancel.cancel();
-            }
-            let task = it.task;
-            let known_path = it.path;
-            // Drop leftovers of an unfinished download once its task has stopped.
-            self.rt.spawn(async move {
-                if let Some(t) = &task {
-                    let deadline = Instant::now() + Duration::from_secs(2);
-                    while t.state.load(Acquire) == RUNNING && Instant::now() < deadline {
-                        tokio::time::sleep(Duration::from_millis(15)).await;
-                    }
-                }
-                let p = known_path.or_else(|| task.and_then(|t| t.meta.lock().unwrap().path.take()));
-                if let Some(p) = p {
-                    let mut part = p.clone().into_os_string();
-                    part.push(".part");
-                    let mut meta = p.into_os_string();
-                    meta.push(".part.json");
-                    let _ = tokio::fs::remove_file(part).await;
-                    let _ = tokio::fs::remove_file(meta).await;
-                }
-            });
-        }
-        self.pump_queue();
-        self.refresh_stats();
-        self.save_soon();
-    }
-
-    fn open_folder(&self, id: i32) {
-        let Some(i) = self.idx(id) else { return };
-        let it = &self.items[i];
-        let dir = it.path.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_else(|| it.dir.clone());
-        if dir.exists() {
-            sys::open(&dir);
-        } else {
-            self.toast("That folder doesn't exist yet");
-        }
-    }
-
-    fn open_file(&self, id: i32) {
-        let Some(i) = self.idx(id) else { return };
-        match &self.items[i].path {
-            Some(p) if p.exists() => sys::open(p),
-            _ => self.toast("The file is no longer there"),
-        }
-    }
-
-    fn copy_link(&self, id: i32) {
-        let Some(i) = self.idx(id) else { return };
+    fn set_update(&self, state: UpdateState, status: &str) {
         if let Some(ui) = self.ui.upgrade() {
-            ui.invoke_write_clipboard(self.items[i].url.clone().into());
-            self.toast("Link copied");
+            ui.set_update_state(state);
+            ui.set_update_status(status.into());
         }
     }
 
-    fn paste(&mut self) {
-        let Some(ui) = self.ui.upgrade() else { return };
-        let text = ui.invoke_read_clipboard();
-        let links = links_in(&text);
-        if links.is_empty() {
-            self.toast("No download link found in the clipboard");
-            return;
-        }
-        let mut added = 0;
-        let mut first = String::new();
-        for l in &links {
-            if self.add(l, None, None) {
-                added += 1;
-                if first.is_empty() {
-                    first = name_from_url(l);
-                }
-            }
-        }
-        match added {
-            0 => {}
-            1 => self.toast(&format!("Capturing {first}")),
-            n => self.toast(&format!("Capturing {n} downloads")),
-        }
-    }
-
-    /// Runs on the UI thread while at least one download is active.
-    fn tick(&mut self) {
-        let now = Instant::now();
-        let dt = now.duration_since(self.last_tick).as_secs_f64().max(0.001);
-        self.last_tick = now;
-        let mut changed = false;
-        let mut finished: Vec<String> = Vec::new();
-
-        for i in 0..self.items.len() {
-            let Some(t) = self.items[i].task.clone() else { continue };
-            let d = t.downloaded.load(Relaxed);
-            let total = t.total.load(Relaxed);
-            let mut state_changed = false;
-            let mut name_to_finish = None;
-
-            {
-                let it = &mut self.items[i];
-                if it.path.is_none() {
-                    let mut m = t.meta.lock().unwrap();
-                    if let Some(n) = m.name.take() {
-                        it.name = n;
-                    }
-                    if let Some(p) = m.path.clone() {
-                        it.path = Some(p);
-                    }
-                }
-                if total > 0 {
-                    it.total = total;
-                }
-                let inst = d.saturating_sub(it.last_done) as f64 / dt;
-                it.speed = if it.speed < 1.0 { inst } else { 0.6 * it.speed + 0.4 * inst };
-                it.last_done = d;
-                it.done = d;
-                it.active = t.conns.load(Relaxed);
-                match t.state.load(Acquire) {
-                    RUNNING => {}
-                    DONE => {
-                        if let Some(p) = t.meta.lock().unwrap().path.take() {
-                            it.path = Some(p);
-                        }
-                        it.st = St::Done;
-                        it.done = it.total.max(d);
-                        it.speed = 0.0;
-                        it.finished = Some(now_secs());
-                        it.task = None;
-                        it.pausing = false;
-                        name_to_finish = Some(it.name.clone());
-                        changed = true;
-                        state_changed = true;
-                    }
-                    PAUSED => {
-                        it.st = if it.resume_after { St::Queued } else { St::Paused };
-                        it.resume_after = false;
-                        it.speed = 0.0;
-                        it.task = None;
-                        it.pausing = false;
-                        changed = true;
-                        state_changed = true;
-                    }
-                    _ => {
-                        it.st = St::Error;
-                        it.err = std::mem::take(&mut t.meta.lock().unwrap().err);
-                        it.speed = 0.0;
-                        it.task = None;
-                        it.pausing = false;
-                        changed = true;
-                        state_changed = true;
-                    }
-                }
-            }
-
-            if let Some(n) = name_to_finish {
-                finished.push(n);
-            }
-
-            let should_push = {
-                let it = &self.items[i];
-                state_changed
-                    || it.st != it.last_pushed_st
-                    || it.active != it.last_pushed_active
-                    || fmt_speed(it.speed) != it.last_pushed_speed_fmt.as_str()
-                    || (it.done.saturating_sub(it.last_pushed_done) >= 65536)
-                    || (it.total > 0 && ((it.done as f64 - it.last_pushed_done as f64) / (it.total as f64) >= 0.002))
-                    || it.task.is_none()
-            };
-            if should_push {
-                self.push_row(i);
-            }
-        }
-        let total_speed = self.refresh_stats();
-        self.sample_speed(total_speed);
-
-        let notify = self.ui.upgrade().map(|u| u.get_notifications()).unwrap_or(false);
-        for name in &finished {
-            self.toast(&format!("Finished {name}"));
-            if notify {
-                sys::notify("Download complete", name);
-            }
-        }
-        if changed || self.last_save.elapsed() > Duration::from_secs(5) {
-            self.last_save = Instant::now();
-            self.save_soon();
-        }
-        if changed {
-            self.pump_queue();
-        }
-        if !self.items.iter().any(|i| i.task.is_some()) {
-            self.tick.stop();
-            self.speeds.clear();
-            self.refresh_spark();
-            // Window already closed and nothing left to do: finish quietly.
-            if self.background && !self.busy() {
-                if notify {
-                    sys::notify("SDM finished", "All downloads are done.");
-                }
-                self.quit();
-            }
-        }
-    }
-
-    /// Pause everything and wait (briefly) for the engine to persist its state.
-    fn shutdown(&mut self) {
-        for it in &self.items {
-            if let Some(t) = &it.task {
-                t.cancel.cancel();
-            }
-        }
-        let deadline = Instant::now() + Duration::from_millis(2000);
-        while Instant::now() < deadline
-            && self.items.iter().any(|i| i.task.as_ref().is_some_and(|t| t.state.load(Acquire) == RUNNING))
-        {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        for it in &mut self.items {
-            if let Some(t) = it.task.take() {
-                it.done = t.downloaded.load(Relaxed);
-                if t.state.load(Acquire) == DONE {
-                    it.st = St::Done;
-                    it.finished = Some(now_secs());
-                    if let Some(p) = t.meta.lock().unwrap().path.take() {
-                        it.path = Some(p);
-                    }
-                    it.done = it.total.max(it.done);
-                } else if it.st == St::Running {
-                    it.st = St::Paused;
-                }
-            }
-        }
-        self.save_sync();
-    }
-
-    fn schedule_update_check(&mut self) {
-        if !self.cfg.ipc {
-            return;
-        }
-        if !crate::update::should_check_background(&self.cfg.data_dir) {
-            return;
-        }
-        let me = self.me.clone();
-        self.update_timer.start(TimerMode::SingleShot, Duration::from_secs(4), move || {
-            with(&me, |s| s.check_update_silent());
-        });
-    }
-
-    fn check_update_silent(&mut self) {
-        crate::update::touch_update_check(&self.cfg.data_dir);
-        let client = self.client.clone();
-        self.rt.spawn(async move {
-            if let Ok(info) = crate::update::check_for_update(Some(&client), None).await {
-                if info.is_newer {
-                    let _ = slint::invoke_from_event_loop(move || {
-                        with_inner(|inner| {
-                            inner.pending_update = Some(info.clone());
-                            if let Some(ui) = inner.ui.upgrade() {
-                                ui.set_update_state(2);
-                                ui.set_update_status(format!("Update v{} is available!", info.latest_version).into());
-                            }
-                        });
-                    });
-                }
-            }
-        });
-    }
-
-    fn check_update(&mut self) {
-        crate::update::touch_update_check(&self.cfg.data_dir);
-        if let Some(ui) = self.ui.upgrade() {
-            ui.set_update_state(1);
-            ui.set_update_status("Checking for updates…".into());
+    fn check_update(&mut self, silent: bool) {
+        if !silent {
+            self.set_update(UpdateState::Checking, "Checking for updates…");
         }
         let client = self.client.clone();
         self.rt.spawn(async move {
-            let res = crate::update::check_for_update(Some(&client), None).await;
-            let _ = slint::invoke_from_event_loop(move || {
-                with_inner(|inner| inner.on_update_checked(res));
-            });
+            let res = update::check(&client).await.map_err(|e| format!("{e:#}"));
+            let _ = slint::invoke_from_event_loop(move || with_ctl(move |c| c.on_update_checked(res, silent)));
         });
     }
 
-    fn on_update_checked(&mut self, res: Result<crate::update::UpdateInfo, String>) {
-        let Some(ui) = self.ui.upgrade() else { return };
+    fn on_update_checked(&mut self, res: Result<update::UpdateInfo, String>, silent: bool) {
+        if res.is_ok() {
+            update::touch_update_check(&self.cfg.data_dir);
+        }
         match res {
-            Ok(info) => {
-                if info.is_newer {
-                    self.pending_update = Some(info.clone());
-                    ui.set_update_state(2);
-                    ui.set_update_status(format!("Update v{} is available!", info.latest_version).into());
-                    self.toast(&format!("SDM v{} is available!", info.latest_version));
-                } else {
-                    self.pending_update = None;
-                    ui.set_update_state(0);
-                    ui.set_update_status(format!("SDM is up to date (v{})", info.current_version).into());
-                    self.toast("SDM is up to date");
+            Ok(info) if info.is_newer => {
+                self.set_update(UpdateState::Available, &format!("Update v{} is available!", info.latest));
+                if !silent {
+                    self.toast(&format!("SDM v{} is available!", info.latest));
                 }
+                self.pending_update = Some(info);
             }
-            Err(err) => {
-                self.pending_update = None;
-                ui.set_update_state(5);
-                ui.set_update_status(format!("Check failed: {err}").into());
-                self.toast(&format!("Update check failed: {err}"));
+            _ if silent => {}
+            Ok(_) => {
+                self.set_update(UpdateState::Idle, &format!("SDM is up to date (v{})", update::CURRENT));
+                self.toast("SDM is up to date");
+            }
+            Err(e) => {
+                self.set_update(UpdateState::Failed, &format!("Check failed: {e}"));
+                self.toast(&format!("Update check failed: {e}"));
             }
         }
     }
 
     fn apply_update(&mut self) {
-        let Some(info) = self.pending_update.clone() else {
-            self.check_update();
-            return;
-        };
-        if let Err(msg) = crate::update::check_permissions() {
-            if let Some(ui) = self.ui.upgrade() {
-                ui.set_update_state(5);
-                ui.set_update_status(msg.clone().into());
-            }
-            self.toast(&msg);
-            return;
-        }
-        if let Some(ui) = self.ui.upgrade() {
-            ui.set_update_state(3);
-            ui.set_update_status(format!("Downloading v{}…", info.latest_version).into());
-        }
-        self.toast("Downloading update…");
-        let ver = info.latest_version.clone();
+        let Some(info) = self.pending_update.clone() else { return self.check_update(false) };
+        self.set_update(UpdateState::Updating, &format!("Downloading v{}…", info.latest));
         let client = self.client.clone();
         self.rt.spawn(async move {
-            let res = crate::update::download_and_apply(Some(&client), &info).await;
+            let res = update::apply(&client, &info).await.map_err(|e| format!("{e:#}"));
             let _ = slint::invoke_from_event_loop(move || {
-                with_inner(|inner| inner.on_update_applied(res, &ver));
+                with_ctl(move |c| match res {
+                    Ok(()) => c.set_update(UpdateState::Updated, &format!("Updated to v{}! Restart to apply.", info.latest)),
+                    Err(e) => {
+                        c.set_update(UpdateState::Failed, &format!("Update failed: {e}"));
+                        c.toast(&format!("Update failed: {e}"));
+                    }
+                })
             });
         });
     }
-
-    fn on_update_applied(&mut self, res: Result<(), String>, version: &str) {
-        let Some(ui) = self.ui.upgrade() else { return };
-        match res {
-            Ok(()) => {
-                ui.set_update_state(4);
-                ui.set_update_status(format!("Updated to v{}! Restart to apply.", version).into());
-                self.toast(&format!("Updated to v{}! Restart to apply", version));
-            }
-            Err(err) => {
-                ui.set_update_state(5);
-                ui.set_update_status(format!("Update failed: {err}").into());
-                self.toast(&format!("Update failed: {err}"));
-            }
-        }
-    }
-
-    fn restart_app(&mut self) {
-        if let Err(e) = crate::update::restart_app() {
-            self.toast(&format!("Restart failed: {e}"));
-        }
-    }
 }
 
-fn settings_from_ui(ui: &MainWindow, last_win_size: &Cell<(i32, i32)>) -> Settings {
-    let size = ui.window().size();
-    let f = ui.window().scale_factor().max(0.5);
-    let (w, h) = ((size.width as f32 / f) as i32, (size.height as f32 / f) as i32);
-    let (prev_w, prev_h) = last_win_size.get();
-    let (window_width, window_height) = if w >= 760 && h >= 560 {
-        last_win_size.set((w, h));
-        (w, h)
-    } else {
-        (prev_w, prev_h)
+/// Wire UI callbacks to controller methods: `callback => |ctl, args..| expression;`
+macro_rules! bind {
+    ($ui:ident, $($cb:ident => |$c:ident $(, $a:ident)*| $body:expr;)*) => {
+        $( $ui.$cb(move |$($a),*| with_ctl(move |$c| { $body; })); )*
     };
-    Settings {
-        download_folder: ui.get_download_folder().to_string(),
-        connections: ui.get_default_conns(),
-        max_active: ui.get_max_active(),
-        speed_limit: ui.get_speed_limit(),
-        theme: ui.global::<Theme>().get_mode(),
-        clipboard: ui.get_clipboard_capture(),
-        notifications: ui.get_notifications(),
-        keep_running: ui.get_background_mode(),
-        system_titlebar: ui.get_system_titlebar(),
-        // A minimised/hidden window reports a tiny size: keep the last good one.
-        window_width,
-        window_height,
-    }
 }
 
-/// Runs on the IPC thread: hand the request to the UI thread and wait for its answer.
-fn dispatch_to_ui(req: ipc::Request) -> ipc::Reply {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let queued = slint::invoke_from_event_loop(move || {
-        let state = INNER.with(|c| c.borrow().as_ref().and_then(|w| w.upgrade()));
-        let reply = match state {
-            Some(rc) => match rc.try_borrow_mut() {
-                Ok(mut g) => g.handle_ipc(req),
-                Err(_) => ipc::Reply::err("SDM is busy, try again"),
-            },
-            None => ipc::Reply::err("SDM is shutting down"),
-        };
-        let _ = tx.send(reply);
-    });
-    if queued.is_err() {
-        return ipc::Reply::err("SDM is shutting down");
-    }
-    rx.recv_timeout(Duration::from_secs(8)).unwrap_or_else(|_| ipc::Reply::err("SDM did not answer in time"))
-}
-
-fn with<R>(me: &RcWeak<RefCell<Inner>>, f: impl FnOnce(&mut Inner) -> R) -> Option<R> {
-    let rc = me.upgrade()?;
-    let mut g = rc.try_borrow_mut().ok()?;
-    Some(f(&mut g))
-}
-
-fn with_inner<R>(f: impl FnOnce(&mut Inner) -> R) -> Option<R> {
-    let rc = INNER.with(|c| c.borrow().as_ref().and_then(|w| w.upgrade()))?;
-    let mut g = rc.try_borrow_mut().ok()?;
-    Some(f(&mut g))
+pub struct App {
+    ctl: Rc<RefCell<Ctl>>,
+    _slow: Timer,
+    _ipc: Option<ipc::Server>,
+    _rt: tokio::runtime::Runtime,
 }
 
 impl App {
-    pub fn install(ui: &MainWindow, cfg: Config) -> App {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .max_blocking_threads(48)
-            .enable_all()
-            .build()
-            .expect("tokio runtime");
+    /// Connect `ui` to a new controller. With `cfg.ipc`, fails with `AddrInUse`
+    /// if another SDM instance owns the data directory.
+    pub fn install(ui: &MainWindow, cfg: Config) -> std::io::Result<App> {
+        let ipc_server = if cfg.ipc {
+            match ipc::Server::start(&cfg.data_dir, Arc::new(dispatch_to_ui)) {
+                Ok(s) => Some(s),
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => return Err(e),
+                Err(e) => {
+                    eprintln!("sdm: browser/CLI integration unavailable: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(workers).max_blocking_threads(16).enable_all().build()?;
 
-        // ---- settings -> UI (before any callbacks are connected) ----------
+        // ---- settings -> UI ---------------------------------------------------
         let s = store::load_settings(&cfg.data_dir);
-        ui.set_download_folder(s.download_folder.clone().into());
+        ui.set_download_folder(s.download_folder.as_str().into());
         ui.set_default_conns(s.connections.clamp(1, 32));
         ui.set_max_active(s.max_active.clamp(1, 8));
         ui.set_speed_limit(s.speed_limit.clamp(0, SPEED_LIMITS.len() as i32 - 1));
@@ -1125,241 +1083,123 @@ impl App {
         // SDM draws its own header bar unless asked not to (setting, or SDM_SYSTEM_TITLEBAR=1
         // as an escape hatch should a compositor misbehave).
         ui.set_custom_frame(!(s.system_titlebar || std::env::var_os("SDM_SYSTEM_TITLEBAR").is_some()));
-        ui.set_version(env!("CARGO_PKG_VERSION").into());
+        ui.set_version(ipc::VERSION.into());
         if s.window_width >= 760 && s.window_height >= 560 {
             ui.window().set_size(slint::LogicalSize::new(s.window_width as f32, s.window_height as f32));
         }
         ui.global::<Theme>().set_mode(s.theme.clamp(0, 2));
+        ui.set_ext_state(if install::is_installed() { ExtState::Ready } else { ExtState::NotSetUp });
 
-        // ---- history ----------------------------------------------------------
-        let saved = store::load_history(&cfg.data_dir);
-        let items: Vec<Item> = saved
-            .iter()
-            .map(|s| Item {
-                id: s.id,
-                url: s.url.clone(),
-                name: s.name.clone(),
-                dir: PathBuf::from(&s.dir),
-                path: s.path.as_ref().map(PathBuf::from),
-                total: s.total,
-                done: s.done,
-                conns: s.connections,
-                st: if s.complete { St::Done } else { St::Paused },
-                pausing: false,
-                resume_after: false,
-                speed: 0.0,
-                last_done: s.done,
-                active: 0,
-                err: String::new(),
-                finished: s.finished,
-                task: None,
-                headers: s.headers.clone(),
-                last_pushed_done: s.done,
-                last_pushed_speed_fmt: SharedString::new(),
-                last_pushed_st: if s.complete { St::Done } else { St::Paused },
-                last_pushed_active: 0,
-            })
-            .collect();
-        let model = Rc::new(VecModel::from(items.iter().map(to_row).collect::<Vec<_>>()));
-        // The sidebar filters (All / Active / Completed / Stopped) are a view on one model.
-        let page = Rc::new(std::cell::Cell::new(0i32));
+        // ---- history: one model, the sidebar pages are filtered views of it ---------
+        let items: Vec<Item> = store::load_history(&cfg.data_dir).into_iter().map(Item::from_saved).collect();
+        let model = Rc::new(VecModel::from(items.iter().map(Item::row).collect::<Vec<_>>()));
+        let page = Rc::new(Cell::new(0));
         let filtered = Rc::new(slint::FilterModel::new(model.clone(), {
             let page = page.clone();
             move |d: &DownloadItem| match page.get() {
-                1 => matches!(d.status.as_str(), "downloading" | "queued"),
-                2 => d.status == "done",
-                3 => matches!(d.status.as_str(), "paused" | "error"),
+                1 => matches!(d.status, Status::Downloading | Status::Queued),
+                2 => d.status == Status::Done,
+                3 => matches!(d.status, Status::Paused | Status::Error),
                 _ => true,
             }
         }));
         ui.set_downloads(ModelRc::from(filtered.clone()));
-        ui.on_page_changed({
-            let (page, filtered) = (page.clone(), filtered.clone());
-            move |p| {
-                page.set(p);
-                filtered.reset();
-            }
+        ui.on_page_changed(move |p| {
+            page.set(p);
+            filtered.reset();
         });
 
-        let last_win_size = Rc::new(Cell::new((s.window_width, s.window_height)));
-        let data_dir = cfg.data_dir.clone();
-        let ipc_enabled = cfg.ipc;
-        let inner = Rc::new_cyclic(|me| {
-            RefCell::new(Inner {
-                ui: ui.as_weak(),
-                rt: rt.handle().clone(),
-                client: engine::client().expect("http client"),
-                limiter: RateLimiter::new(SPEED_LIMITS[s.speed_limit.clamp(0, SPEED_LIMITS.len() as i32 - 1) as usize]),
-                next_id: items.iter().map(|i| i.id).max().unwrap_or(0) + 1,
-                items,
-                model,
-                cfg,
-                tick: Timer::default(),
-                save: Timer::default(),
-                update_timer: Timer::default(),
-                last_tick: Instant::now(),
-                last_save: Instant::now(),
-                background: false,
-                speeds: VecDeque::new(),
-                last_sample: Instant::now(),
-                me: me.clone(),
-                pending_update: None,
-                last_win_size: last_win_size.clone(),
+        let check_updates = cfg.ipc && update::should_check_background(&cfg.data_dir);
+        let ctl = Rc::new(RefCell::new(Ctl {
+            ui: ui.as_weak(),
+            rt: rt.handle().clone(),
+            client: engine::client().map_err(std::io::Error::other)?,
+            limiter: RateLimiter::new(speed_limit(s.speed_limit)),
+            next_id: items.iter().map(|i| i.id).max().unwrap_or(0) + 1,
+            items,
+            model,
+            cfg,
+            tick: Timer::default(),
+            save: Timer::default(),
+            settings: Timer::default(),
+            update_timer: Timer::default(),
+            background: false,
+            speeds: VecDeque::new(),
+            last_sample: Instant::now(),
+            pending_update: None,
+            restart: false,
+            win_size: (s.window_width, s.window_height),
+        }));
+        CTL.with(|c| *c.borrow_mut() = Rc::downgrade(&ctl));
+        ctl.borrow().refresh_stats();
+        if check_updates {
+            ctl.borrow().update_timer.start(TimerMode::SingleShot, Duration::from_secs(4), || with_ctl(|c| c.check_update(true)));
+        }
+
+        // ---- UI callbacks -------------------------------------------------------
+        ui.on_add_advanced(|url, folder, conns| {
+            let dir = (!folder.trim().is_empty()).then(|| PathBuf::from(folder.as_str()));
+            CTL.with(|c| {
+                c.borrow()
+                    .upgrade()
+                    .is_some_and(|rc| rc.borrow_mut().add(&url, dir, Some(conns), Vec::new(), None) != Added::Invalid)
             })
         });
-        inner.borrow().refresh_stats();
-        inner.borrow_mut().schedule_update_check();
-        let me = Rc::downgrade(&inner);
-        INNER.with(|c| *c.borrow_mut() = Some(me.clone()));
-        ui.set_ext_state(if ipc::install::is_installed() { 1 } else { 0 });
-
-        // Listen for the browser extension / `sdm <url>` from a second launch.
-        let ipc_server = if ipc_enabled {
-            let handler: ipc::Handler = Arc::new(dispatch_to_ui);
-            ipc::Server::start(&data_dir, env!("CARGO_PKG_VERSION"), handler).ok()
-        } else {
-            None
-        };
-
-        // ---- UI callbacks -------------------------------------------------
-        ui.on_add_quick({
-            let (me, w) = (me.clone(), ui.as_weak());
-            move |url| {
-                if with(&me, |s| s.add(&url, None, None)) == Some(true) {
-                    if let Some(ui) = w.upgrade() {
-                        ui.set_link_text(SharedString::new());
-                    }
-                }
-            }
-        });
-        ui.on_add_advanced({
-            let me = me.clone();
-            move |url, folder, conns| {
-                with(&me, |s| s.add(&url, Some(PathBuf::from(folder.as_str())), Some(conns)));
-            }
-        });
-        ui.on_setup_extension({
-            let me = me.clone();
-            move || {
-                with(&me, |s| s.setup_extension());
-            }
-        });
-        ui.on_limits_changed({
-            let me = me.clone();
-            move || {
-                with(&me, |s| s.apply_limits());
-            }
-        });
-        ui.on_paste_requested({
-            let me = me.clone();
-            move || {
-                with(&me, |s| s.paste());
-            }
-        });
-        ui.on_toggle({
-            let me = me.clone();
-            move |id| {
-                with(&me, |s| s.toggle(id));
-            }
-        });
-        ui.on_retry({
-            let me = me.clone();
-            move |id| {
-                with(&me, |s| s.toggle(id));
-            }
-        });
-        ui.on_remove({
-            let me = me.clone();
-            move |id| {
-                with(&me, |s| s.remove(id));
-            }
-        });
-        ui.on_open_folder({
-            let me = me.clone();
-            move |id| {
-                with(&me, |s| s.open_folder(id));
-            }
-        });
-        ui.on_open_file({
-            let me = me.clone();
-            move |id| {
-                with(&me, |s| s.open_file(id));
-            }
-        });
-        ui.on_copy_link({
-            let me = me.clone();
-            move |id| {
-                with(&me, |s| s.copy_link(id));
-            }
-        });
-        ui.on_browse_folder({
-            let (w, handle) = (ui.as_weak(), rt.handle().clone());
-            move || {
-                let Some(ui) = w.upgrade() else { return };
-                let start = PathBuf::from(ui.get_download_folder().as_str());
-                let w2 = w.clone();
-                handle.spawn(async move {
-                    let pick = rfd::AsyncFileDialog::new().set_title("Choose download folder").set_directory(start).pick_folder().await;
-                    let _ = slint::invoke_from_event_loop(move || {
-                        let Some(ui) = w2.upgrade() else { return };
-                        if let Some(f) = pick {
-                            ui.set_download_folder(f.path().to_string_lossy().into_owned().into());
-                        }
-                    });
-                });
-            }
+        bind!(ui,
+            on_add_quick => |c, url| c.add_quick(&url);
+            on_paste_requested => |c| c.paste();
+            on_toggle => |c, id| c.toggle(id);
+            on_remove => |c, id| c.remove(id);
+            on_open_folder => |c, id| c.open_folder(id);
+            on_open_file => |c, id| c.open_file(id);
+            on_copy_link => |c, id| c.copy_link(id);
+            on_browse_folder => |c, for_dialog| c.browse_folder(for_dialog);
+            on_setup_extension => |c| c.setup_extension();
+            on_limits_changed => |c| c.apply_limits();
+            on_pause_all => |c| c.pause_all();
+            on_resume_all => |c| c.resume_all();
+            on_clear_done => |c| c.clear_done();
+            on_open_download_folder => |c| c.open_download_folder();
+            on_quit_requested => |c| c.quit();
+            on_check_update => |c| c.check_update(false);
+            on_apply_update => |c| c.apply_update();
+            on_restart_app => |c| c.restart();
+            // Settings are saved a moment after the last change.
+            on_settings_changed => |c| c.settings.start(TimerMode::SingleShot, Duration::from_millis(400), || with_ctl(|c| c.save_settings()));
+        );
+        // Closing the window: keep going in the background, or pause everything and quit.
+        ui.window().on_close_requested(|| {
+            with_ctl(|c| c.on_window_close());
+            CloseRequestResponse::HideWindow
         });
 
-        // Settings are saved a moment after the last change.
-        let settings_timer = Rc::new(Timer::default());
-        ui.on_settings_changed({
-            let (w, t, dir, win_sz) = (ui.as_weak(), settings_timer.clone(), data_dir.clone(), last_win_size.clone());
-            move || {
-                let (w, dir, win_sz) = (w.clone(), dir.clone(), win_sz.clone());
-                t.start(TimerMode::SingleShot, Duration::from_millis(400), move || {
-                    let Some(ui) = w.upgrade() else { return };
-                    store::save_settings(&dir, &settings_from_ui(&ui, &win_sz));
-                });
-            }
-        });
-
-        // Window management for SDM's own header bar.
-        ui.on_begin_drag({
+        // Window management for SDM's own header bar (no controller state involved).
+        let with_win = |f: fn(&winit::window::Window)| {
             let w = ui.as_weak();
             move || {
                 if let Some(ui) = w.upgrade() {
-                    ui.window().with_winit_window(|win| {
-                        let _ = win.drag_window();
-                    });
+                    ui.window().with_winit_window(f);
                 }
             }
-        });
+        };
+        ui.on_begin_drag(with_win(|win| drop(win.drag_window())));
+        ui.on_toggle_maximize(with_win(|win| win.set_maximized(!win.is_maximized())));
         ui.on_begin_resize({
             let w = ui.as_weak();
             move |dir| {
                 use winit::window::ResizeDirection as D;
-                let d = match dir.as_str() {
-                    "n" => D::North,
-                    "s" => D::South,
-                    "e" => D::East,
-                    "w" => D::West,
-                    "ne" => D::NorthEast,
-                    "nw" => D::NorthWest,
-                    "se" => D::SouthEast,
-                    _ => D::SouthWest,
+                let d = match dir {
+                    ResizeDir::N => D::North,
+                    ResizeDir::S => D::South,
+                    ResizeDir::E => D::East,
+                    ResizeDir::W => D::West,
+                    ResizeDir::Ne => D::NorthEast,
+                    ResizeDir::Nw => D::NorthWest,
+                    ResizeDir::Se => D::SouthEast,
+                    ResizeDir::Sw => D::SouthWest,
                 };
                 if let Some(ui) = w.upgrade() {
-                    ui.window().with_winit_window(|win| {
-                        let _ = win.drag_resize_window(d);
-                    });
-                }
-            }
-        });
-        ui.on_toggle_maximize({
-            let w = ui.as_weak();
-            move || {
-                if let Some(ui) = w.upgrade() {
-                    ui.window().with_winit_window(|win| win.set_maximized(!win.is_maximized()));
+                    ui.window().with_winit_window(|win| drop(win.drag_resize_window(d)));
                 }
             }
         });
@@ -1377,92 +1217,80 @@ impl App {
                 if let Some(ui) = w.upgrade() {
                     // Maximised / fullscreen windows have square corners and no edge grips.
                     let squared = ui.window().with_winit_window(|win| win.is_maximized() || win.fullscreen().is_some()).unwrap_or(false);
-                    if ui.get_squared() != squared {
-                        ui.set_squared(squared);
-                    }
+                    ui.set_squared(squared);
                 }
-            }
-        });
-
-        // Closing the window: keep going in the background, or pause everything and quit.
-        ui.window().on_close_requested({
-            let me = me.clone();
-            move || {
-                with(&me, |s| s.on_window_close());
-                CloseRequestResponse::HideWindow
-            }
-        });
-        ui.on_quit_requested({
-            let me = me.clone();
-            move || {
-                with(&me, |s| s.quit());
-            }
-        });
-        ui.on_pause_all({
-            let me = me.clone();
-            move || {
-                with(&me, |s| s.pause_all());
-            }
-        });
-        ui.on_resume_all({
-            let me = me.clone();
-            move || {
-                with(&me, |s| s.resume_all());
-            }
-        });
-        ui.on_clear_done({
-            let me = me.clone();
-            move || {
-                with(&me, |s| s.clear_done());
-            }
-        });
-        ui.on_open_download_folder({
-            let me = me.clone();
-            move || {
-                with(&me, |s| s.open_download_folder());
-            }
-        });
-        ui.on_check_update({
-            let me = me.clone();
-            move || {
-                with(&me, |s| s.check_update());
-            }
-        });
-        ui.on_apply_update({
-            let me = me.clone();
-            move || {
-                with(&me, |s| s.apply_update());
-            }
-        });
-        ui.on_restart_app({
-            let me = me.clone();
-            move || {
-                with(&me, |s| s.restart_app());
             }
         });
 
         // Keep "Finished 4 minutes ago" fresh.
         let slow = Timer::default();
-        slow.start(TimerMode::Repeated, Duration::from_secs(30), {
-            let me = me.clone();
-            move || {
-                with(&me, |s| {
-                    for i in 0..s.items.len() {
-                        if s.items[i].st == St::Done {
-                            s.push_row(i);
-                        }
-                    }
-                });
-            }
-        });
+        slow.start(TimerMode::Repeated, Duration::from_secs(30), || with_ctl(|c| c.sync_all()));
 
-        App { inner, _slow: slow, _settings_timer: settings_timer, _ipc: ipc_server, _rt: rt }
+        Ok(App { ctl, _slow: slow, _ipc: ipc_server, _rt: rt })
     }
 
-    /// Start a download from outside the UI (command line, browser extension).
+    /// Did the user ask for a restart (after an update)?
+    pub fn restart_requested(&self) -> bool {
+        self.ctl.borrow().restart
+    }
+
+    /// Start a download from outside the UI (command line).
     pub fn add_url(&self, url: &str) {
-        if let Ok(mut g) = self.inner.try_borrow_mut() {
-            g.add(url, None, None);
+        self.ctl.borrow_mut().add(url, None, None, Vec::new(), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_item() -> Item {
+        Item {
+            id: 1,
+            url: "https://example.com/file.bin".into(),
+            name: "file.bin".into(),
+            dir: PathBuf::from("/tmp"),
+            path: None,
+            total: 100_000_000,
+            done: 0,
+            conns: 8,
+            headers: Vec::new(),
+            state: State::Queued,
+            speed: 0.0,
+            samples: VecDeque::new(),
+            notify_capture: false,
         }
+    }
+
+    #[test]
+    fn speed_stays_stable_under_bursty_ticks() {
+        let mut it = test_item();
+        let mut t = Instant::now();
+        // Connecting phase should stay at 0 B/s.
+        for _ in 0..5 {
+            t += Duration::from_millis(120);
+            it.update_speed(t, 0, false);
+            assert_eq!(it.speed, 0.0);
+        }
+        // Simulate 8 MB/s average arriving in alternating +40% / -40% 120ms bursts.
+        let mut received = 0u64;
+        let avg_per_tick = 960_000u64; // 8_000_000 B/s * 0.12s
+        let mut steady_speeds = Vec::new();
+        for step in 0..40 {
+            t += Duration::from_millis(120);
+            let delta = if step % 2 == 0 { (avg_per_tick as f64 * 1.4) as u64 } else { (avg_per_tick as f64 * 0.6) as u64 };
+            received += delta;
+            it.update_speed(t, received, false);
+            if step >= 20 {
+                steady_speeds.push(it.speed);
+            }
+        }
+        for s in steady_speeds {
+            assert!((s - 8_000_000.0).abs() < 400_000.0, "expected ~8 MB/s, got {s}");
+        }
+        t += Duration::from_millis(120);
+        it.update_speed(t, received, true);
+        assert_eq!(it.speed, 0.0);
+        assert!(it.samples.is_empty());
     }
 }

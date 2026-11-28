@@ -1,13 +1,12 @@
 import { Theme } from "theme.slint";
 import { Button, Toggle, ConnSlider, Segmented, Card } from "components.slint";
+import { UpdateState, ExtState } from "types.slint";
 
 // A titled group of rows inside a card.
 component Group inherits VerticalLayout {
     in property <string> title;
-    in property <string> description;
     spacing: 8px;
     Text { text: root.title; color: Theme.fg; font-size: 14px; font-weight: 700; }
-    if root.description != "" : Text { text: root.description; color: Theme.dim; font-size: 13px; wrap: word-wrap; }
     Card {
         VerticalLayout { @children }
     }
@@ -15,9 +14,9 @@ component Group inherits VerticalLayout {
 
 component Row inherits Rectangle {
     in property <string> title;
-    in property <string> subtitle;
+    in property <string> value;
     in property <bool> divider: true;
-    min-height: 60px;
+    min-height: 56px;
     if root.divider : Rectangle { y: 0; height: 1px; background: Theme.separator; }
     HorizontalLayout {
         padding-left: 16px;
@@ -29,7 +28,7 @@ component Row inherits Rectangle {
             alignment: center;
             horizontal-stretch: 1;
             Text { text: root.title; color: Theme.fg; font-size: 15px; overflow: elide; }
-            if root.subtitle != "" : Text { text: root.subtitle; color: Theme.dim; font-size: 13px; wrap: word-wrap; }
+            if root.value != "" : Text { text: root.value; color: Theme.dim; font-size: 13px; wrap: word-wrap; }
         }
         VerticalLayout { alignment: center; @children }
     }
@@ -38,12 +37,11 @@ component Row inherits Rectangle {
 component SliderRow inherits Rectangle {
     in property <string> title;
     in property <string> value-text;
-    in property <string> hint;
     in property <bool> divider: true;
     in property <int> min: 1;
     in property <int> max: 32;
     in-out property <int> value: 8;
-    height: root.hint == "" ? 80px : 98px;
+    height: 76px;
     if root.divider : Rectangle { y: 0; height: 1px; background: Theme.separator; }
     VerticalLayout {
         padding-left: 16px;
@@ -55,8 +53,22 @@ component SliderRow inherits Rectangle {
             Text { text: root.title; color: Theme.fg; font-size: 15px; horizontal-stretch: 1; }
             Text { text: root.value-text; color: Theme.dim; font-size: 15px; }
         }
-        if root.hint != "" : Text { text: root.hint; color: Theme.dim; font-size: 13px; }
         ConnSlider { min: root.min; max: root.max; value <=> root.value; }
+    }
+}
+
+// Centered column of groups that scrolls when the window is short.
+component ScrollPage inherits Flickable {
+    content-height: content.preferred-height + 48px;
+    content := VerticalLayout {
+        x: 0;
+        y: 24px;
+        width: root.width;
+        padding-left: max(24px, (root.width - 640px) / 2);
+        padding-right: max(24px, (root.width - 640px) / 2);
+        spacing: 24px;
+        alignment: start;
+        @children
     }
 }
 
@@ -71,8 +83,8 @@ export component PreferencesPage inherits Rectangle {
     in-out property <int> theme-mode: 0;
     in-out property <bool> system-titlebar: false;
     in property <string> version;
-    in-out property <string> update-status: "";
-    in-out property <int> update-state: 0;
+    in property <string> update-status;
+    in property <UpdateState> update-state;
     callback browse();
     callback theme-changed(int);
     callback check-update();
@@ -81,134 +93,113 @@ export component PreferencesPage inherits Rectangle {
 
     property <[string]> limit-labels: ["Unlimited", "512 KB/s", "1 MB/s", "2 MB/s", "5 MB/s", "10 MB/s", "20 MB/s", "50 MB/s"];
 
-    Flickable {
-        viewport-height: content.preferred-height + 48px;
-        content := VerticalLayout {
-            x: 0;
-            y: 24px;
-            width: parent.width;
-            padding-left: max(24px, (parent.width - 640px) / 2);
-            padding-right: max(24px, (parent.width - 640px) / 2);
-            spacing: 24px;
-            alignment: start;
+    ScrollPage {
 
-            Group {
-                title: "Downloads";
-                Row {
-                    title: "Download folder";
-                    subtitle: root.folder;
-                    divider: false;
-                    Button { text: "Choose…"; clicked => { root.browse(); } }
-                }
-                SliderRow { title: "Connections per download"; value-text: root.conns + ""; min: 1; max: 32; value <=> root.conns; hint: "More connections are usually faster. Some servers limit them."; }
-                SliderRow { title: "Downloads at the same time"; value-text: root.max-active + ""; min: 1; max: 8; value <=> root.max-active; hint: "Extra downloads wait in the queue."; }
-                SliderRow { title: "Speed limit"; value-text: root.limit-labels[root.speed-limit]; min: 0; max: 7; value <=> root.speed-limit; hint: "Applies to all downloads together."; }
+        Group {
+            title: "Downloads";
+            Row {
+                title: "Download folder";
+                value: root.folder;
+                divider: false;
+                Button { text: "Choose…"; clicked => { root.browse(); } }
             }
+            SliderRow { title: "Connections per download"; value-text: root.conns + ""; min: 1; max: 32; value <=> root.conns; }
+            SliderRow { title: "Concurrent downloads"; value-text: root.max-active + ""; min: 1; max: 8; value <=> root.max-active; }
+            SliderRow { title: "Speed limit"; value-text: root.limit-labels[root.speed-limit]; min: 0; max: 7; value <=> root.speed-limit; }
+        }
 
-            Group {
-                title: "Behavior";
-                Row {
-                    title: "Capture links with Ctrl+V";
-                    subtitle: "Paste a link anywhere in the window to start downloading";
-                    divider: false;
-                    Toggle { checked <=> root.clipboard; }
-                }
-                Row {
-                    title: "Notifications";
-                    subtitle: "Tell me when a download finishes";
-                    Toggle { checked <=> root.notify; }
-                }
-                Row {
-                    title: "Keep running in the background";
-                    subtitle: "Closing the window doesn't stop downloads";
-                    Toggle { checked <=> root.keep-running; }
-                }
+        Group {
+            title: "Behavior";
+            Row {
+                title: "Paste links with Ctrl+V";
+                divider: false;
+                Toggle { checked <=> root.clipboard; }
             }
+            Row {
+                title: "Notifications";
+                Toggle { checked <=> root.notify; }
+            }
+            Row {
+                title: "Keep running in background";
+                Toggle { checked <=> root.keep-running; }
+            }
+        }
 
-            Group {
-                title: "Appearance";
-                Row {
-                    title: "Style";
-                    subtitle: "Follow the system, or always light or dark";
-                    divider: false;
-                    Segmented {
-                        width: 240px;
-                        options: ["System", "Light", "Dark"];
-                        current <=> root.theme-mode;
-                        changed(i) => { root.theme-changed(i); }
-                    }
-                }
-                Row {
-                    title: "Use the system title bar";
-                    subtitle: "Draws the regular window frame instead of SDM's own header bar. Applies after restart";
-                    Toggle { checked <=> root.system-titlebar; }
+        Group {
+            title: "Appearance";
+            Row {
+                title: "Theme";
+                divider: false;
+                Segmented {
+                    width: 240px;
+                    options: ["System", "Light", "Dark"];
+                    current <=> root.theme-mode;
+                    changed(i) => { root.theme-changed(i); }
                 }
             }
+            Row {
+                title: "System title bar";
+                Toggle { checked <=> root.system-titlebar; }
+            }
+        }
 
-            Group {
-                title: "About & Updates";
-                Row {
-                    title: "Smart Download Manager (SDM)";
-                    subtitle: "Version " + root.version + " · fast, light, with browser capture";
-                    divider: false;
-                    Image { source: @image-url("app-icon.png"); width: 44px; height: 44px; }
-                }
-                Row {
-                    title: "Software update";
-                    subtitle: root.update-status != "" ? root.update-status : "Check for the latest release";
-                    divider: true;
-                    if root.update-state == 0 : Button { text: "Check for Updates"; clicked => { root.check-update(); } }
-                    if root.update-state == 1 : Text { text: "Checking…"; color: Theme.dim; font-size: 13px; vertical-alignment: center; }
-                    if root.update-state == 2 : Button { text: "Update Now"; suggested: true; clicked => { root.apply-update(); } }
-                    if root.update-state == 3 : Text { text: "Updating…"; color: Theme.accent-text; font-size: 13px; font-weight: 700; vertical-alignment: center; }
-                    if root.update-state == 4 : Button { text: "Restart Now"; suggested: true; clicked => { root.restart-app(); } }
-                    if root.update-state == 5 : Button { text: "Retry"; clicked => { root.check-update(); } }
-                }
+        Group {
+            title: "About & Updates";
+            Row {
+                title: "SDM";
+                value: "v" + root.version;
+                divider: false;
+                Image { source: @image-url("../../../packaging/icons/sdm-256.png"); width: 44px; height: 44px; }
+            }
+            Row {
+                title: "Software update";
+                value: root.update-status;
+                divider: true;
+                if root.update-state == UpdateState.idle : Button { text: "Check for Updates"; clicked => { root.check-update(); } }
+                if root.update-state == UpdateState.checking : Text { text: "Checking…"; color: Theme.dim; font-size: 13px; vertical-alignment: center; }
+                if root.update-state == UpdateState.available : Button { text: "Update Now"; suggested: true; clicked => { root.apply-update(); } }
+                if root.update-state == UpdateState.updating : Text { text: "Updating…"; color: Theme.accent-text; font-size: 13px; font-weight: 700; vertical-alignment: center; }
+                if root.update-state == UpdateState.updated : Button { text: "Restart Now"; suggested: true; clicked => { root.restart-app(); } }
+                if root.update-state == UpdateState.failed : Button { text: "Retry"; clicked => { root.check-update(); } }
             }
         }
     }
 }
 
 export component ExtensionPage inherits Rectangle {
-    in property <int> ext-state: 0;
+    in property <ExtState> ext-state;
     callback setup();
 
-    Flickable {
-        viewport-height: content.preferred-height + 48px;
-        content := VerticalLayout {
-            x: 0;
-            y: 24px;
-            width: parent.width;
-            padding-left: max(24px, (parent.width - 640px) / 2);
-            padding-right: max(24px, (parent.width - 640px) / 2);
-            spacing: 24px;
-            alignment: start;
+    ScrollPage {
 
-            Group {
-                title: "Browser extension";
-                description: "Send downloads from Chrome, Edge, Brave and Firefox straight to SDM, including sites that need you to be logged in.";
-                Row {
-                    title: "Status";
-                    subtitle: root.ext-state == 2 ? "The extension is talking to SDM" : root.ext-state == 1 ? "Ready. Now load the extension in your browser" : "Not set up yet";
-                    divider: false;
-                    Text {
-                        text: root.ext-state == 2 ? "Connected" : root.ext-state == 1 ? "Ready" : "Not set up";
-                        color: root.ext-state == 2 ? Theme.success : root.ext-state == 1 ? Theme.accent-text : Theme.warning;
-                        font-size: 14px;
-                        font-weight: 700;
-                    }
-                }
-                Row {
-                    title: root.ext-state == 0 ? "Set up" : "Run setup again";
-                    subtitle: "Links SDM to your browsers and opens the extension folder";
-                    Button { text: root.ext-state == 0 ? "Set Up" : "Set Up Again"; suggested: root.ext-state == 0; clicked => { root.setup(); } }
+        Group {
+            title: "Browser extension";
+            Row {
+                title: "Status";
+                divider: false;
+                Text {
+                    text: root.ext-state == ExtState.connected ? "Connected" : root.ext-state == ExtState.ready ? "Ready" : "Not set up";
+                    color: root.ext-state == ExtState.connected ? Theme.success : root.ext-state == ExtState.ready ? Theme.accent-text : Theme.warning;
+                    font-size: 14px;
+                    font-weight: 700;
                 }
             }
+            Row {
+                title: "Native host & extension";
+                Button { text: root.ext-state == ExtState.not-set-up ? "Set Up" : "Set Up Again"; suggested: root.ext-state == ExtState.not-set-up; clicked => { root.setup(); } }
+            }
+        }
 
-            Group {
-                title: "Load the extension";
-                Row { title: "Chrome, Edge, Brave"; subtitle: "Open the extensions page, turn on Developer mode, choose Load unpacked and pick the “chromium” folder"; divider: false; }
-                Row { title: "Firefox"; subtitle: "Open about:debugging, This Firefox, Load Temporary Add-on and pick manifest.json in the “firefox” folder"; }
+        Group {
+            title: "Extension targets";
+            Row {
+                title: "Chromium";
+                divider: false;
+                Text { text: "chromium/"; color: Theme.dim; font-size: 13px; }
+            }
+            Row {
+                title: "Firefox";
+                Text { text: "firefox/manifest.json"; color: Theme.dim; font-size: 13px; }
             }
         }
     }

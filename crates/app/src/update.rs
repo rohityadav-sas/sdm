@@ -1,303 +1,176 @@
-//! In-app self-update module.
-//! Checks GitHub Releases, downloads release archive, and replaces
-//! current executable and companion helper using `self-replace`.
+//! Self-update from GitHub Releases. Every release carries one raw binary per
+//! platform (`sdm-linux-x86_64`, `sdm-windows-x86_64.exe`, ...) and a
+//! `SHA256SUMS` file; the download is verified before it replaces the running
+//! executable.
 
-use anyhow::Result;
-use std::io::Read;
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 pub const GITHUB_REPO: &str = "rohityadav-sas/sdm";
-pub const MAX_BINARY_SIZE: u64 = 64 * 1024 * 1024;
+pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone)]
 pub struct UpdateInfo {
-    pub latest_version: String,
-    pub current_version: String,
+    pub latest: String,
     pub is_newer: bool,
-    pub asset_name: String,
-    pub download_url: String,
+    pub url: String,
+    pub sha256: String,
 }
 
-pub fn target_asset_suffix() -> Option<&'static str> {
+/// The running executable, remembered from the first call: after an update has
+/// replaced the file, Linux reports `current_exe()` as "... (deleted)".
+pub fn exe() -> std::io::Result<&'static Path> {
+    static EXE: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(path) = EXE.get() {
+        return Ok(path);
+    }
+    let path = std::env::current_exe()?;
+    Ok(EXE.get_or_init(|| path))
+}
+
+/// This platform's release asset, e.g. `sdm-linux-x86_64`.
+/// Returns `None` for targets without published CI release binaries.
+pub fn asset_name() -> Option<String> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("windows", "x86_64") => Some("windows-x86_64.zip"),
-        ("windows", "aarch64") => Some("windows-arm64.zip"),
-        ("linux", "x86_64") => Some("linux-x86_64.zip"),
-        ("linux", "aarch64") => Some("linux-arm64.zip"),
-        ("macos", "x86_64") => Some("macos-x86_64.zip"),
-        ("macos", "aarch64") => Some("macos-arm64.zip"),
+        ("linux", "x86_64") => Some("sdm-linux-x86_64".into()),
+        ("windows", "x86_64") => Some("sdm-windows-x86_64.exe".into()),
+        ("macos", "aarch64") => Some("sdm-macos-arm64".into()),
         _ => None,
     }
 }
 
-pub fn parse_semver(v: &str) -> Option<semver::Version> {
-    let clean = v.trim().strip_prefix('v').unwrap_or(v.trim());
-    semver::Version::parse(clean).ok()
+fn version(v: &str) -> Option<(u64, u64, u64)> {
+    let mut it = v.trim().trim_start_matches('v').split(['.', '-', '+']).map(|p| p.parse().ok());
+    Some((it.next()??, it.next()??, it.next()??))
 }
 
-pub fn is_newer_version(latest: &str, current: &str) -> bool {
-    match (parse_semver(latest), parse_semver(current)) {
-        (Some(l), Some(c)) => l > c,
-        _ => false,
-    }
+pub fn is_newer(latest: &str, current: &str) -> bool {
+    matches!((version(latest), version(current)), (Some(l), Some(c)) if l > c)
 }
 
-pub fn current_version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
+#[derive(Deserialize)]
+struct Release {
+    tag_name: String,
+    assets: Vec<Asset>,
 }
 
-pub fn binary_name() -> &'static str {
-    if cfg!(windows) { "sdm.exe" } else { "sdm" }
+#[derive(Deserialize)]
+struct Asset {
+    name: String,
+    browser_download_url: String,
 }
 
-pub fn host_binary_name() -> &'static str {
-    if cfg!(windows) { "sdm-host.exe" } else { "sdm-host" }
-}
-
-/// Check if the installation directory is writable by the current user.
-pub fn check_permissions() -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| format!("Cannot locate current executable: {e}"))?;
-    if let Some(parent) = exe.parent() {
-        let test_file = parent.join(format!(".sdm_update_test_{}", std::process::id()));
-        match std::fs::File::create(&test_file) {
-            Ok(_) => {
-                let _ = std::fs::remove_file(test_file);
-                Ok(())
-            }
-            Err(_) => Err(format!(
-                "SDM is installed in a system directory ({}). Please update using your system package manager.",
-                parent.display()
-            )),
-        }
-    } else {
-        Ok(())
-    }
-}
-
-/// Query GitHub Releases API for the latest version.
-pub async fn check_for_update(client: Option<&engine::Client>, repo_override: Option<&str>) -> Result<UpdateInfo, String> {
-    let env_repo = std::env::var("SDM_UPDATE_REPO").ok();
-    let repo = repo_override.or(env_repo.as_deref()).unwrap_or(GITHUB_REPO);
-    let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    let current = current_version();
-
-    let owned_client;
-    let client = match client {
-        Some(c) => c,
-        None => {
-            owned_client = engine::client().map_err(|e| format!("Failed to create HTTP client: {e}"))?;
-            &owned_client
-        }
-    };
-    let resp = client
-        .get(&api_url)
-        .header("User-Agent", format!("sdm/{current}"))
-        .send()
-        .await
-        .map_err(|e| format!("Could not reach GitHub Releases: {e}"))?;
-
-    let status = resp.status();
-    if status.as_u16() == 404 {
-        return Err("No published releases found on GitHub yet".to_string());
-    }
-    if !status.is_success() {
-        return Err(format!("GitHub API returned HTTP {status}"));
-    }
-
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed to read release response: {e}"))?;
-
-    let release: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("Invalid release JSON response: {e}"))?;
-
-    let latest_tag = release["tag_name"]
-        .as_str()
-        .ok_or_else(|| "Release JSON missing tag_name".to_string())?
-        .trim_start_matches('v')
-        .to_string();
-
-    let is_newer = is_newer_version(&latest_tag, current);
-
-    let suffix = target_asset_suffix().ok_or_else(|| {
-        format!("Unsupported platform: {} {}", std::env::consts::OS, std::env::consts::ARCH)
+/// Can we replace our own executable (not installed in a system directory)?
+pub fn check_permissions() -> Result<()> {
+    let exe = exe().context("Cannot locate the running executable")?;
+    let dir = exe.parent().context("The executable has no folder")?;
+    let probe = dir.join(format!(".sdm-write-test-{}", std::process::id()));
+    std::fs::File::create(&probe).map(|_| ()).map_err(|_| {
+        anyhow::anyhow!("SDM is installed in a system folder ({}). Update it with your package manager.", dir.display())
     })?;
-
-    let assets = release["assets"]
-        .as_array()
-        .ok_or_else(|| "Release contains no assets list".to_string())?;
-
-    let asset = assets
-        .iter()
-        .find(|a| a["name"].as_str().is_some_and(|name| name.ends_with(suffix)));
-
-    let (asset_name, download_url) = if let Some(a) = asset {
-        (
-            a["name"].as_str().unwrap_or("").to_string(),
-            a["browser_download_url"].as_str().unwrap_or("").to_string(),
-        )
-    } else {
-        (String::new(), String::new())
-    };
-
-    Ok(UpdateInfo {
-        latest_version: latest_tag,
-        current_version: current.to_string(),
-        is_newer,
-        asset_name,
-        download_url,
-    })
-}
-
-/// Check if enough time has passed since the last background update check (24 hours).
-pub fn should_check_background(data_dir: &Path) -> bool {
-    let stamp_path = data_dir.join(".last_update_check");
-    std::fs::metadata(&stamp_path)
-        .and_then(|m| m.modified())
-        .and_then(|t| t.elapsed().map_err(std::io::Error::other))
-        .map(|elapsed| elapsed >= std::time::Duration::from_secs(24 * 3600))
-        .unwrap_or(true)
-}
-
-/// Mark that a background check was performed.
-pub fn touch_update_check(data_dir: &Path) {
-    let _ = std::fs::write(data_dir.join(".last_update_check"), b"");
-}
-
-/// Extract an entry from a zip archive directly to a target file on disk.
-fn extract_entry_to_path<R: Read + std::io::Seek>(
-    archive: &mut zip::ZipArchive<R>,
-    filename: &str,
-    target: &Path,
-) -> Result<bool, String> {
-    for i in 0..archive.len() {
-        let mut file = archive.by_index(i).map_err(|e| format!("Zip error: {e}"))?;
-        let name = file.name().to_string();
-        let matches = name == filename || name.ends_with(&format!("/{filename}")) || name.ends_with(&format!("\\{filename}"));
-        if matches {
-            if file.size() > MAX_BINARY_SIZE {
-                return Err(format!("File '{name}' exceeds size limit"));
-            }
-            let mut out = std::fs::File::create(target).map_err(|e| format!("Failed to create {}: {e}", target.display()))?;
-            std::io::copy(&mut file, &mut out).map_err(|e| format!("Failed to extract '{name}': {e}"))?;
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn apply_archive(temp_zip: &Path) -> Result<(), String> {
-    let zip_file = std::fs::File::open(temp_zip).map_err(|e| format!("Failed to open temp zip: {e}"))?;
-    let mut archive = zip::ZipArchive::new(zip_file).map_err(|e| format!("Invalid zip archive: {e}"))?;
-
-    let current_exe = std::env::current_exe().map_err(|e| format!("Cannot locate current exe: {e}"))?;
-    let temp_path = std::env::temp_dir().join(format!("sdm-update-{}", std::process::id()));
-
-    if !extract_entry_to_path(&mut archive, binary_name(), &temp_path)? {
-        return Err(format!("'{}' not found in update archive", binary_name()));
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o755));
-    }
-
-    let replace_res = self_replace::self_replace(&temp_path).map_err(|e| format!("Could not replace executable: {e}"));
-    let _ = std::fs::remove_file(&temp_path);
-    replace_res?;
-
-    // Also replace sdm-host if present in archive
-    let host_target = match current_exe.parent() {
-        Some(p) => p.join(host_binary_name()),
-        None => PathBuf::from(host_binary_name()),
-    };
-    let temp_host = std::env::temp_dir().join(format!("sdm-host-update-{}", std::process::id()));
-    if let Ok(true) = extract_entry_to_path(&mut archive, host_binary_name(), &temp_host) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&temp_host, std::fs::Permissions::from_mode(0o755));
-        }
-        let _ = std::fs::rename(&temp_host, &host_target);
-        let _ = std::fs::remove_file(&temp_host);
-    }
-
+    let _ = std::fs::remove_file(probe);
     Ok(())
 }
 
-/// Download the update archive and replace current binaries.
-pub async fn download_and_apply(client: Option<&engine::Client>, info: &UpdateInfo) -> Result<(), String> {
-    if info.download_url.is_empty() {
-        return Err(format!("No release asset found for {} {}", std::env::consts::OS, std::env::consts::ARCH));
+/// Ask GitHub for the latest release.
+pub async fn check(client: &engine::Client) -> Result<UpdateInfo> {
+    let repo = std::env::var("SDM_UPDATE_REPO").unwrap_or_else(|_| GITHUB_REPO.into());
+    let resp = client.get(format!("https://api.github.com/repos/{repo}/releases/latest")).send().await.context("Could not reach GitHub")?;
+    if resp.status() == engine::StatusCode::NOT_FOUND {
+        bail!("No published releases yet");
     }
+    let body = resp.error_for_status()?.bytes().await?;
+    let release: Release = serde_json::from_slice(&body).context("Unexpected answer from GitHub")?;
+    let latest = release.tag_name.trim_start_matches('v').to_string();
+    let is_newer = is_newer(&latest, CURRENT);
+    let (mut url, mut sha256) = (String::new(), String::new());
+    if is_newer {
+        let name = asset_name().context("No builds for this platform")?;
+        let find = |n: &str| release.assets.iter().find(|a| a.name == n).map(|a| a.browser_download_url.clone());
+        url = find(&name).with_context(|| format!("The release has no {name}"))?;
+        let sums = client.get(find("SHA256SUMS").context("The release has no SHA256SUMS")?).send().await?.error_for_status()?.text().await?;
+        sha256 = sums
+            .lines()
+            .find_map(|l| l.split_once(char::is_whitespace).filter(|(_, n)| n.trim().trim_start_matches('*') == name).map(|(h, _)| h.to_lowercase()))
+            .with_context(|| format!("SHA256SUMS has no entry for {name}"))?;
+    }
+    Ok(UpdateInfo { latest, is_newer, url, sha256 })
+}
 
-    check_permissions()?;
-
-    let owned_client;
-    let client = match client {
-        Some(c) => c,
-        None => {
-            owned_client = engine::client().map_err(|e| format!("Failed to create client: {e}"))?;
-            &owned_client
+fn sha256_of(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let (mut h, mut f, mut buf) = (Sha256::new(), std::fs::File::open(path)?, vec![0u8; 1 << 16]);
+    loop {
+        match f.read(&mut buf)? {
+            0 => break,
+            n => h.update(&buf[..n]),
         }
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Download the new binary next to the running one, verify it, swap it in.
+pub async fn apply(client: &engine::Client, info: &UpdateInfo) -> Result<()> {
+    check_permissions()?;
+    let exe = exe()?;
+    // Same folder as the executable, so the final swap is a rename on one filesystem.
+    let tmp = exe.with_file_name(format!(".sdm-update-{}", std::process::id()));
+    let req = engine::Request { connections: 4, ..engine::Request::new(&info.url, engine::Target::File(tmp.clone())) };
+    let res = engine::download(client, &req, &Arc::default(), &engine::CancellationToken::new()).await;
+    let res = match res {
+        Ok(engine::Outcome::Done(file)) => {
+            let swapped = verify_and_swap(&file, &info.sha256);
+            let _ = std::fs::remove_file(file);
+            swapped
+        }
+        Ok(engine::Outcome::Paused) => Err(anyhow::anyhow!("cancelled")),
+        Err(e) => Err(anyhow::Error::new(e).context("Download failed")),
     };
-    let mut resp = client
-        .get(&info.download_url)
-        .header("User-Agent", format!("sdm/{}", info.current_version))
-        .send()
-        .await
-        .map_err(|e| format!("Failed to download update: {e}"))?;
-
-    if !resp.status().is_success() {
-        return Err(format!("Download failed with HTTP {}", resp.status()));
-    }
-
-    // Stream the archive to a temp file on disk
-    let temp_zip = std::env::temp_dir().join(format!("sdm-update-{}.zip", std::process::id()));
-    let mut file = tokio::fs::File::create(&temp_zip).await.map_err(|e| format!("Failed to create temp zip: {e}"))?;
-    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("Download stream error: {e}"))? {
-        use tokio::io::AsyncWriteExt;
-        file.write_all(&chunk).await.map_err(|e| format!("Failed to write temp zip: {e}"))?;
-    }
-    drop(file);
-
-    let zip_path = temp_zip.clone();
-    let res = tokio::task::spawn_blocking(move || apply_archive(&zip_path))
-        .await
-        .map_err(|e| format!("Update task failed: {e}"))?;
-    let _ = std::fs::remove_file(&temp_zip);
+    engine::discard(&tmp);
     res
 }
 
-/// Restart the application using the updated executable.
-pub fn restart_app() -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| format!("Cannot locate current executable: {e}"))?;
-    std::process::Command::new(exe)
-        .spawn()
-        .map_err(|e| format!("Failed to launch updated app: {e}"))?;
-    std::process::exit(0);
+fn verify_and_swap(file: &Path, sha256: &str) -> Result<()> {
+    ensure!(sha256_of(file)? == sha256, "The download is corrupt (checksum mismatch)");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755))?;
+    }
+    self_replace::self_replace(file).context("Could not replace the executable")
 }
 
-/// CLI runner for `sdm --update`
-pub fn run_cli() -> Result<(), String> {
-    println!("Checking for updates...");
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("Runtime error: {e}"))?;
+/// Has a day passed since the last background check?
+pub fn should_check_background(data_dir: &Path) -> bool {
+    std::fs::metadata(data_dir.join(".last_update_check"))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_none_or(|e| e >= Duration::from_secs(24 * 3600))
+}
 
-    let client = engine::client().map_err(|e| format!("Failed to create HTTP client: {e}"))?;
-    let info = rt.block_on(check_for_update(Some(&client), None))?;
+pub fn touch_update_check(data_dir: &Path) {
+    let _ = crate::store::create_private_dir(data_dir);
+    let _ = std::fs::write(data_dir.join(".last_update_check"), b"");
+}
+
+/// `sdm --update`
+pub fn run_cli() -> Result<()> {
+    println!("Checking for updates...");
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let client = engine::client()?;
+    let info = rt.block_on(check(&client))?;
     if !info.is_newer {
-        println!("SDM is already up to date (v{}).", info.current_version);
+        println!("SDM is up to date (v{CURRENT}).");
         return Ok(());
     }
-
-    println!("Updating SDM v{} -> v{} ({})...", info.current_version, info.latest_version, info.asset_name);
-    rt.block_on(download_and_apply(Some(&client), &info))?;
-    println!("Successfully updated to v{}!", info.latest_version);
+    println!("Updating SDM v{CURRENT} -> v{}...", info.latest);
+    rt.block_on(apply(&client, &info))?;
+    println!("Updated to v{}. Restart SDM to use it.", info.latest);
     Ok(())
 }
 
@@ -306,39 +179,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn semver_parsing_and_comparison() {
-        assert!(is_newer_version("1.0.1", "1.0.0"));
-        assert!(is_newer_version("v1.1.0", "1.0.9"));
-        assert!(is_newer_version("2.0.0", "1.99.99"));
-        assert!(!is_newer_version("1.0.0", "1.0.0"));
-        assert!(!is_newer_version("1.0.0", "1.0.1"));
-        assert!(!is_newer_version("0.9.9", "1.0.0"));
-        assert!(!is_newer_version("invalid", "1.0.0"));
+    fn version_comparison() {
+        assert!(is_newer("1.0.1", "1.0.0"));
+        assert!(is_newer("v1.1.0", "1.0.9"));
+        assert!(is_newer("2.0.0", "1.99.99"));
+        assert!(!is_newer("1.0.0", "1.0.0"));
+        assert!(!is_newer("1.0.0", "1.0.1"));
+        assert!(!is_newer("invalid", "1.0.0"));
+        assert!(asset_name().is_some());
     }
 
     #[test]
-    fn current_platform_has_target_suffix() {
-        assert!(target_asset_suffix().is_some());
-    }
-
-    #[test]
-    fn in_memory_zip_extraction() {
-        use std::io::Write;
-        let mut buf = Vec::new();
-        {
-            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
-            let options = zip::write::SimpleFileOptions::default();
-            writer.start_file("nested/sdm", options).unwrap();
-            writer.write_all(b"fake-binary-content").unwrap();
-            writer.finish().unwrap();
-        }
-
-        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&buf)).unwrap();
-        let target = std::env::temp_dir().join(format!("sdm-zip-test-{}", std::process::id()));
-        assert!(extract_entry_to_path(&mut archive, "sdm", &target).unwrap());
-        assert_eq!(std::fs::read(&target).unwrap(), b"fake-binary-content");
-        let _ = std::fs::remove_file(&target);
-
-        assert!(!extract_entry_to_path(&mut archive, "sdm-host", &target).unwrap());
+    fn verifies_checksum() {
+        let f = std::env::temp_dir().join(format!("sdm-sha-{}", std::process::id()));
+        std::fs::write(&f, b"abc").unwrap();
+        assert_eq!(sha256_of(&f).unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert!(verify_and_swap(&f, "00").is_err());
+        let _ = std::fs::remove_file(f);
     }
 }

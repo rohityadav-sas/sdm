@@ -1,4 +1,4 @@
-# Build and test on all three desktop platforms; build Linux/Windows/macOS release archives on tags.
+# Build and test on all three desktop platforms; publish a release (raw binaries + SHA256SUMS) on tags.
 name: ci
 on:
   push:
@@ -34,17 +34,30 @@ jobs:
         run: cargo test --workspace
       - name: Release build
         run: cargo build --release
-      - name: Package
+      - name: Name the binary as the updater expects it
         shell: bash
         run: |
-          mkdir -p dist/sdm
-          for b in sdm sdm-host; do cp target/release/$b* dist/sdm/ 2>/dev/null || true; done
-          cp -r packaging README.md dist/sdm/
-          cd dist && 7z a sdm-${{ matrix.target }}.zip sdm
+          mkdir dist
+          ext=; if [ "$RUNNER_OS" = Windows ]; then ext=.exe; fi
+          cp "target/release/sdm$ext" "dist/sdm-${{ matrix.target }}$ext"
       - uses: actions/upload-artifact@v4
         with:
           name: sdm-${{ matrix.target }}
-          path: dist/sdm-*.zip
+          path: dist/*
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: dist, pattern: 'sdm-*', merge-multiple: true }
+      - run: cd dist && sha256sum sdm-* > SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
 
   rpm:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -56,5 +69,5 @@ jobs:
       - run: packaging/make-rpm.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: sdm-rpm
+          name: rpm
           path: ~/rpmbuild/RPMS/**/*.rpm

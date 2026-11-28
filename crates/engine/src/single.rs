@@ -1,120 +1,76 @@
+//! One plain stream, for servers without range support or without a known
+//! size. Such downloads can't resume: pausing keeps the name, not the bytes.
+
 use crate::probe::Probe;
-use crate::types::*;
-use anyhow::{bail, Context, Result};
-use futures_util::StreamExt;
-use reqwest::header::{IF_RANGE, RANGE};
-use reqwest::{Client, StatusCode};
-use tokio::fs::OpenOptions;
+use crate::state::{Meta, Paths, check_space, finish, save_meta};
+use crate::{ConnGuard, Error, Outcome, Request, Result, Stats};
+use reqwest::Client;
+use std::sync::atomic::Ordering::Relaxed;
 use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) async fn run(
     client: &Client,
-    url: &str,
-    p: &Probe,
+    req: &Request,
+    p: Probe,
     paths: &Paths,
-    opts: &Options,
+    stats: &Stats,
     cancel: &CancellationToken,
-    on_progress: &mut impl FnMut(Progress),
 ) -> Result<Outcome> {
-    // Resume only if the server still serves the exact same file.
-    let mut start = 0u64;
-    if let Some(m) = read_meta(&paths.meta) {
-        if m.url == url
-            && m.segments.is_none()
-            && m.total == p.total
-            && m.etag == p.etag
-            && m.last_modified == p.last_modified
-            && p.accepts_ranges
-        {
-            start = std::fs::metadata(&paths.part).map(|m| m.len()).unwrap_or(0);
+    // Written so the next attempt finds the same file name again.
+    save_meta(&paths.meta, &Meta::new(&req.url, &p, None)).await?;
+    if let Some(t) = p.total
+        && let Some(dir) = paths.dest.parent()
+    {
+        check_space(dir, t)?;
+    }
+    let resp = match p.body {
+        Some(r) => Some(r),
+        None if p.total == Some(0) => None, // empty file: nothing to fetch
+        None => {
+            let r = client.get(&p.final_url).headers(p.headers.clone()).send().await?;
+            if !r.status().is_success() {
+                return Err(Error::Http(r.status()));
+            }
+            Some(r)
         }
-    }
-    if p.total.is_some_and(|t| start > t) {
-        start = 0;
-    }
-
-    let meta = Meta {
-        url: url.to_string(),
-        total: p.total,
-        etag: p.etag.clone(),
-        last_modified: p.last_modified.clone(),
-        segments: None,
     };
-    save_meta(&paths.meta, &meta).await?;
 
-    if p.total != Some(start) || start == 0 {
-        if start == 0 {
-            if let Some(t) = p.total {
-                check_space(paths.dest.parent().unwrap_or(std::path::Path::new(".")), t)?;
-            }
-        }
-        let mut req = with_headers(client.get(&p.final_url), &opts.headers);
-        if start > 0 {
-            req = req.header(RANGE, format!("bytes={start}-"));
-            if let Some(v) = p.etag.as_ref().or(p.last_modified.as_ref()) {
-                req = req.header(IF_RANGE, v);
-            }
-        }
-        let resp = req.send().await?.error_for_status()?;
-        if start > 0 && resp.status() != StatusCode::PARTIAL_CONTENT {
-            start = 0; // server ignored the range: start over
-        }
-
-        let file = if start > 0 {
-            OpenOptions::new().append(true).open(&paths.part).await?
-        } else {
-            OpenOptions::new().write(true).create(true).truncate(true).open(&paths.part).await?
-        };
-        let mut w = BufWriter::with_capacity(256 * 1024, file);
-        let mut downloaded = start;
-        on_progress(Progress { downloaded, total: p.total, connections: 1 });
-
-        let mut stream = resp.bytes_stream();
+    let mut w = BufWriter::with_capacity(256 * 1024, tokio::fs::File::create(&paths.part).await?);
+    stats.downloaded.store(0, Relaxed);
+    if let Some(mut resp) = resp {
+        let _conn = ConnGuard::new(&stats.connections);
         loop {
-            let item = tokio::select! {
+            let chunk = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => {
-                    w.flush().await?;
-                    return Ok(Outcome::Paused);
-                }
-                i = stream.next() => i,
+                _ = cancel.cancelled() => return Ok(Outcome::Paused),
+                c = resp.chunk() => match c? {
+                    Some(c) => c,
+                    None => break,
+                },
             };
-            let Some(chunk) = item else { break };
-            let c = match chunk {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = w.flush().await;
-                    return Err(e).context("connection lost");
-                }
-            };
-            if let Some(l) = &opts.limiter {
+            if let Some(l) = &req.limiter {
                 tokio::select! {
                     biased;
-                    _ = cancel.cancelled() => {
-                        w.write_all(&c).await?;
-                        w.flush().await?;
-                        downloaded += c.len() as u64;
-                        on_progress(Progress { downloaded, total: p.total, connections: 1 });
-                        return Ok(Outcome::Paused);
-                    }
-                    _ = l.acquire(c.len()) => {}
+                    _ = cancel.cancelled() => return Ok(Outcome::Paused),
+                    _ = l.acquire(chunk.len()) => {}
                 }
             }
-            w.write_all(&c).await?;
-            downloaded += c.len() as u64;
-            on_progress(Progress { downloaded, total: p.total, connections: 1 });
-        }
-        w.flush().await?;
-
-        if let Some(t) = p.total {
-            if downloaded != t {
-                bail!("incomplete: got {downloaded} of {t} bytes (run again to resume)");
-            }
+            w.write_all(&chunk).await?;
+            let n = chunk.len() as u64;
+            stats.downloaded.fetch_add(n, Relaxed);
+            stats.received.fetch_add(n, Relaxed);
         }
     }
+    w.flush().await?;
+    w.get_ref().sync_data().await?;
+    drop(w);
 
-    tokio::fs::rename(&paths.part, &paths.dest).await?;
-    let _ = std::fs::remove_file(&paths.meta);
-    Ok(Outcome::Done(paths.dest.clone()))
+    let got = stats.downloaded();
+    if let Some(total) = p.total
+        && got != total
+    {
+        return Err(Error::Incomplete { got, total });
+    }
+    finish(paths).await
 }

@@ -9,10 +9,54 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
   const api = typeof browser !== 'undefined' ? browser : chrome;
   const V = SdmCommon;
 
-  // Every download the browser starts is offered to SDM first.
-  api.downloads.onCreated.addListener((item) => {
-    V.captureDownload(item).catch(() => {});
-  });
+  // Warm settings cache so capture checks have zero storage-read latency.
+  V.getSettings().catch(() => {});
+
+  const pending = new Map();
+  const handled = new Set();
+
+  function launchCapture(item) {
+    if (!item || handled.has(item.id)) return;
+    handled.add(item.id);
+    const timer = pending.get(item.id);
+    if (timer) {
+      clearTimeout(timer);
+      pending.delete(item.id);
+    }
+    V.captureDownload(item)
+      .catch(() => {})
+      .finally(() => setTimeout(() => handled.delete(item.id), 5000));
+  }
+
+  // On Chromium, onDeterminingFilename provides the resolved Content-Disposition
+  // filename (whereas onCreated often sees an empty filename and a hash URL).
+  if (api.downloads.onDeterminingFilename) {
+    api.downloads.onCreated.addListener((item) => {
+      if (!item || (item.state && item.state !== 'in_progress')) return;
+      if (!V.isCapturableUrl(item.url || item.finalUrl)) return;
+      if (item.filename) {
+        launchCapture(item);
+        return;
+      }
+      const timer = setTimeout(() => {
+        pending.delete(item.id);
+        launchCapture(item);
+      }, 250);
+      pending.set(item.id, timer);
+    });
+
+    api.downloads.onDeterminingFilename.addListener((item, suggest) => {
+      try { suggest(); } catch (_) { /* ignore */ }
+      if (!item || (item.state && item.state !== 'in_progress')) return;
+      if (V.isCapturableUrl(item.url || item.finalUrl)) {
+        launchCapture(item);
+      }
+    });
+  } else {
+    api.downloads.onCreated.addListener((item) => {
+      V.captureDownload(item).catch(() => {});
+    });
+  }
 
   function setupMenu() {
     try {

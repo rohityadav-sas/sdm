@@ -1,49 +1,59 @@
 # SDM - architecture (for whoever works on it next, human or AI)
 
-Rust workspace, five crates, one browser extension. Everything is tested headlessly.
+Rust workspace with three crates, plus a browser extension that is compiled into the app. One shipped binary: `sdm`. It is the GUI, the browser's native-messaging host, and the install/update CLI.
 
 ```
-crates/engine   the download engine (no UI, no globals)          tests: crates/engine/tests/single.rs
-crates/app      Slint UI + glue ("sdm" binary, lib "sdm_app")   tests: crates/app/tests/*.rs
-crates/ipc      app <-> host <-> CLI control channel + installer   tests: crates/ipc/tests/*.rs
-crates/host     "sdm-host": native-messaging helper browsers start tests: crates/host/tests/host.rs
-crates/cli      "sdm-cli": engine from a terminal (benchmarking)
-extension/      Chrome/Edge/Brave (MV3) and Firefox (MV2) extension tests: extension/test/*.js (node --test)
-packaging/      .desktop, icons, install.sh, RPM spec
-scripts/        bench.sh, rangeserver.py, pack-extension.sh
+crates/engine    the download engine (no UI, no globals); example `get` runs it from a terminal
+crates/app       Slint UI + glue, IPC, native-messaging host mode, installer, self-updater (lib "sdm_app", bin "sdm")
+crates/testkit   shared test support (dev-dependency of engine and app)
+extension/       Chromium (MV3) and Firefox (MV2) WebExtension; embedded into the binary with include_bytes!
+packaging/       .desktop, icons, install.sh / uninstall.sh, RPM spec
+scripts/         bench.sh, pack-extension.sh
+install.sh, install.ps1   end-user installers (download a release; install.sh falls back to cargo)
+.github/workflows/ci.yml  tests on Linux/Windows/macOS; on tags a release (raw binaries + SHA256SUMS) and an RPM
 ```
 
 ## engine (`crates/engine`)
-Entry point: `engine::download(client, url, dir, &Options, &CancellationToken, on_progress)`.
+Entry point: `engine::download(&Client, &Request, &Arc<Stats>, &CancellationToken) -> Result<Outcome>`.
 
-1. `probe` sends `GET Range: bytes=0-0` (HEAD is unreliable): size, range support, ETag, file name. 416 = empty file.
-2. `locate` picks the target path (resumes a matching `.part.json`, else `name (N).ext`).
-3. Multi-connection path (`multi.rs`) when the server supports ranges and the file is >= 1 MiB:
-   - the file is preallocated; each worker owns a byte range `Seg` and writes with positional writes (`pwrite`) from a 512 KiB buffer (flushed at least every 250 ms),
-   - HTTP/1.1 only, so every worker is its own TCP connection,
-   - dynamic splitting: an idle worker steals half of the largest remaining segment (`Ctx::steal`),
-   - `Busy` errors (429/503/connect failures) make workers give their segment back and exit (`try_shrink`), and `Retry-After` is honoured,
-   - state (`.part.json`: URL, size, ETag, remaining ranges) is saved every second and on pause,
-   - a stale ETag/Last-Modified/size throws the old partial data away.
-4. Fallback single-connection path (`single.rs`): unknown size, no ranges, tiny files.
-5. `RateLimiter` (shared, bytes/s) can cap all downloads together. `Options.headers` carries cookies/referer.
+- `engine::client()` builds the HTTP client: HTTP/1.1 only on purpose (HTTP/2 multiplexes everything over one TCP connection, which defeats multi-connection downloading), up to 10 redirects, connect/read timeouts.
+- `Request { url, target, connections (1..=32, default 8), headers, limiter }`. `Target::Dir` picks the name from the server; `Target::File` is an exact path (resuming a known download). `headers` carries cookies/referer (credentials are dropped after a cross-origin redirect). `filename` is a preferred name (from the browser).
+- `Stats` is shared atomics (downloaded, received, live connections) plus `Info` (final path, file name, total) once the server has been probed. The UI reads it; the engine never calls back.
+- `Outcome::Done(path)` or `Outcome::Paused`.
 
-Cancelling the token = pause (state is saved, `Outcome::Paused`). Any error leaves the partial data so a retry resumes.
+Flow:
+1. `probe.rs` sends `GET Range: bytes=0-` (HEAD is unreliable): size, range support, ETag, Last-Modified, file name. 416 means an empty file.
+2. `state.rs` claims the target path: the one this URL already owns, else a free `name (N).ext`, reserved by creating its `.part.json` atomically. If partial data exists and the server no longer answers with ranges, the download fails with `Error::NoResume` and keeps the data.
+3. Multi-connection path (`multi.rs`) when the server supports ranges and the size is known:
+   - the file is preallocated; the initial split is `min(connections, total / 1 MiB)` segments (at least one),
+   - each worker owns a byte range `Seg` and writes with positional writes from a 512 KiB buffer (flushed at least every 250 ms),
+   - dynamic splitting: an idle worker takes half of the largest remaining segment (only if >= 512 KiB remain),
+   - `Busy` (429/503 with `Retry-After` capped at 30 s, connect failures, timeouts) makes the worker give its segment back and exit, so the pool shrinks when a server limits connections; other transient errors are retried up to `MAX_RETRIES`,
+   - a 200 reply to a Range request (`RangeIgnored`) or a wrong `Content-Range` (`WrongRange`) is fatal,
+   - state (`.part.json`: URL, size, ETag, Last-Modified, remaining ranges) is saved every second and on pause; if URL, size or validators no longer match, the old partial data is not reused.
+4. Fallback single-connection path (`single.rs`): unknown size or no range support.
+5. `RateLimiter` (shared, bytes/s) can cap all downloads together.
+
+Cancelling the token = pause (state is saved, `Outcome::Paused`). Any error leaves the partial data so a retry resumes. `engine::discard(dest)` deletes a partial.
 
 ## app (`crates/app`)
-- `ui/*.slint`: all visuals, modelled on GNOME's libadwaita (flat colours, boxed lists, sidebar). `theme.slint` holds the palette and follows the system light/dark setting, `components.slint` the widgets, `row.slint` a download row, `pages.slint` Preferences and Browser Extension, `overlays.slint` the New Download dialog and toast, `app.slint` the window. The sidebar filters are a `FilterModel` over one list (see `App::install`). Icons are SVGs in `ui/icons`, recoloured at runtime.
-- `src/app.rs`: the only glue. Downloads run on a 2-thread tokio runtime and publish progress into atomics (`Task`). A UI-thread timer (running only while something downloads) turns them into list rows. Queue (`St::Queued`), pause/resume, background mode, settings, history persistence (`store.rs`), clipboard (through a hidden Slint `TextInput`, which uses the window's own clipboard, so it works on Wayland).
-- IPC requests arrive on another thread and are executed on the UI thread through `slint::invoke_from_event_loop` (`dispatch_to_ui`).
-- `src/devserver.rs` is a tiny range server used by tests and the screenshot tool.
-- Screenshot tool: `cargo run -p sdm-app --example shot -- /tmp/shots` renders PNGs with the software renderer (no display needed).
+- `main.rs` decides the mode: started by a browser as native-messaging host (an argument starts with `chrome-extension://` or is the Firefox extension ID) -> `host::run()`, no UI; `--install`, `--uninstall`, `-U/--update`, `-V`, `-h`; otherwise the GUI, optionally with an http(s) URL that is handed to an already-running instance (`forward`). On Linux it prefers the X11 backend (XWayland) when a display exists, because Wayland does not let an app raise its own window; `SDM_NATIVE_WAYLAND=1` keeps native Wayland.
+- `ui/*.slint`: all visuals, libadwaita-like (flat colours, boxed lists, sidebar). `theme.slint` holds the palette and follows the system light/dark setting, `components.slint` the widgets and the `Icons` global, `row.slint` a download row, `pages.slint` Preferences and Browser Extension, `overlays.slint` the New Download dialog and toast, `app.slint` the window, `types.slint` the shared enums/structs (`Status`, `FileKind`, `UpdateState`, `ExtState`, `DownloadItem`, ...). Icons are SVGs in `ui/icons`, recoloured at runtime. `build.rs` compiles the UI (fluent style) and bakes the fixed Chromium extension ID from `extension/EXTENSION_ID` into the binary.
+- `app.rs` is the controller and the only glue. It owns the download list on the UI thread (`Item`, `State::{Queued, Running(Job), Paused, Done, Failed}`; a `Job` is stats + cancel token + task handle). Downloads run as tasks on a 2-worker tokio runtime and publish progress into `engine::Stats`; a UI timer, running only while something downloads, turns that into list rows (so idle CPU is zero). A finished task posts its result back with `slint::invoke_from_event_loop` (`Ctl::on_end`). Up to `max_active` (1-8, default 4) downloads run at once, the rest are `Queued`. Closing the window keeps downloading when "background mode" is on. The sidebar filters are a `slint::FilterModel` over one list (`App::install`). Clipboard goes through the window's own clipboard path in `app.slint`, which works on Wayland and X11.
+- `ipc.rs`: local control channel (see below). `host.rs`: native-messaging host mode. `install.rs`: desktop integration. `update.rs`: self-update from GitHub Releases (one raw binary per platform plus `SHA256SUMS`, verified before the running executable is replaced). `store.rs`: settings and history as JSON. `sys.rs`: open files/folders, notifications. `format.rs`: text shown in the UI.
 
-State lives in `~/.config/sdm` (`settings.json`, `downloads.json` - may hold cookies, mode 0600 - `ipc.json`, `host.log`). `SDM_DATA_DIR` overrides it.
+State lives in the data dir, `~/.config/sdm` (`SDM_DATA_DIR` overrides it): `settings.json`, `downloads.json` (may hold cookies, so it is written with restricted permissions), `sdm.sock` (Unix; a named pipe on Windows), `sdm.lock`, `host.log`, `extension/` (unpacked extension), `.last_update_check`.
 
 ## browser integration
-Extension (`extension/common.js`) -> `chrome.runtime.sendNativeMessage("com.sdm.host")` -> `sdm-host` (stdin/stdout, 4-byte length + JSON) -> TCP on 127.0.0.1 with a secret token from `ipc.json` -> app. The browser's own download is cancelled only after SDM confirmed. `sdm-host` starts the app if it is not running. `ipc::install` writes the native-messaging manifests and unpacks the extension (`sdm-host --install` does the same from a terminal).
+Extension (`extension/common.js`, `background.js`) -> `sendNativeMessage("com.sdm.host")` -> the browser starts `sdm chrome-extension://<id>/` (Chromium) or `sdm <manifest> <id>` (Firefox) -> `host.rs` (stdin/stdout, 4-byte native-endian length + JSON, 1 MiB max) -> local socket `sdm.sock` -> the running app. The host starts the app if it is not running (`SDM_APP_PATH` overrides which executable).
 
-## Testing recipes
-- Everything: `cargo test --workspace && (cd extension && node --test test/common.test.js)`
-- Add a feature to the engine: write the test first in `crates/engine/tests/single.rs`; its in-process server can throttle, drop connections, reject with 503, require headers, lie about the size, go chunked.
-- UI behaviour: `crates/app/tests/common/mod.rs` provides a headless Slint platform (`setup`, `pump_until`, ...). Drive the UI with `ui.invoke_*`, `ui.set_*`, and key events via `win.dispatch_event`.
-- Look at the UI: the `shot` example above.
+- `ipc.rs` protocol: one JSON line request, one JSON line reply. Requests are `ping`, `show` (raise the window) and `add { url, headers, filename }`, tagged with a `source` (`extension` or `cli`). The socket is reachable only by the user, and `sdm.lock` makes sure a single app instance listens. Requests arrive on another thread and are executed on the UI thread (`dispatch_to_ui`).
+- The browser's own download is cancelled only after SDM accepted it (`captureDownload`), and the cancelled entry is then erased from the browser's list.
+- `sdm --install` (also "Set Up" on the Browser Extension page) writes the native-messaging manifests (Chromium `allowed_origins` uses the fixed extension ID; Windows uses HKCU registry keys), the desktop entry and icons on Linux, and unpacks the embedded extension into `<data dir>/extension`. `sdm --uninstall` undoes it.
+
+## Testing and tooling
+- Everything, as CI does: `cargo test --workspace` and `node --test extension/test/common.test.js`.
+- Integration tests live in each crate's `tests/` directory; `crates/testkit` holds the shared test support.
+- Engine from a terminal (benchmarking, debugging): `cargo run --release -p engine --example get -- [-d DIR] [-c N] [--limit MB/s] [-H 'Name: value'] [--discard] URL`.
+- Screenshots without a display (software renderer): `cargo run -p sdm-app --example shot -- /tmp/shots`.
+- Pack the extension for the stores: `scripts/pack-extension.sh` (writes `dist/sdm-chromium.zip` and `dist/sdm-firefox.zip`).

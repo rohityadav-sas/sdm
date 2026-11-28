@@ -1,13 +1,13 @@
 #!/bin/sh
 # Fair speed comparison on one URL: SDM (several connection counts) vs aria2 vs curl.
 # Rounds alternate between tools so network noise hits everyone equally; prints medians.
-#   scripts/bench.sh <url> [rounds]     needs target/release/sdm-cli (cargo build --release); aria2c/curl optional
+#   scripts/bench.sh <url> [rounds]     needs the engine example (cargo build --release -p engine --example get); aria2c/curl optional
 set -u
 url=${1:?usage: bench.sh <url> [rounds]}
 rounds=${2:-3}
 root=$(cd "$(dirname "$0")/.." && pwd)
-sdm=${SDM_CLI:-$root/target/release/sdm-cli}
-[ -x "$sdm" ] || { echo "Build first: cargo build --release" >&2; exit 1; }
+sdm=${SDM_CLI:-$root/target/release/examples/get}
+[ -x "$sdm" ] || { echo "Build first: cargo build --release -p engine --example get" >&2; exit 1; }
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 results="$tmp/results"; : > "$results"
 now() { date +%s.%N; }

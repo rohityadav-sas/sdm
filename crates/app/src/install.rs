@@ -1,5 +1,6 @@
-//! Registers the native-messaging host with the browsers found on this machine
-//! and unpacks the bundled browser extension.
+//! Desktop integration: registers SDM as the browsers' native-messaging host,
+//! unpacks the bundled browser extension, and (on Linux) installs the
+//! launcher entry and icons. `sdm --install` / `--uninstall` run all of it.
 
 use serde_json::json;
 use std::io;
@@ -65,30 +66,22 @@ pub fn browsers() -> Vec<Browser> {
 #[cfg(target_os = "windows")]
 pub fn browsers() -> Vec<Browser> {
     // Windows registers hosts in the registry; the manifest lives in our data dir.
-    let dir = crate::data_dir();
+    let dir = crate::ipc::data_dir();
     let b = |name, kind| Browser { name, kind, detect: dir.clone(), manifests: dir.clone() };
     vec![b("Google Chrome", Kind::Chromium), b("Microsoft Edge", Kind::Chromium), b("Brave", Kind::Chromium), b("Firefox", Kind::Firefox)]
 }
 
 fn manifest_file(b: &Browser) -> PathBuf {
-    let suffix = if cfg!(windows) {
-        match b.kind {
-            Kind::Chromium => ".chromium",
-            Kind::Firefox => ".firefox",
-        }
-    } else {
-        ""
+    let suffix = match (cfg!(windows), b.kind) {
+        (false, _) => "",
+        (true, Kind::Chromium) => ".chromium",
+        (true, Kind::Firefox) => ".firefox",
     };
     b.manifests.join(format!("{HOST_NAME}{suffix}.json"))
 }
 
-pub fn manifest_json(kind: Kind, host_exe: &Path) -> serde_json::Value {
-    let mut m = json!({
-        "name": HOST_NAME,
-        "description": "SDM download manager",
-        "path": host_exe,
-        "type": "stdio",
-    });
+pub fn manifest_json(kind: Kind, exe: &Path) -> serde_json::Value {
+    let mut m = json!({ "name": HOST_NAME, "description": "SDM download manager", "path": exe, "type": "stdio" });
     match kind {
         Kind::Chromium => m["allowed_origins"] = json!([format!("chrome-extension://{CHROMIUM_EXTENSION_ID}/")]),
         Kind::Firefox => m["allowed_extensions"] = json!([FIREFOX_EXTENSION_ID]),
@@ -96,18 +89,18 @@ pub fn manifest_json(kind: Kind, host_exe: &Path) -> serde_json::Value {
     m
 }
 
-/// Register the host for every browser found. Returns the names configured.
-pub fn install_native_host(host_exe: &Path) -> io::Result<Vec<String>> {
+/// Register `exe` (the sdm binary) as native host with every browser found.
+/// Returns the names configured.
+pub fn install_native_host(exe: &Path) -> io::Result<Vec<String>> {
     let mut done = Vec::new();
     for b in browsers() {
-        #[cfg(not(target_os = "windows"))]
-        if !b.detect.exists() {
+        if cfg!(not(windows)) && !b.detect.exists() {
             continue;
         }
         std::fs::create_dir_all(&b.manifests)?;
         let file = manifest_file(&b);
-        std::fs::write(&file, serde_json::to_vec_pretty(&manifest_json(b.kind, host_exe)).unwrap())?;
-        #[cfg(target_os = "windows")]
+        std::fs::write(&file, serde_json::to_vec_pretty(&manifest_json(b.kind, exe))?)?;
+        #[cfg(windows)]
         register_windows(&b, &file)?;
         done.push(b.name.to_string());
     }
@@ -115,14 +108,7 @@ pub fn install_native_host(host_exe: &Path) -> io::Result<Vec<String>> {
 }
 
 pub fn uninstall_native_host() -> Vec<String> {
-    let mut done = Vec::new();
-    for b in browsers() {
-        let file = manifest_file(&b);
-        if std::fs::remove_file(&file).is_ok() {
-            done.push(b.name.to_string());
-        }
-    }
-    done
+    browsers().into_iter().filter(|b| std::fs::remove_file(manifest_file(b)).is_ok()).map(|b| b.name.to_string()).collect()
 }
 
 /// Is the host registered with at least one installed browser?
@@ -130,7 +116,7 @@ pub fn is_installed() -> bool {
     browsers().iter().any(|b| manifest_file(b).exists())
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(windows)]
 fn register_windows(b: &Browser, manifest: &Path) -> io::Result<()> {
     let key = match (b.kind, b.name) {
         (Kind::Firefox, _) => format!("HKCU\\Software\\Mozilla\\NativeMessagingHosts\\{HOST_NAME}"),
@@ -145,26 +131,26 @@ fn register_windows(b: &Browser, manifest: &Path) -> io::Result<()> {
 // ---- bundled extension -------------------------------------------------------
 
 macro_rules! bundled {
-    ($($name:literal => $path:literal),* $(,)?) => {
-        &[$(($name, include_bytes!(concat!("../../../extension/", $path)) as &[u8])),*]
+    ($($path:literal),* $(,)?) => {
+        &[$(($path, include_bytes!(concat!("../../../extension/", $path)) as &[u8])),*]
     };
 }
 
-const COMMON_FILES: &[(&str, &[u8])] = bundled! {
-    "common.js" => "common.js",
-    "background.js" => "background.js",
-    "popup.html" => "popup.html",
-    "popup.js" => "popup.js",
-    "icons/icon16.png" => "icons/icon16.png",
-    "icons/icon32.png" => "icons/icon32.png",
-    "icons/icon48.png" => "icons/icon48.png",
-    "icons/icon128.png" => "icons/icon128.png",
-};
+const COMMON_FILES: &[(&str, &[u8])] = bundled!(
+    "common.js",
+    "background.js",
+    "popup.html",
+    "popup.js",
+    "icons/icon16.png",
+    "icons/icon32.png",
+    "icons/icon48.png",
+    "icons/icon128.png",
+);
 const MANIFEST_CHROMIUM: &[u8] = include_bytes!("../../../extension/manifest.chromium.json");
 const MANIFEST_FIREFOX: &[u8] = include_bytes!("../../../extension/manifest.firefox.json");
 
 fn write_if_changed(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if std::fs::read(path).map(|old| old == bytes).unwrap_or(false) {
+    if std::fs::read(path).is_ok_and(|old| old == bytes) {
         return Ok(());
     }
     if let Some(parent) = path.parent() {
@@ -185,4 +171,72 @@ pub fn extract_extension(base: &Path) -> io::Result<(PathBuf, PathBuf)> {
         Ok(dir)
     };
     Ok((out("chromium", MANIFEST_CHROMIUM)?, out("firefox", MANIFEST_FIREFOX)?))
+}
+
+// ---- launcher entry (Linux) ----------------------------------------------------
+
+#[cfg(target_os = "linux")]
+mod desktop {
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    const DESKTOP: &str = include_str!("../../../packaging/sdm.desktop");
+    const SVG: &[u8] = include_bytes!("../../../packaging/icons/sdm.svg");
+    macro_rules! pngs {
+        ($($s:literal),*) => { &[$(($s, include_bytes!(concat!("../../../packaging/icons/sdm-", $s, ".png")) as &[u8])),*] };
+    }
+    const PNGS: &[(&str, &[u8])] = pngs!("16", "32", "48", "64", "128", "256", "512");
+
+    fn share() -> PathBuf {
+        dirs::data_dir().unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".local/share"))
+    }
+
+    fn files() -> Vec<PathBuf> {
+        let (s, icons) = (share(), share().join("icons/hicolor"));
+        let mut v = vec![s.join("applications/sdm.desktop"), icons.join("scalable/apps/sdm.svg")];
+        v.extend(PNGS.iter().map(|(n, _)| icons.join(format!("{n}x{n}/apps/sdm.png"))));
+        v
+    }
+
+    fn refresh() {
+        let s = share();
+        let _ = std::process::Command::new("update-desktop-database").arg(s.join("applications")).status();
+        let _ = std::process::Command::new("gtk-update-icon-cache").args(["-q", "-t"]).arg(s.join("icons/hicolor")).status();
+    }
+
+    pub fn install(exe: &Path) -> io::Result<()> {
+        let files = files();
+        // Absolute Exec so the launcher works even when ~/.local/bin is not on the desktop's PATH.
+        let entry: String = DESKTOP
+            .lines()
+            .map(|l| if l.starts_with("Exec=") { format!("Exec=\"{}\" %U\n", exe.display()) } else { format!("{l}\n") })
+            .collect();
+        let contents = [entry.as_bytes(), SVG].into_iter().chain(PNGS.iter().map(|(_, b)| *b));
+        for (path, bytes) in files.iter().zip(contents) {
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            std::fs::write(path, bytes)?;
+        }
+        refresh();
+        Ok(())
+    }
+
+    pub fn uninstall() {
+        for f in files() {
+            let _ = std::fs::remove_file(f);
+        }
+        refresh();
+    }
+}
+
+/// Launcher entry + icons (Linux only; other systems have no such thing for a bare binary).
+pub fn install_desktop(exe: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    desktop::install(exe)?;
+    let _ = exe;
+    Ok(())
+}
+
+pub fn uninstall_desktop() {
+    #[cfg(target_os = "linux")]
+    desktop::uninstall();
 }

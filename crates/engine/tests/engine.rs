@@ -1,0 +1,314 @@
+use engine::{CancellationToken, Error, Outcome, RateLimiter, Request, Stats, Target, download, header_map};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering::SeqCst;
+use std::time::{Duration, Instant};
+use testkit::{Cfg, Server, expected, serve};
+
+/// A server whose answers name the file "test file.bin".
+fn named(size: u64) -> Cfg {
+    Cfg { filename: Some("test file.bin".into()), ..Cfg::new(size) }
+}
+
+/// Per-connection speed that sends one 64 KiB piece every `ms` milliseconds.
+fn every_ms(ms: u64) -> u64 {
+    65536 * 1000 / ms
+}
+
+fn tmp(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("sdm-test-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn req(srv: &Server, dir: &Path, conns: usize) -> Request {
+    Request { connections: conns, ..Request::new(srv.url("x"), Target::Dir(dir.into())) }
+}
+
+async fn run(r: &Request) -> Result<(Outcome, Arc<Stats>), Error> {
+    let stats = Arc::new(Stats::default());
+    let out = download(&engine::client().unwrap(), r, &stats, &CancellationToken::new()).await?;
+    Ok((out, stats))
+}
+
+async fn fetch_req(r: &Request) -> Result<PathBuf, Error> {
+    match run(r).await?.0 {
+        Outcome::Done(p) => Ok(p),
+        Outcome::Paused => panic!("unexpected pause"),
+    }
+}
+
+async fn fetch(srv: &Server, dir: &Path, conns: usize) -> PathBuf {
+    fetch_req(&req(srv, dir, conns)).await.unwrap()
+}
+
+/// Run until `stop(downloaded, total)` says so, then pause.
+async fn pause_when(r: &Request, stop: impl Fn(u64, u64) -> bool + Send + 'static) -> Outcome {
+    let (stats, token) = (Arc::new(Stats::default()), CancellationToken::new());
+    let (s, t) = (stats.clone(), token.clone());
+    tokio::spawn(async move {
+        loop {
+            if s.total().is_some_and(|total| stop(s.downloaded(), total)) {
+                t.cancel();
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    download(&engine::client().unwrap(), r, &stats, &token).await.unwrap()
+}
+
+fn no_partials(dir: &Path) -> bool {
+    std::fs::read_dir(dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".part"))
+}
+
+#[tokio::test]
+async fn single_connection_download() {
+    let srv = serve(named(3_000_000));
+    let dir = tmp("single");
+    let out = fetch(&srv, &dir, 1).await;
+    assert_eq!(out.file_name().unwrap(), "test file.bin");
+    assert_eq!(std::fs::read(&out).unwrap(), expected(3_000_000));
+    assert!(!dir.join("test file.bin.part").exists());
+    assert!(!dir.join("test file.bin.part.json").exists());
+    assert_eq!(srv.hits(), 1, "the probe's own response carries the whole file");
+}
+
+#[tokio::test]
+async fn multi_connection_download_is_byte_exact() {
+    let srv = serve(named(20_000_000));
+    let dir = tmp("multi");
+    let out = fetch(&srv, &dir, 8).await;
+    assert_eq!(std::fs::read(&out).unwrap(), expected(20_000_000));
+    assert!(srv.hits() >= 8, "should use several connections");
+    assert!(!dir.join("test file.bin.part.json").exists());
+}
+
+#[tokio::test]
+async fn thirty_two_connections() {
+    let srv = serve(named(40_000_000));
+    let out = fetch(&srv, &tmp("c32"), 32).await;
+    assert_eq!(std::fs::read(&out).unwrap(), expected(40_000_000));
+    assert!(srv.hits() >= 32);
+}
+
+#[tokio::test]
+async fn connections_above_32_are_clamped() {
+    let srv = serve(named(40_000_000));
+    let out = fetch(&srv, &tmp("c99"), 99).await;
+    assert_eq!(std::fs::read(&out).unwrap(), expected(40_000_000));
+    assert!(srv.hits() <= 32 + 40, "no more than 32 at a time");
+}
+
+#[tokio::test]
+async fn idle_workers_steal_from_slow_segment() {
+    let srv = serve(Cfg { bps: every_ms(30), slow_first_only: true, ..named(8_000_000) });
+    let out = fetch(&srv, &tmp("steal"), 4).await;
+    assert_eq!(std::fs::read(&out).unwrap(), expected(8_000_000));
+    // 4 initial segments + at least 2 steals from the slow one
+    assert!(srv.hits() >= 6, "hits = {}", srv.hits());
+}
+
+#[tokio::test]
+async fn pause_then_resume_multi() {
+    let srv = serve(Cfg { bps: every_ms(20), ..named(8_000_000) });
+    let dir = tmp("pause");
+    let r = req(&srv, &dir, 4);
+    let out = pause_when(&r, |done, total| done * 4 >= total).await;
+    assert!(matches!(out, Outcome::Paused));
+    assert!(dir.join("test file.bin.part.json").exists());
+    assert!(!dir.join("test file.bin").exists());
+
+    let before = srv.sent();
+    let path = fetch_req(&r).await.unwrap();
+    assert!(srv.sent() - before < 8_000_000 * 9 / 10, "must resume, not restart");
+    assert_eq!(std::fs::read(&path).unwrap(), expected(8_000_000));
+}
+
+#[tokio::test]
+async fn pause_then_resume_one_connection() {
+    let srv = serve(Cfg { bps: 2_000_000, ..named(3_000_000) });
+    let dir = tmp("resume1");
+    let r = req(&srv, &dir, 1);
+    assert!(matches!(pause_when(&r, |done, total| done * 3 >= total).await, Outcome::Paused));
+    let before = srv.sent();
+    let path = fetch_req(&r).await.unwrap();
+    assert!(srv.sent() - before < 3_000_000 * 9 / 10, "must resume, not restart");
+    assert_eq!(std::fs::read(&path).unwrap(), expected(3_000_000));
+}
+
+#[tokio::test]
+async fn survives_dropped_connections() {
+    let srv = serve(Cfg { drop_every: 3, ..named(10_000_000) });
+    let out = fetch(&srv, &tmp("flaky"), 4).await;
+    assert_eq!(std::fs::read(&out).unwrap(), expected(10_000_000));
+}
+
+#[tokio::test]
+async fn small_files_retry_too() {
+    // Every response bigger than 200 KB is cut halfway: a small file must keep resuming.
+    let srv = serve(Cfg { drop_every: 1, ..named(500_000) });
+    let out = fetch(&srv, &tmp("small-retry"), 8).await;
+    assert_eq!(std::fs::read(&out).unwrap(), expected(500_000));
+    assert!(srv.hits() >= 3, "retried {} times", srv.hits());
+}
+
+#[tokio::test]
+async fn no_range_support_falls_back_to_one_connection() {
+    let srv = serve(Cfg { ranges: false, ..named(5_000_000) });
+    let out = fetch(&srv, &tmp("norange"), 16).await;
+    assert_eq!(std::fs::read(&out).unwrap(), expected(5_000_000));
+    assert_eq!(srv.hits(), 1, "streams the probe's response instead of asking twice");
+}
+
+#[tokio::test]
+async fn existing_file_gets_numbered_name() {
+    let srv = serve(named(10_000));
+    let dir = tmp("dup");
+    std::fs::write(dir.join("test file.bin"), b"old").unwrap();
+    let out = fetch(&srv, &dir, 8).await;
+    assert_eq!(out.file_name().unwrap(), "test file (1).bin");
+    assert_eq!(std::fs::read(dir.join("test file.bin")).unwrap(), b"old");
+}
+
+#[tokio::test]
+async fn explicit_target_file() {
+    let srv = serve(named(100_000));
+    let dir = tmp("target");
+    let r = Request::new(srv.url("x"), Target::File(dir.join("sub/chosen.dat")));
+    let out = fetch_req(&r).await.unwrap();
+    assert_eq!(out, dir.join("sub/chosen.dat"));
+    assert_eq!(std::fs::read(&out).unwrap(), expected(100_000));
+}
+
+#[tokio::test]
+async fn pause_is_instant_while_server_is_slow_to_answer() {
+    let srv = serve(Cfg { header_delay_ms: 10_000, ..named(8_000_000) });
+    let r = req(&srv, &tmp("slowhdr"), 8);
+    let token = CancellationToken::new();
+    let t = token.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        t.cancel();
+    });
+    let started = Instant::now();
+    let out = download(&engine::client().unwrap(), &r, &Arc::new(Stats::default()), &token).await.unwrap();
+    assert!(matches!(out, Outcome::Paused));
+    assert!(started.elapsed() < Duration::from_secs(3), "pause took {:?}", started.elapsed());
+}
+
+#[tokio::test]
+async fn backs_off_when_server_limits_connections() {
+    let srv = serve(Cfg { bps: every_ms(20), max_active: 3, retry_after: 1, ..named(8_000_000) });
+    let started = Instant::now();
+    let out = fetch(&srv, &tmp("busy"), 12).await;
+    assert_eq!(std::fs::read(&out).unwrap(), expected(8_000_000));
+    assert!(srv.stats.rejected.load(SeqCst) > 0, "the server should have pushed back");
+    assert!(srv.stats.peak.load(SeqCst) <= 3);
+    assert!(started.elapsed() < Duration::from_secs(40), "took {:?}", started.elapsed());
+}
+
+#[tokio::test]
+async fn speed_limit_is_respected() {
+    let srv = serve(named(6_000_000));
+    let r = Request { limiter: Some(RateLimiter::new(2_000_000)), ..req(&srv, &tmp("limit"), 8) };
+    let started = Instant::now();
+    let out = fetch_req(&r).await.unwrap();
+    let took = started.elapsed();
+    assert_eq!(std::fs::read(&out).unwrap(), expected(6_000_000));
+    assert!(took >= Duration::from_millis(2300), "finished too fast for a 2 MB/s limit: {took:?}");
+    assert!(took < Duration::from_secs(10), "too slow: {took:?}");
+}
+
+#[tokio::test]
+async fn speed_limit_can_be_lifted_while_running() {
+    let srv = serve(named(4_000_000));
+    let lim = RateLimiter::new(400_000); // would take ~10 s
+    let r = Request { limiter: Some(lim.clone()), ..req(&srv, &tmp("lift"), 4) };
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        lim.set_rate(0);
+    });
+    let started = Instant::now();
+    let out = fetch_req(&r).await.unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), expected(4_000_000));
+    assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
+}
+
+#[tokio::test]
+async fn refuses_files_bigger_than_free_disk_space() {
+    let srv = serve(Cfg { fake_total: 1 << 50, ..named(2_000_000) });
+    let dir = tmp("space");
+    let e = fetch_req(&req(&srv, &dir, 8)).await.unwrap_err();
+    assert!(matches!(e, Error::DiskFull { .. }), "{e}");
+    assert!(e.to_string().contains("Not enough disk space"), "{e}");
+    assert!(no_partials(&dir), "must not leave a giant partial file behind");
+}
+
+#[tokio::test]
+async fn sends_custom_headers() {
+    let srv = serve(Cfg { require: Some(("X-SDM-Test".into(), "yes".into())), ..named(3_000_000) });
+    let e = fetch_req(&req(&srv, &tmp("hdr-no"), 8)).await.unwrap_err();
+    assert!(matches!(e, Error::Http(s) if s.as_u16() == 403), "{e}");
+
+    let r = Request { headers: header_map([("X-SDM-Test", "yes"), ("bad header", "x")]), ..req(&srv, &tmp("hdr-yes"), 4) };
+    let out = fetch_req(&r).await.unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), expected(3_000_000));
+}
+
+#[tokio::test]
+async fn empty_file_downloads_instead_of_failing_on_416() {
+    let srv = serve(Cfg::new(0));
+    let out = fetch(&srv, &tmp("empty"), 8).await;
+    assert_eq!(std::fs::metadata(&out).unwrap().len(), 0);
+    assert_eq!(out.file_name().unwrap(), "x", "named after the URL: a 416 reply carries no file name");
+}
+
+#[tokio::test]
+async fn unknown_size_chunked_download_works() {
+    let srv = serve(Cfg { chunked: true, filename: Some("stream.bin".into()), ..Cfg::new(2_500_000) });
+    let dir = tmp("chunked");
+    let (out, stats) = run(&req(&srv, &dir, 8)).await.unwrap();
+    let Outcome::Done(path) = out else { panic!() };
+    assert_eq!(path.file_name().unwrap(), "stream.bin");
+    assert_eq!(std::fs::read(&path).unwrap(), expected(2_500_000));
+    assert_eq!((stats.downloaded(), stats.total()), (2_500_000, None));
+    assert!(no_partials(&dir));
+}
+
+#[tokio::test]
+async fn stale_partial_data_is_discarded_when_the_file_changed_on_the_server() {
+    let srv = serve(named(6_000_000));
+    let dir = tmp("changed");
+    // Leftovers from an older version of the file (different ETag), full of garbage.
+    std::fs::write(dir.join("test file.bin.part"), vec![0xFFu8; 6_000_000]).unwrap();
+    std::fs::write(
+        dir.join("test file.bin.part.json"),
+        format!(r#"{{"url":"{}","total":6000000,"etag":"\"old-version\"","last_modified":null,"segments":[[1000000,6000000]]}}"#, srv.url("x")),
+    )
+    .unwrap();
+    let out = fetch(&srv, &dir, 4).await;
+    assert_eq!(std::fs::read(&out).unwrap(), expected(6_000_000), "garbage from the old version must not survive");
+}
+
+#[tokio::test]
+async fn survives_a_corrupt_state_file() {
+    let srv = serve(named(3_000_000));
+    let dir = tmp("corrupt");
+    std::fs::write(dir.join("test file.bin.part"), b"junk").unwrap();
+    std::fs::write(dir.join("test file.bin.part.json"), b"{ not json").unwrap();
+    let out = fetch(&srv, &dir, 4).await;
+    assert_eq!(std::fs::read(&out).unwrap(), expected(3_000_000));
+}
+
+#[tokio::test]
+async fn discard_removes_leftovers() {
+    let srv = serve(Cfg { bps: every_ms(20), ..named(4_000_000) });
+    let dir = tmp("discard");
+    let r = req(&srv, &dir, 2);
+    pause_when(&r, |done, _| done > 0).await;
+    assert!(!no_partials(&dir));
+    engine::discard(&dir.join("test file.bin"));
+    assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+}

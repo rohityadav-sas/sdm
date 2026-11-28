@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use sdm_app::MainWindow;
+use sdm_app::{MainWindow, Status};
 
 type Job = Box<dyn FnOnce() + Send>;
 static QUEUE: OnceLock<Arc<Mutex<VecDeque<Job>>>> = OnceLock::new();
@@ -97,8 +97,8 @@ pub fn tmp(name: &str) -> std::path::PathBuf {
     d
 }
 
-pub fn status(ui: &MainWindow, i: usize) -> String {
-    ui.get_downloads().row_data(i).map(|d| d.status.to_string()).unwrap_or_default()
+pub fn status(ui: &MainWindow, i: usize) -> Option<Status> {
+    ui.get_downloads().row_data(i).map(|d| d.status)
 }
 
 pub fn progress(ui: &MainWindow, i: usize) -> f32 {

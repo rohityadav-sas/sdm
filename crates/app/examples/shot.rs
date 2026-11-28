@@ -5,7 +5,7 @@ use slint::platform::{Platform, WindowAdapter};
 use slint::{ComponentHandle, PhysicalSize, Rgb8Pixel};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-use sdm_app::devserver::serve;
+use testkit::{Cfg, serve};
 use sdm_app::store::{save_history, Saved};
 use sdm_app::{App, Config, MainWindow, Theme};
 
@@ -73,20 +73,20 @@ fn main() {
     ]);
 
     let ui = MainWindow::new().unwrap();
-    let app = App::install(&ui, Config { data_dir: data.clone(), ipc: false });
+    let app = App::install(&ui, Config { data_dir: data.clone(), ipc: false }).unwrap();
     ui.set_download_folder(dl.to_string_lossy().into_owned().into());
     ui.show().unwrap();
 
-    let big = serve(3_000_000_000, 8_000_000);
-    let mid = serve(1_480_000_000, 1_800_000);
+    let big = serve(Cfg { bps: 8_000_000, ..Cfg::new(3_000_000_000) });
+    let mid = serve(Cfg { bps: 1_800_000, ..Cfg::new(1_480_000_000) });
     ui.set_max_active(2);
     ui.set_default_conns(8);
-    app.add_url(&format!("{big}/Blender-Demo-Render-4K.mp4"));
+    app.add_url(&format!("{}/Blender-Demo-Render-4K.mp4", big.base));
     ui.set_default_conns(16);
     app.add_url("http://127.0.0.1:9/wallpaper-aurora-4k.png");
-    app.add_url(&format!("{big}/ubuntu-24.04.3-desktop-amd64.iso"));
+    app.add_url(&format!("{}/ubuntu-24.04.3-desktop-amd64.iso", big.base));
     ui.set_default_conns(4);
-    app.add_url(&format!("{mid}/conference-keynote-2026.mkv"));
+    app.add_url(&format!("{}/conference-keynote-2026.mkv", mid.base));
     advance(2500);
     ui.global::<Theme>().set_mode(1);
     advance(400);

@@ -70,26 +70,8 @@ irm https://raw.githubusercontent.com/rohityadav-sas/sdm/main/install.ps1 | iex
 
 | Platform | Default Install Path |
 | :--- | :--- |
-| **Linux / macOS** | `~/.local/bin/sdm` (plus `sdm-host` and browser extension bundle) |
+| **Linux / macOS** | `~/.local/bin/sdm` |
 | **Windows** | `%LOCALAPPDATA%\Programs\sdm\sdm.exe` |
-
-<details>
-<summary><b>Customizing Version or Install Directory</b></summary>
-
-<br>
-
-**Linux / macOS:**
-```sh
-curl -fsSL https://raw.githubusercontent.com/rohityadav-sas/sdm/main/install.sh | SDM_VERSION=v1.0.0 sh
-```
-
-**Windows PowerShell:**
-```powershell
-$env:SDM_VERSION = 'v1.0.0'; irm https://raw.githubusercontent.com/rohityadav-sas/sdm/main/install.ps1 | iex
-```
-
-Set `SDM_INSTALL_DIR` to override the target installation directory.
-</details>
 
 ---
 
@@ -125,7 +107,7 @@ scripts/bench.sh "https://example.com/largefile.iso" 3
 
 ## 🧩 Browser Extension Setup
 
-1. Launch **SDM**, open **Browser Extension** in the sidebar, and click **Set Up** (or run `sdm-host --install` in a terminal). This registers the native messaging host and unpacks the extension files.
+1. Launch **SDM**, open **Browser Extension** in the sidebar, and click **Set Up** (or run `sdm --install` in a terminal). This registers the native messaging host and unpacks the extension files.
 2. **Chrome / Edge / Brave**:
    - Navigate to `chrome://extensions`
    - Enable **Developer mode** (top-right toggle)
@@ -152,7 +134,7 @@ scripts/bench.sh "https://example.com/largefile.iso" 3
 
 ### Prerequisites
 
-- **Rust toolchain** (1.80+): `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`
+- **Rust toolchain** (1.95+): `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`
 - **Linux system packages**:
   - **Fedora / RHEL**: `sudo dnf install gcc fontconfig-devel`
   - **Ubuntu / Debian**: `sudo apt install build-essential libfontconfig1-dev`
@@ -176,11 +158,9 @@ packaging/install.sh
 
 ```text
 sdm/
-├── crates/engine    # Headless HTTP/1.1 multi-range engine, dynamic splitting & rate limiter
-├── crates/app       # Slint desktop UI, queue scheduler, store persistence & self-updater
-├── crates/ipc       # Authenticated local TCP control channel & native-host installer
-├── crates/host      # Browser Native Messaging bridge (sdm-host)
-├── crates/cli       # Headless CLI runner for automated benchmarking (sdm-cli)
+├── crates/engine    # HTTP/1.1 multi-range engine, dynamic splitting & rate limiter
+├── crates/app       # `sdm` binary: Slint UI, IPC, native-messaging host, installer, updater
+├── crates/testkit   # Shared test support
 └── extension/       # Manifest V3 (Chromium) & Manifest V2 (Firefox) WebExtension
 ```
 

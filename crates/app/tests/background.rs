@@ -2,15 +2,20 @@
 use slint::platform::WindowEvent;
 use slint::{ComponentHandle, Model};
 use std::sync::atomic::Ordering;
-use sdm_app::devserver::{expected, serve};
-use sdm_app::{store, App, Config, MainWindow};
+use testkit::{expected, Cfg};
+use sdm_app::{store, App, Config, MainWindow, Status};
 
 mod common;
 use common::*;
 
+/// Serves `size` bytes at `base/...`, throttled to `bps` bytes/s per connection (0 = no limit).
+fn serve(size: u64, bps: u64) -> String {
+    testkit::serve(Cfg { bps, ..Cfg::new(size) }).base
+}
+
 fn start(data: &std::path::Path, dl: &std::path::Path) -> (MainWindow, App) {
     let ui = MainWindow::new().unwrap();
-    let app = App::install(&ui, Config { data_dir: data.to_path_buf(), ipc: false });
+    let app = App::install(&ui, Config { data_dir: data.to_path_buf(), ipc: false }).unwrap();
     ui.show().unwrap();
     ui.set_download_folder(dl.to_string_lossy().into_owned().into());
     ui.set_default_conns(2);
@@ -35,7 +40,7 @@ fn background_downloads_bulk_actions_and_sparkline() {
         win.dispatch_event(WindowEvent::CloseRequested);
         pump_for(150);
         assert!(!QUIT.load(Ordering::SeqCst), "must keep running in the background");
-        assert_eq!(status(&ui, 0), "downloading");
+        assert_eq!(status(&ui, 0), Some(Status::Downloading));
         pump_until(5, "speed sparkline", || !ui.get_speed_path().is_empty());
         assert!(ui.get_speed_fill().to_string().ends_with('Z'));
         pump_until(20, "app quits once the download is finished", || QUIT.load(Ordering::SeqCst));
@@ -51,10 +56,13 @@ fn background_downloads_bulk_actions_and_sparkline() {
         QUIT.store(false, Ordering::SeqCst);
         let (ui, app) = start(&data, &dl);
         assert_eq!(ui.get_downloads().row_count(), 1);
-        assert_eq!(status(&ui, 0), "done");
+        assert_eq!(status(&ui, 0), Some(Status::Done));
         win.dispatch_event(WindowEvent::CloseRequested);
         pump_for(100);
         assert!(QUIT.load(Ordering::SeqCst));
+        let h = store::load_history(&data);
+        let a = h.iter().find(|x| x.name == "a.bin").expect("a.bin saved");
+        assert!(a.complete, "quitting must not turn finished downloads into paused ones");
         drop(app);
         ui.hide().unwrap();
     }
@@ -63,6 +71,7 @@ fn background_downloads_bulk_actions_and_sparkline() {
     {
         QUIT.store(false, Ordering::SeqCst);
         let (ui, app) = start(&data, &dl);
+        assert_eq!(status(&ui, 0), Some(Status::Done), "finished download restored as finished");
         ui.set_background_mode(false);
         ui.invoke_add_quick(format!("{slow}/files/b.bin").into());
         pump_until(10, "progress", || progress(&ui, 0) > 0.1);
@@ -89,8 +98,8 @@ fn background_downloads_bulk_actions_and_sparkline() {
             (0..ui.get_downloads().row_count()).map(|i| status(&ui, i)).collect::<Vec<_>>()
         };
         assert_eq!(rows(0).len(), 2);
-        assert_eq!(rows(2), vec!["done"]);
-        assert_eq!(rows(3), vec!["paused"]);
+        assert_eq!(rows(2), vec![Some(Status::Done)]);
+        assert_eq!(rows(3), vec![Some(Status::Paused)]);
         assert!(rows(1).is_empty());
         assert_eq!((ui.get_count_all(), ui.get_done_count(), ui.get_count_stopped(), ui.get_count_busy()), (2, 1, 1, 0));
         assert_eq!(rows(0).len(), 2);
@@ -100,9 +109,9 @@ fn background_downloads_bulk_actions_and_sparkline() {
         }
         pump_until(10, "all three running", || (0..3).all(|i| progress(&ui, i) > 0.05));
         ui.invoke_pause_all();
-        pump_until(10, "all paused", || (0..3).all(|i| status(&ui, i) == "paused"));
+        pump_until(10, "all paused", || (0..3).all(|i| status(&ui, i) == Some(Status::Paused)));
         ui.invoke_resume_all();
-        pump_until(40, "everything finished", || (0..ui.get_downloads().row_count()).all(|i| status(&ui, i) == "done"));
+        pump_until(40, "everything finished", || (0..ui.get_downloads().row_count()).all(|i| status(&ui, i) == Some(Status::Done)));
         for n in ["a", "b", "c", "d", "e"] {
             assert_eq!(std::fs::read(dl.join(format!("{n}.bin"))).unwrap(), expected(4_000_000), "{n}.bin");
         }
@@ -118,13 +127,13 @@ fn background_downloads_bulk_actions_and_sparkline() {
         std::fs::write(data2.join("downloads.json"), b"[{\"id\": 1, \"url\": ").unwrap();
         std::fs::write(data2.join("settings.json"), b"\x00\x01 not json").unwrap();
         let ui = MainWindow::new().unwrap();
-        let _app = App::install(&ui, Config { data_dir: data2.clone(), ipc: false });
+        let _app = App::install(&ui, Config { data_dir: data2.clone(), ipc: false }).unwrap();
         assert_eq!(ui.get_downloads().row_count(), 0);
         assert_eq!(ui.get_default_conns(), 16, "falls back to defaults");
         // and a newly added download works normally afterwards
         ui.show().unwrap();
         ui.set_download_folder(dl.to_string_lossy().into_owned().into());
         ui.invoke_add_quick(format!("{slow}/files/after-corruption.bin").into());
-        pump_until(20, "download after corrupt state", || status(&ui, 0) == "done");
+        pump_until(20, "download after corrupt state", || status(&ui, 0) == Some(Status::Done));
     }
 }

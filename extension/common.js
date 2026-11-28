@@ -5,8 +5,22 @@
 
   const HOST = 'com.sdm.host';
   const DEFAULTS = { enabled: true, minSizeMB: 0 };
+  const ERASE_DELAY_MS = 800;
   const api = () => (typeof browser !== 'undefined' ? browser : chrome);
   const isPromiseApi = () => typeof browser !== 'undefined';
+  let settingsCache = null;
+
+  try {
+    const st = api().storage;
+    if (st && st.onChanged) {
+      st.onChanged.addListener((changes, area) => {
+        if (area !== 'local' || !settingsCache) return;
+        for (const k of Object.keys(changes)) {
+          settingsCache[k] = changes[k].newValue;
+        }
+      });
+    }
+  } catch (_) { /* ignore */ }
 
   // Invoke target[method](...args) and always return a Promise.
   function invoke(target, method, ...args) {
@@ -29,18 +43,25 @@
   }
 
   async function getSettings() {
+    if (settingsCache) return settingsCache;
     try {
       const v = await invoke(api().storage.local, 'get', DEFAULTS);
-      return Object.assign({}, DEFAULTS, v || {});
+      settingsCache = Object.assign({}, DEFAULTS, v || {});
     } catch (_) {
-      return Object.assign({}, DEFAULTS);
+      settingsCache = Object.assign({}, DEFAULTS);
     }
+    return settingsCache;
   }
 
   async function setSettings(patch) {
+    if (settingsCache) Object.assign(settingsCache, patch);
     try {
       await invoke(api().storage.local, 'set', patch);
     } catch (_) { /* ignore */ }
+  }
+
+  function isCapturableUrl(url) {
+    return /^https?:\/\//i.test(url || '');
   }
 
   async function cookieHeader(url) {
@@ -65,8 +86,6 @@
     if (typeof navigator !== 'undefined' && navigator.userAgent) headers['User-Agent'] = navigator.userAgent;
     const payload = { type: 'add', url, headers, source: 'extension' };
     if (extra && extra.filename) payload.filename = basename(extra.filename);
-    if (extra && extra.size > 0) payload.size = extra.size;
-    if (extra && extra.mime) payload.mime = extra.mime;
     return payload;
   }
 
@@ -74,36 +93,82 @@
     await setSettings({ lastStatus: Object.assign({ at: Date.now() }, status) });
   }
 
+  function sleep(ms) {
+    return new Promise((r) => setTimeout(r, ms));
+  }
+
+  async function eraseAfterSettle(id, delayMs) {
+    const dl = api().downloads;
+    if (!dl || typeof dl.erase !== 'function') return;
+    if (delayMs > 0) await sleep(delayMs);
+    if (typeof dl.search === 'function') {
+      for (let i = 0; i < 3; i++) {
+        try {
+          const found = await call('downloads', 'search', { id });
+          const entry = Array.isArray(found) ? found[0] : null;
+          if (!entry) return;
+          if (entry.danger !== 'asyncScanning') break;
+        } catch (_) { break; }
+        if (delayMs <= 0) break;
+        await sleep(delayMs);
+      }
+    }
+    try { await call('downloads', 'erase', { id }); } catch (_) { /* already erased */ }
+  }
+
   /**
    * Hand a browser download over to SDM.
    * Returns true when SDM accepted it and the browser's own download was cancelled.
-   * The browser download is only cancelled after SDM confirmed, so a missing or
-   * crashed SDM never loses a download.
+   * Pauses the browser download immediately so it doesn't waste bandwidth or
+   * burn single-use links while SDM is contacted, and resumes it if SDM does
+   * not accept the download. Erases the canceled entry once Safe Browsing
+   * settles so the browser does not show a lingering "Canceled" item.
    */
-  async function captureDownload(item) {
+  async function captureDownload(item, opts) {
     const settings = await getSettings();
-    if (!settings.enabled) return false;
+    // Incognito downloads stay in the browser: SDM would write them to its history.
+    if (!settings.enabled || item.incognito) return false;
     const url = item.url || item.finalUrl || '';
-    if (!/^https?:\/\//i.test(url)) return false; // blob:, data:, file: ... stay with the browser
+    if (!isCapturableUrl(url)) return false; // blob:, data:, file: ... stay with the browser
     if (settings.minSizeMB > 0 && item.fileSize > 0 && item.fileSize < settings.minSizeMB * 1048576) return false;
 
+    let paused = false;
+    try {
+      await call('downloads', 'pause', item.id);
+      paused = true;
+    } catch (_) {
+      // A file the browser has already finished must not be fetched a second time.
+      try {
+        const [entry] = await call('downloads', 'search', { id: item.id });
+        if (entry && entry.state === 'complete') return false;
+      } catch (_) { /* cannot tell: let SDM have it */ }
+    }
+
+    const resumeIfPaused = async () => {
+      if (!paused) return;
+      try { await call('downloads', 'resume', item.id); } catch (_) { /* already finished/cancelled */ }
+    };
+
     const payload = await buildPayload(url, {
-      referrer: item.referrer, filename: item.filename, size: item.fileSize, mime: item.mime,
+      referrer: item.referrer, filename: item.filename,
     });
     let reply;
     try {
       reply = await sendNative(payload);
     } catch (e) {
+      await resumeIfPaused();
       await remember({ ok: false, error: e && e.message ? e.message : String(e) });
       return false;
     }
     if (!reply || !reply.ok) {
+      await resumeIfPaused();
       await remember({ ok: false, error: (reply && reply.error) || 'SDM did not accept the download' });
       return false;
     }
     await remember({ ok: true, url });
     try { await call('downloads', 'cancel', item.id); } catch (_) { /* already finished/cancelled */ }
-    try { await call('downloads', 'erase', { id: item.id }); } catch (_) { /* ignore */ }
+    const delayMs = opts && typeof opts.eraseDelayMs === 'number' ? opts.eraseDelayMs : ERASE_DELAY_MS;
+    await eraseAfterSettle(item.id, delayMs);
     return true;
   }
 
@@ -131,7 +196,7 @@
     }
   }
 
-  const exported = { HOST, DEFAULTS, getSettings, setSettings, captureDownload, captureLink, ping, buildPayload, basename };
+  const exported = { HOST, DEFAULTS, getSettings, setSettings, isCapturableUrl, captureDownload, captureLink, ping, buildPayload, basename };
   if (typeof module !== 'undefined' && module.exports) module.exports = exported;
   root.SdmCommon = exported;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

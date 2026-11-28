@@ -3,11 +3,12 @@ name = "sdm-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-build = "build.rs"
 
 [lib]
 path = "src/lib.rs"
 
+# One binary: the GUI, the browser's native-messaging host (`sdm chrome-extension://…`)
+# and the command-line helpers (`--install`, `--update`, ...).
 [[bin]]
 name = "sdm"
 path = "src/main.rs"
@@ -16,20 +17,19 @@ path = "src/main.rs"
 anyhow.workspace = true
 dirs.workspace = true
 engine = { path = "../engine" }
-ipc = { path = "../ipc" }
+interprocess.workspace = true
 rfd.workspace = true
 self-replace.workspace = true
-semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-slint = { workspace = true, features = ["std", "backend-winit", "renderer-femtovg", "renderer-software", "compat-1-2", "unstable-winit-030"] }
+sha2.workspace = true
+slint = { workspace = true, features = ["std", "backend-winit", "renderer-femtovg", "renderer-software", "compat-1-18", "unstable-winit-030"] }
 tokio.workspace = true
-zip.workspace = true
 
 [build-dependencies]
 slint-build.workspace = true
 
 [dev-dependencies]
 png.workspace = true
-slint = { workspace = true, features = ["std", "renderer-software", "software-renderer-systemfonts", "compat-1-2"] }
-tokio = { workspace = true, features = ["net", "io-util", "macros"] }
+slint = { workspace = true, features = ["std", "renderer-software", "software-renderer-systemfonts", "compat-1-18"] }
+testkit.workspace = true

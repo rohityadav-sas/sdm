@@ -1,73 +1,64 @@
-use anyhow::Result;
+use crate::{Error, Result};
 use percent_encoding::percent_decode_str;
-use reqwest::header::{CONTENT_DISPOSITION, CONTENT_RANGE, ETAG, LAST_MODIFIED, RANGE};
-use reqwest::{Client, StatusCode};
+use reqwest::header::{AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_RANGE, COOKIE, ETAG, HeaderMap, LAST_MODIFIED, PROXY_AUTHORIZATION, RANGE};
+use reqwest::{Client, Response, StatusCode, Url};
 
-#[derive(Debug, Clone)]
-pub struct Probe {
+pub(crate) struct Probe {
     pub final_url: String,
+    /// Headers that may be sent to `final_url` (no credentials after a cross-origin redirect).
+    pub headers: HeaderMap,
     pub total: Option<u64>,
     pub accepts_ranges: bool,
     pub filename: String,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
+    /// The probe's own response, still streaming from byte 0. The first worker
+    /// (or the single-connection path) consumes it instead of asking again.
+    pub body: Option<Response>,
 }
 
-/// Many servers reject HEAD, so probe with `Range: bytes=0-0`.
-pub async fn probe(client: &Client, url: &str) -> Result<Probe> {
-    probe_with(client, url, &[]).await
-}
-
-pub async fn probe_with(client: &Client, url: &str, headers: &[(String, String)]) -> Result<Probe> {
-    let resp = crate::types::with_headers(client.get(url).header(RANGE, "bytes=0-0"), headers)
-        .send()
-        .await?;
-    // 416 on "bytes=0-0" means an empty file ("Content-Range: bytes */0").
+/// Probe with an open-ended `Range: bytes=0-` (many servers reject HEAD). A 206
+/// tells us the size and range support; either way the body is the start of the file.
+pub(crate) async fn probe(client: &Client, url: &str, headers: &HeaderMap) -> Result<Probe> {
+    let resp = client.get(url).headers(headers.clone()).header(RANGE, "bytes=0-").send().await?;
     let status = resp.status();
-    let empty_file = status == StatusCode::RANGE_NOT_SATISFIABLE;
-    if !empty_file {
-        resp.error_for_status_ref()?;
-    }
-
     let h = resp.headers();
-    let parse_range_total = || {
-        h.get(CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.rsplit('/').next())
-            .and_then(|s| s.trim().parse::<u64>().ok())
-    };
-    let (total, accepts_ranges) = if empty_file {
-        (parse_range_total().or(Some(0)), false)
-    } else if status == StatusCode::PARTIAL_CONTENT {
-        let total = parse_range_total();
-        (total, total.is_some())
-    } else {
-        (resp.content_length(), false)
-    };
-
     let text = |name| h.get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
-    let etag = text(ETAG);
-    let last_modified = text(LAST_MODIFIED);
-    let final_url = resp.url().to_string();
-    let filename = text(CONTENT_DISPOSITION)
-        .and_then(|cd| filename_from_disposition(&cd))
-        .or_else(|| filename_from_parsed_url(resp.url()))
+    // "bytes 0-99/100" -> (Some(0), Some(100)); "bytes */0" -> (None, Some(0))
+    let range = text(CONTENT_RANGE).unwrap_or_default();
+    let range_total = range.rsplit('/').next().and_then(|s| s.trim().parse::<u64>().ok());
+    let range_start = range.strip_prefix("bytes ").and_then(|s| s.split('-').next()).and_then(|s| s.parse::<u64>().ok());
+
+    let (total, accepts_ranges, keep) = match status {
+        // 416 on "bytes=0-" means an empty file ("Content-Range: bytes */0").
+        StatusCode::RANGE_NOT_SATISFIABLE => (range_total.or(Some(0)), false, false),
+        StatusCode::PARTIAL_CONTENT => (range_total, range_total.is_some() && range_start == Some(0), true),
+        s if s.is_success() => (resp.content_length(), false, true),
+        s => return Err(Error::Http(s)),
+    };
+    // Many servers put raw UTF-8 here, which `to_str` rejects.
+    let filename = h
+        .get(CONTENT_DISPOSITION)
+        .and_then(|v| filename_from_disposition(&String::from_utf8_lossy(v.as_bytes())))
+        .or_else(|| filename_from_url(resp.url()))
         .map(|n| sanitize(&n))
         .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| "download".to_string());
-
-    // Drain the 1-byte body on 206 so hyper returns the warm TCP+TLS socket to the pool.
-    if status == StatusCode::PARTIAL_CONTENT {
-        let _ = resp.bytes().await;
+        .unwrap_or_else(|| "download".into());
+    let mut headers = headers.clone();
+    if Url::parse(url).is_ok_and(|u| u.origin() != resp.url().origin()) {
+        for name in [AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION] {
+            headers.remove(name);
+        }
     }
-
     Ok(Probe {
-        final_url,
+        headers,
+        final_url: resp.url().to_string(),
         total,
         accepts_ranges,
         filename,
-        etag,
-        last_modified,
+        etag: text(ETAG),
+        last_modified: text(LAST_MODIFIED),
+        body: keep.then_some(resp),
     })
 }
 
@@ -79,29 +70,28 @@ fn filename_from_disposition(cd: &str) -> Option<String> {
         return Some(percent_decode_str(v).decode_utf8_lossy().into_owned());
     }
     let i = lower.find("filename=")?;
-    let v = cd[i + 9..].split(';').next()?.trim().trim_matches('"');
-    Some(v.to_string())
+    let v = cd[i + 9..].trim_start();
+    // A quoted name may itself contain ';'.
+    let name = match v.strip_prefix('"') {
+        Some(quoted) => quoted.split('"').next()?,
+        None => v.split(';').next()?.trim(),
+    };
+    Some(name.to_string())
 }
 
-fn filename_from_parsed_url(url: &reqwest::Url) -> Option<String> {
-    let seg = url.path_segments()?.next_back()?;
-    if seg.is_empty() {
-        return None;
-    }
+fn filename_from_url(url: &Url) -> Option<String> {
+    let seg = url.path_segments()?.next_back().filter(|s| !s.is_empty())?;
     Some(percent_decode_str(seg).decode_utf8_lossy().into_owned())
 }
 
-/// Extract a clean display filename from an unprobed URL string.
+/// A clean display/file name for a URL that hasn't been probed yet.
 pub fn name_from_url(url: &str) -> String {
-    let path = url.split(['?', '#']).next().unwrap_or(url);
-    let seg = path.rsplit('/').next().unwrap_or("");
-    let decoded = percent_decode_str(seg).decode_utf8_lossy();
-    let cleaned: String = decoded
-        .chars()
-        .map(|c| if c.is_control() || c == '/' || c == '\\' { '_' } else { c })
-        .collect();
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() { "download".into() } else { trimmed.to_string() }
+    Url::parse(url.trim())
+        .ok()
+        .and_then(|u| filename_from_url(&u))
+        .map(|n| sanitize(&n))
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "download".into())
 }
 
 const RESERVED: [&str; 22] = [
@@ -109,10 +99,15 @@ const RESERVED: [&str; 22] = [
     "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
+fn is_bidi_or_format(c: char) -> bool {
+    matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
 /// A server-supplied name must never escape the download folder or break on any OS.
 pub(crate) fn sanitize(name: &str) -> String {
     let cleaned: String = name
         .chars()
+        .filter(|&c| !is_bidi_or_format(c))
         .map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() { '_' } else { c })
         .collect();
     let mut n = cleaned.trim().trim_matches('.').trim().to_string();
@@ -125,8 +120,7 @@ pub(crate) fn sanitize(name: &str) -> String {
         let cut = stem.floor_char_boundary(180usize.saturating_sub(ext.len()));
         n = format!("{}{}", &stem[..cut], ext);
     }
-    let stem_upper = n.split('.').next().unwrap_or("").to_ascii_uppercase();
-    if RESERVED.contains(&stem_upper.as_str()) {
+    if RESERVED.contains(&n.split('.').next().unwrap_or("").to_ascii_uppercase().as_str()) {
         n.insert(0, '_');
     }
     n
@@ -144,15 +138,14 @@ mod tests {
         assert_eq!(sanitize("/abs/path.txt"), "_abs_path.txt");
         assert_eq!(sanitize("  report.pdf  "), "report.pdf");
         assert_eq!(sanitize("a\nb.txt"), "a_b.txt");
+        assert_eq!(sanitize("invoice_\u{202E}fdp.exe"), "invoice_fdp.exe");
     }
 
     #[test]
     fn long_and_reserved_names() {
-        let long = format!("{}.tar.gz", "x".repeat(400));
-        let n = sanitize(&long);
+        let n = sanitize(&format!("{}.tar.gz", "x".repeat(400)));
         assert!(n.len() <= 180 && n.ends_with(".gz"), "{n}");
-        let uni = format!("{}.zip", "é".repeat(300));
-        let n = sanitize(&uni);
+        let n = sanitize(&format!("{}.zip", "é".repeat(300)));
         assert!(n.len() <= 180 && n.ends_with(".zip"));
         assert_eq!(sanitize("CON.txt"), "_CON.txt");
         assert_eq!(sanitize("nul"), "_nul");
@@ -165,5 +158,16 @@ mod tests {
         assert_eq!(filename_from_disposition("attachment; filename*=UTF-8''caf%C3%A9.txt").unwrap(), "café.txt");
         assert_eq!(filename_from_disposition("inline; filename=plain.bin; size=3").unwrap(), "plain.bin");
         assert!(filename_from_disposition("attachment").is_none());
+    }
+
+    #[test]
+    fn names_from_urls() {
+        assert_eq!(name_from_url("https://a.com/x/My%20File.zip?token=1"), "My File.zip");
+        assert_eq!(name_from_url("https://a.com/"), "download");
+        assert_eq!(name_from_url("https://a.com/caf%C3%A9%2Bbar.txt"), "café+bar.txt");
+        assert_eq!(name_from_url("https://a.com/100%25.zip"), "100%.zip");
+        assert_eq!(name_from_url("https://a.com/bad%zz%"), "bad%zz%");
+        assert_eq!(name_from_url("https://a.com/file%€name.bin"), "file%€name.bin");
+        assert_eq!(name_from_url("https://a.com/a%2Fb%3F.txt"), "a_b_.txt");
     }
 }

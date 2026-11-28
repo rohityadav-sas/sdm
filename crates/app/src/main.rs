@@ -1,78 +1,158 @@
+use sdm_app::ipc::{self, Message, Request, Source};
+use sdm_app::{App, Config, MainWindow, format, host, install, update};
 use slint::ComponentHandle;
-use std::time::Duration;
-use sdm_app::{App, Config, MainWindow};
+use std::time::{Duration, Instant};
 
-fn main() -> Result<(), slint::PlatformError> {
-    if std::env::args().any(|a| a == "--update" || a == "-U") {
-        if let Err(e) = sdm_app::update::run_cli() {
-            eprintln!("Update error: {e}");
-            std::process::exit(1);
-        }
-        return Ok(());
+const HELP: &str = "SDM - Smart Download Manager
+
+Usage:
+  sdm [URL]          Open SDM (and start downloading URL)
+
+Options:
+  --install          Add SDM to the app menu and register it with your browsers
+  --uninstall        Undo --install (downloads and settings are kept)
+  -U, --update       Update SDM to the latest release
+  -V, --version      Print the version
+  -h, --help         Print this help";
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Started by a browser for the extension: relay messages, no UI.
+    if host::is_host_invocation(&args) {
+        return host::run();
     }
-
-    if std::env::args().any(|a| a == "--version" || a == "-v" || a == "-V") {
-        println!("sdm {}", sdm_app::update::current_version());
-        return Ok(());
-    }
-
-    if std::env::args().any(|a| a == "--help" || a == "-h") {
-        println!(
-            "SDM - Smart Download Manager\n\n\
-            Usage:\n  \
-              sdm [OPTIONS] [URL]\n\n\
-            Arguments:\n  \
-              [URL]          Download link to capture and start\n\n\
-            Options:\n  \
-              -U, --update   Check for updates and apply them directly\n  \
-              -v, --version  Print version information\n  \
-              -h, --help     Print help information"
-        );
-        return Ok(());
-    }
-
-    let url = std::env::args().skip(1).find(|a| a.starts_with("http://") || a.starts_with("https://"));
-    let data_dir = Config::from_system().data_dir;
-
-    // Already running? Hand the link (or a "bring to front") over and quit.
-    let mut req = ipc::Request::new(if url.is_some() { "add" } else { "show" });
-    req.source = Some("cli".into());
-    if let Some(u) = &url {
-        req.url = u.clone();
-    }
-    if let Ok(reply) = ipc::client::send(&data_dir, req, Duration::from_secs(5)) {
-        if reply.ok {
-            return Ok(());
-        }
-    }
-
-    let token = std::env::var("XDG_ACTIVATION_TOKEN")
-        .or_else(|_| std::env::var("DESKTOP_STARTUP_ID"))
-        .ok();
-
-    slint::BackendSelector::new()
-        .with_winit_window_attributes_hook(move |attrs| {
-            if let Some(t) = &token {
-                use slint::winit_030::winit::platform::startup_notify::WindowAttributesExtStartupNotify;
-                use slint::winit_030::winit::window::ActivationToken;
-                attrs.with_activation_token(ActivationToken::from_raw(t.clone()))
-            } else {
-                attrs
+    match args.first().map(String::as_str) {
+        Some("-h" | "--help") => println!("{HELP}"),
+        Some("-V" | "-v" | "--version") => println!("sdm {}", ipc::VERSION),
+        Some("-U" | "--update") => {
+            if let Err(e) = update::run_cli() {
+                eprintln!("Update failed: {e:#}");
+                std::process::exit(1);
             }
-        })
-        .select()?;
+        }
+        Some("--install") => std::process::exit(install_cli()),
+        Some("--uninstall") => {
+            install::uninstall_desktop();
+            let names = install::uninstall_native_host();
+            println!("Removed SDM from the app menu{}.", if names.is_empty() { String::new() } else { format!(" and from {}", names.join(", ")) });
+        }
+        _ => {
+            if let Err(e) = run_gui(args.into_iter().find(|a| format::is_http_link(a))) {
+                eprintln!("sdm: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+}
 
+fn install_cli() -> i32 {
+    let Ok(exe) = std::env::current_exe() else { return 1 };
+    if let Err(e) = install::install_desktop(&exe) {
+        eprintln!("Could not add SDM to the app menu: {e}");
+        return 1;
+    }
+    let names = match install::install_native_host(&exe) {
+        Ok(names) => names,
+        Err(e) => {
+            println!("Installed, but browser registration failed: {e}");
+            Vec::new()
+        }
+    };
+    // The extension is compiled into this binary, so writing it here keeps the
+    // unpacked copy in sync with the app that was just installed.
+    let dir = ipc::data_dir().join("extension");
+    if let Err(e) = install::extract_extension(&dir) {
+        eprintln!("Could not write the extension files: {e}");
+        return 1;
+    }
+    match names.as_slice() {
+        [] => println!("Installed. No browser found yet: use Browser Extension > Set Up in SDM later."),
+        names => println!("Installed, registered with {}, and updated the extension files.", names.join(", ")),
+    }
+    0
+}
+
+/// Hand the request to the running instance. Retries for a while when another
+/// instance holds the lock but is still starting up.
+fn forward(msg: &Message, patience: Duration) -> bool {
+    let (dir, end) = (ipc::data_dir(), Instant::now() + patience);
+    loop {
+        if ipc::send(&dir, msg, Duration::from_secs(5)).is_ok_and(|r| r.ok) {
+            return true;
+        }
+        if Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Wayland does not let an application raise its own window: xdg-activation
+/// needs an input serial for the surface, and SDM has none when the click
+/// happened in the browser. Mutter then only marks the window as demanding
+/// attention. XWayland still honours _NET_ACTIVE_WINDOW, so use the X11
+/// backend whenever an X display is available. Set SDM_NATIVE_WAYLAND=1 to
+/// keep the native Wayland backend and accept that the window stays behind.
+#[cfg(target_os = "linux")]
+fn prefer_x11(selector: slint::BackendSelector) -> slint::BackendSelector {
+    use slint::winit_030::winit::{event_loop::EventLoop, platform::x11::EventLoopBuilderExtX11};
+    if std::env::var_os("DISPLAY").is_none() || std::env::var("SDM_NATIVE_WAYLAND").is_ok_and(|v| v != "0") {
+        return selector;
+    }
+    // Chosen on the event loop, not by editing the environment, so programs SDM
+    // opens still see the Wayland session.
+    let mut event_loop = EventLoop::with_user_event();
+    event_loop.with_x11();
+    selector.with_winit_event_loop_builder(event_loop)
+}
+
+fn run_gui(url: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
+    update::exe()?; // remember the path before any self-update replaces the file
+
+    let req = match url.clone() {
+        Some(url) => Request::Add { url, headers: Default::default(), filename: None },
+        None => Request::Show,
+    };
+    let msg = Message::new(req, Some(Source::Cli));
+    // Already running? Hand the link (or a "bring to front") over and quit.
+    if forward(&msg, Duration::ZERO) {
+        return Ok(());
+    }
+
+    let token = std::env::var("XDG_ACTIVATION_TOKEN").or_else(|_| std::env::var("DESKTOP_STARTUP_ID")).ok();
+    let selector = slint::BackendSelector::new()
+        .with_winit_window_attributes_hook(move |attrs| match &token {
+            Some(t) => {
+                use slint::winit_030::winit::platform::startup_notify::WindowAttributesExtStartupNotify;
+                attrs.with_activation_token(slint::winit_030::winit::window::ActivationToken::from_raw(t.clone()))
+            }
+            None => attrs,
+        });
+    #[cfg(target_os = "linux")]
+    let selector = prefer_x11(selector);
+    selector.select()?;
     let _ = slint::set_xdg_app_id("sdm");
+
     let ui = MainWindow::new()?;
-    let app = App::install(&ui, Config::from_system());
+    let app = match App::install(&ui, Config::from_system()) {
+        Ok(app) => app,
+        // Another instance won the race to start: give it our request instead.
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            return if forward(&msg, Duration::from_secs(10)) { Ok(()) } else { Err(e.into()) };
+        }
+        Err(e) => return Err(e.into()),
+    };
     if let Some(u) = url {
         app.add_url(&u);
     }
     ui.show()?;
     slint::winit_030::winit::platform::startup_notify::reset_activation_token_env();
-
     // Keeps running while the window is hidden so downloads can continue in the background.
     slint::run_event_loop_until_quit()?;
-    drop(app);
+    let restart = app.restart_requested();
+    drop(app); // releases the single-instance lock before the new copy starts
+    if restart {
+        std::process::Command::new(update::exe()?).spawn()?;
+    }
     Ok(())
 }

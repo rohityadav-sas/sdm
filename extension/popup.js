@@ -18,7 +18,7 @@
       box.textContent = 'Connected to SDM' + (r.version ? ' ' + r.version : '') + '.';
     } else {
       box.className = 'status bad';
-      box.textContent = 'Can’t reach SDM: ' + r.error + ' — open SDM → Settings → Browser extension → Set up.';
+      box.textContent = 'Can’t reach SDM: ' + r.error + ' — open SDM → Browser Extension → Set Up.';
     }
   }
   $('test').addEventListener('click', check);

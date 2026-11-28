@@ -1,8 +1,9 @@
 slint::include_modules!();
 pub mod app;
-#[doc(hidden)]
-pub mod devserver;
 pub mod format;
+pub mod host;
+pub mod install;
+pub mod ipc;
 pub mod store;
 pub mod sys;
 pub mod update;

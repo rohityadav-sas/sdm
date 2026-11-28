@@ -3,11 +3,16 @@ use slint::platform::software_renderer::MinimalSoftwareWindow;
 use slint::platform::{Key, WindowEvent};
 use slint::{ComponentHandle, Model};
 use std::path::Path;
-use sdm_app::devserver::{expected, serve};
-use sdm_app::{store, App, Config, MainWindow};
+use testkit::{expected, Cfg};
+use sdm_app::{store, App, Config, MainWindow, Status};
 
 mod common;
 use common::*;
+
+/// Serves `size` bytes at `base/...`, throttled to `bps` bytes/s per connection (0 = no limit).
+fn serve(size: u64, bps: u64) -> String {
+    testkit::serve(Cfg { bps, ..Cfg::new(size) }).base
+}
 
 fn ctrl_v(win: &MinimalSoftwareWindow) {
     win.dispatch_event(WindowEvent::KeyPressed { text: Key::Control.into() });
@@ -33,7 +38,7 @@ fn full_flow() {
     // ---------------- first run -------------------------------------------
     {
         let ui = MainWindow::new().unwrap();
-        let app = App::install(&ui, Config { data_dir: data.clone(), ipc: false });
+        let app = App::install(&ui, Config { data_dir: data.clone(), ipc: false }).unwrap();
         ui.show().unwrap();
         win.dispatch_event(WindowEvent::WindowActiveChanged(true));
         ui.set_download_folder(dl.to_string_lossy().into_owned().into());
@@ -44,7 +49,7 @@ fn full_flow() {
         ctrl_v(&win);
         pump_until(2, "row to appear", || ui.get_downloads().row_count() == 1);
         assert_eq!(ui.get_downloads().row_data(0).unwrap().name, "data.bin");
-        pump_until(30, "download to finish", || status(&ui, 0) == "done");
+        pump_until(30, "download to finish", || status(&ui, 0) == Some(Status::Done));
         assert_eq!(std::fs::read(dl.join("data.bin")).unwrap(), expected(12_000_000));
         assert_eq!(ui.get_done_count(), 1);
         assert_eq!(files_in(&dl), vec!["data.bin"], "no .part leftovers");
@@ -59,7 +64,7 @@ fn full_flow() {
         // but a finished one can be downloaded again as "data (1).bin"
         CLIP.with(|c| *c.borrow_mut() = Some(format!("{fast}/files/data.bin")));
         ctrl_v(&win);
-        pump_until(30, "second copy", || ui.get_downloads().row_count() == 2 && status(&ui, 0) == "done");
+        pump_until(30, "second copy", || ui.get_downloads().row_count() == 2 && status(&ui, 0) == Some(Status::Done));
         assert_eq!(files_in(&dl), vec!["data (1).bin", "data.bin"]);
 
         // copy-link puts the URL on the clipboard
@@ -73,18 +78,18 @@ fn full_flow() {
         pump_until(10, "progress", || progress(&ui, 0) > 0.15);
         let id = ui.get_downloads().row_data(0).unwrap().id;
         ui.invoke_toggle(id);
-        pump_until(5, "paused", || status(&ui, 0) == "paused");
+        pump_until(5, "paused", || status(&ui, 0) == Some(Status::Paused));
         let at_pause = progress(&ui, 0);
         assert!(at_pause > 0.1 && at_pause < 1.0, "paused at {at_pause}");
         pump_for(300);
-        assert_eq!(status(&ui, 0), "paused", "stays paused");
+        assert_eq!(status(&ui, 0), Some(Status::Paused), "stays paused");
         ui.invoke_toggle(id);
-        pump_until(20, "resumed download to finish", || status(&ui, 0) == "done");
+        pump_until(20, "resumed download to finish", || status(&ui, 0) == Some(Status::Done));
         assert_eq!(std::fs::read(dl.join("slow.bin")).unwrap(), expected(4_000_000));
 
         // errors are shown in the row, and retry is available
         ui.invoke_add_quick(format!("{fast}/missing/nope.zip").into());
-        pump_until(10, "error row", || status(&ui, 0) == "error");
+        pump_until(10, "error row", || status(&ui, 0) == Some(Status::Error));
         assert!(ui.get_downloads().row_data(0).unwrap().detail.contains("404"), "{}", ui.get_downloads().row_data(0).unwrap().detail);
 
         // removing a paused/unfinished download cleans its partial files
@@ -101,8 +106,8 @@ fn full_flow() {
         ui.set_default_conns(2);
         ui.invoke_add_quick(format!("{slow}/files/q1.bin").into());
         ui.invoke_add_quick(format!("{slow}/files/q2.bin").into());
-        pump_until(5, "q2 queued while q1 runs", || status(&ui, 0) == "queued" && status(&ui, 1) == "downloading");
-        pump_until(40, "queue to drain", || status(&ui, 0) == "done" && status(&ui, 1) == "done");
+        pump_until(5, "q2 queued while q1 runs", || status(&ui, 0) == Some(Status::Queued) && status(&ui, 1) == Some(Status::Downloading));
+        pump_until(40, "queue to drain", || status(&ui, 0) == Some(Status::Done) && status(&ui, 1) == Some(Status::Done));
         assert_eq!(std::fs::read(dl.join("q1.bin")).unwrap(), expected(4_000_000));
         assert_eq!(std::fs::read(dl.join("q2.bin")).unwrap(), expected(4_000_000));
 
@@ -116,7 +121,7 @@ fn full_flow() {
         let p = progress(&ui, 0);
         assert!(p > 0.0 && p < 0.25, "limited download progressed to {p}");
         ui.set_speed_limit(0);
-        pump_until(30, "limit lifted, download finishes", || status(&ui, 0) == "done");
+        pump_until(30, "limit lifted, download finishes", || status(&ui, 0) == Some(Status::Done));
         assert_eq!(std::fs::read(dl.join("limited.bin")).unwrap(), expected(12_000_000));
 
         // settings persist
@@ -143,7 +148,7 @@ fn full_flow() {
         let hist = store::load_history(&data);
         assert!(hist.iter().any(|h| h.name == "data.bin" && h.complete));
         let ui = MainWindow::new().unwrap();
-        let _app = App::install(&ui, Config { data_dir: data.clone(), ipc: false });
+        let _app = App::install(&ui, Config { data_dir: data.clone(), ipc: false }).unwrap();
         ui.show().unwrap();
         let names: Vec<String> = ui.get_downloads().iter().map(|d| d.name.to_string()).collect();
         assert!(names.contains(&"data.bin".to_string()), "{names:?}");
@@ -153,6 +158,6 @@ fn full_flow() {
         assert!(!ui.get_clipboard_capture());
         assert_eq!(ui.global::<sdm_app::Theme>().get_mode(), 1);
         let first = ui.get_downloads().row_data(0).unwrap();
-        assert!(first.status == "done" || first.status == "paused");
+        assert!(matches!(first.status, Status::Done | Status::Paused));
     }
 }

@@ -1,159 +1,133 @@
 //! Multi-connection engine: up to 32 parallel HTTP/1.1 range connections with
-//! IDM-style dynamic splitting (a finished worker steals half of the largest
+//! IDM-style dynamic splitting (an idle worker takes half of the largest
 //! remaining segment), retry with backoff, and resumable on-disk state.
+//!
+//! All scheduling state lives behind one mutex (`Sched`), so handing a segment
+//! back and deciding to exit can never race: a segment always has an owner or
+//! is visible to a worker that will still look for work.
 
 use crate::probe::Probe;
-use crate::types::*;
-use anyhow::{anyhow, bail, Result};
-use futures_util::StreamExt;
-use reqwest::header::{CONTENT_RANGE, RANGE, RETRY_AFTER};
-use reqwest::{Client, StatusCode};
+use crate::state::{Meta, Paths, check_space, discard, finish, preallocate, save_meta};
+use crate::{ConnGuard, Error, Outcome, RateLimiter, Request, Result, Stats};
+use reqwest::header::{CONTENT_RANGE, HeaderMap, IF_RANGE, RANGE, RETRY_AFTER};
+use reqwest::{Client, Response, StatusCode};
 use std::fs::{File, OpenOptions};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 const BUF: usize = 512 * 1024; // per-connection write buffer
+const FLUSH_EVERY: Duration = Duration::from_millis(250); // keeps progress smooth on slow links
+const SYNC_EVERY: Duration = Duration::from_secs(5);
 const MIN_INIT_SEG: u64 = 1 << 20; // don't start segments smaller than 1 MiB
 const MIN_SPLIT: u64 = 512 * 1024; // remaining bytes required to split a segment
 const MAX_RETRIES: u32 = 12;
 
-#[derive(Debug)]
-struct Fatal(String);
-impl std::fmt::Display for Fatal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-impl std::error::Error for Fatal {}
-fn fatal(msg: impl Into<String>) -> anyhow::Error {
-    anyhow::Error::new(Fatal(msg.into()))
-}
-
-/// The server (or network) pushed back on opening this connection: too many
-/// connections, rate limiting, or it simply wouldn't answer in time.
-#[derive(Debug)]
-struct Busy {
-    retry_after: Option<Duration>,
-    msg: String,
-}
-impl std::fmt::Display for Busy {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.msg)
-    }
-}
-impl std::error::Error for Busy {}
-
-enum Flow {
-    Done,
-    /// This worker gave its segment back and should exit (connection limit hit).
-    Released,
-}
-
-/// A byte range [start, end) owned by at most one worker.
+/// A byte range [written, end) owned by at most one worker.
 struct Seg {
-    /// Contiguous prefix already flushed to disk (absolute offset).
-    written: AtomicU64,
-    /// (claimed position, end). Claimed >= written; end can shrink on split.
-    st: Mutex<(u64, u64)>,
-    active: AtomicBool,
+    /// Contiguous prefix already on disk (absolute offset).
+    written: u64,
+    /// Received so far, buffered or not (>= written). Splits happen after it.
+    pos: u64,
+    /// Shrinks when another worker takes the second half.
+    end: u64,
+    active: bool,
 }
 
 impl Seg {
-    fn new(pos: u64, end: u64) -> Arc<Self> {
-        Arc::new(Self { written: AtomicU64::new(pos), st: Mutex::new((pos, end)), active: AtomicBool::new(false) })
+    fn new(start: u64, end: u64) -> Self {
+        Self { written: start, pos: start, end, active: false }
     }
-    fn end(&self) -> u64 {
-        self.st.lock().unwrap().1
+}
+
+struct Sched {
+    segs: Vec<Seg>,
+    /// Workers still running; shrinks when the server limits connections.
+    live: usize,
+}
+
+impl Sched {
+    /// Next unit of work: an idle segment, else half of the largest active one.
+    fn next(&mut self) -> Option<usize> {
+        if let Some(i) = self.segs.iter().position(|s| !s.active && s.written < s.end) {
+            self.segs[i].active = true;
+            return Some(i);
+        }
+        let (i, rem) = self
+            .segs
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.active)
+            .map(|(i, s)| (i, s.end.saturating_sub(s.pos)))
+            .max_by_key(|&(_, rem)| rem)?;
+        if rem < MIN_SPLIT {
+            return None;
+        }
+        let victim = &mut self.segs[i];
+        let mid = victim.pos + rem / 2;
+        let end = std::mem::replace(&mut victim.end, mid);
+        self.segs.push(Seg { active: true, ..Seg::new(mid, end) });
+        Some(self.segs.len() - 1)
+    }
+
+    fn remaining(&self) -> Vec<[u64; 2]> {
+        self.segs.iter().filter(|s| s.written < s.end).map(|s| [s.written, s.end]).collect()
     }
 }
 
 struct Ctx {
     client: Client,
     url: String,
+    headers: HeaderMap,
+    total: u64,
+    /// Strong ETag or Last-Modified sent via `If-Range` to detect mid-download replacement.
+    if_range: Option<String>,
+    limiter: Option<Arc<RateLimiter>>,
     file: Arc<File>,
-    segs: Mutex<Vec<Arc<Seg>>>,
+    sched: Mutex<Sched>,
     stop: CancellationToken,
-    downloaded: AtomicU64,
-    active: AtomicUsize,
-    /// Workers still allowed to run; shrinks when the server limits connections.
-    live: AtomicUsize,
-    headers: Vec<(String, String)>,
-    limiter: Option<std::sync::Arc<crate::RateLimiter>>,
+    stats: Arc<Stats>,
+    /// The probe response (streaming from byte 0), for whoever starts at 0.
+    first: Mutex<Option<Response>>,
 }
 
 impl Ctx {
-    /// Next unit of work: an idle segment, else half of the largest active one.
-    fn steal(&self) -> Option<Arc<Seg>> {
-        let mut list = self.segs.lock().unwrap();
-        for s in list.iter() {
-            if !s.active.load(Acquire) && s.written.load(Relaxed) < s.end() {
-                s.active.store(true, Release);
-                return Some(s.clone());
-            }
-        }
-        let victim = list
-            .iter()
-            .filter(|s| s.active.load(Acquire))
-            .max_by_key(|s| {
-                let g = s.st.lock().unwrap();
-                g.1.saturating_sub(g.0)
-            })?
-            .clone();
-        let (mid, old_end) = {
-            let mut g = victim.st.lock().unwrap();
-            let rem = g.1.saturating_sub(g.0);
-            if rem < MIN_SPLIT {
-                return None;
-            }
-            let mid = g.0 + rem / 2;
-            let old_end = g.1;
-            g.1 = mid;
-            (mid, old_end)
-        };
-        let ns = Seg::new(mid, old_end);
-        ns.active.store(true, Release);
-        list.push(ns.clone());
-        Some(ns)
+    fn sched(&self) -> std::sync::MutexGuard<'_, Sched> {
+        self.sched.lock().unwrap()
     }
 
-    /// Give up one worker slot (never the last one).
-    fn try_shrink(&self) -> bool {
-        dec_above(&self.live, 1)
-    }
-
-    fn remaining(&self) -> Vec<[u64; 2]> {
-        let list = self.segs.lock().unwrap();
-        list.iter()
-            .filter_map(|s| {
-                let w = s.written.load(Relaxed);
-                let e = s.end();
-                (w < e).then_some([w, e])
-            })
-            .collect()
-    }
-}
-
-/// Atomically decrement `a` if it is greater than `floor`.
-fn dec_above(a: &AtomicUsize, floor: usize) -> bool {
-    let mut cur = a.load(Relaxed);
-    loop {
-        if cur <= floor {
+    /// Give segment `i` back and stop this worker (never the last one).
+    fn release(&self, i: usize) -> bool {
+        let mut s = self.sched();
+        if s.live <= 1 {
             return false;
         }
-        match a.compare_exchange_weak(cur, cur - 1, Relaxed, Relaxed) {
-            Ok(_) => return true,
-            Err(v) => cur = v,
-        }
+        s.live -= 1;
+        s.segs[i].active = false;
+        true
     }
 }
 
-fn initial_split(total: u64, conns: usize) -> Vec<(u64, u64)> {
+enum Fail {
+    /// Retrying won't help (bad status, wrong range, disk error).
+    Fatal(Error),
+    /// The server pushed back on this connection (429/503/connect timeout).
+    Busy(Option<Duration>, Error),
+    Retry(Error),
+}
+
+enum Flow {
+    Done,
+    /// This worker gave its segment back and should exit.
+    Released,
+}
+
+fn initial_split(total: u64, conns: usize) -> Vec<Seg> {
     let n = (conns as u64).min((total / MIN_INIT_SEG).max(1));
     let size = total.div_ceil(n);
-    (0..n).map(|i| (i * size, ((i + 1) * size).min(total))).filter(|(a, b)| a < b).collect()
+    (0..n).map(|i| Seg::new(i * size, ((i + 1) * size).min(total))).filter(|s| s.written < s.end).collect()
 }
 
 #[cfg(unix)]
@@ -172,319 +146,282 @@ fn write_all_at(f: &File, mut buf: &[u8], mut off: u64) -> std::io::Result<()> {
     Ok(())
 }
 
-async fn flush(ctx: &Ctx, seg: &Seg, buf: &mut Vec<u8>, off: &mut u64) -> Result<()> {
+async fn flush(ctx: &Ctx, i: usize, buf: &mut Vec<u8>, off: &mut u64) -> Result<(), Fail> {
     if buf.is_empty() {
         return Ok(());
     }
-    let data = std::mem::take(buf);
-    let file = ctx.file.clone();
-    let o = *off;
-    let data = tokio::task::spawn_blocking(move || write_all_at(&file, &data, o).map(|_| data))
-        .await?
-        .map_err(|e| fatal(format!("disk write failed: {e}")))?;
+    let (data, file, at) = (std::mem::take(buf), ctx.file.clone(), *off);
+    let data = tokio::task::spawn_blocking(move || write_all_at(&file, &data, at).map(|_| data))
+        .await
+        .expect("disk writer")
+        .map_err(|e| Fail::Fatal(e.into()))?;
     let n = data.len() as u64;
     *buf = data;
     buf.clear();
     *off += n;
-    seg.written.fetch_add(n, Relaxed);
-    ctx.downloaded.fetch_add(n, Relaxed);
+    ctx.sched().segs[i].written += n;
+    ctx.stats.downloaded.fetch_add(n, Relaxed);
     Ok(())
 }
 
-async fn attempt(ctx: &Ctx, seg: &Seg) -> Result<()> {
-    // Restart from what is safely on disk; unflushed claimed bytes are redone.
+async fn connect(ctx: &Ctx, pos: u64, end: u64) -> Result<Option<Response>, Fail> {
+    if pos == 0
+        && let Some(r) = ctx.first.lock().unwrap().take()
+    {
+        return Ok(Some(r));
+    }
+    let mut req = ctx.client.get(&ctx.url).headers(ctx.headers.clone()).header(RANGE, format!("bytes={pos}-{}", end - 1));
+    if let Some(val) = &ctx.if_range {
+        req = req.header(IF_RANGE, val);
+    }
+    let req = req.send();
+    // Pausing must work even while still connecting / waiting for headers.
+    tokio::select! {
+        biased;
+        _ = ctx.stop.cancelled() => Ok(None),
+        r = req => match r {
+            Ok(r) => Ok(Some(r)),
+            Err(e) => Err(Fail::Retry(e.into())),
+        },
+    }
+}
+
+async fn attempt(ctx: &Ctx, i: usize) -> Result<(), Fail> {
+    // Restart from what is safely on disk; unflushed bytes are fetched again.
     let (pos, end) = {
-        let mut g = seg.st.lock().unwrap();
-        g.0 = seg.written.load(Relaxed);
-        *g
+        let mut s = ctx.sched();
+        let g = &mut s.segs[i];
+        g.pos = g.written;
+        (g.pos, g.end)
     };
     if pos >= end {
         return Ok(());
     }
-    let req = crate::types::with_headers(
-        ctx.client.get(&ctx.url).header(RANGE, format!("bytes={pos}-{}", end - 1)),
-        &ctx.headers,
-    )
-    .send();
-    // Pausing must work even while still connecting / waiting for headers.
-    let resp = tokio::select! {
-        biased;
-        _ = ctx.stop.cancelled() => return Ok(()),
-        r = req => match r {
-            Ok(resp) => resp,
-            Err(e) if e.is_connect() || e.is_timeout() => {
-                return Err(anyhow::Error::new(Busy { retry_after: None, msg: format!("{e}") }));
-            }
-            Err(e) => return Err(e.into()),
-        },
-    };
+    let Some(mut resp) = connect(ctx, pos, end).await? else { return Ok(()) };
     let status = resp.status();
-    if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE {
-        let retry_after = resp
-            .headers()
-            .get(RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .map(|n| Duration::from_secs(n.min(30)));
-        return Err(anyhow::Error::new(Busy { retry_after, msg: format!("server returned {status}") }));
-    }
-    if status == StatusCode::OK {
-        return Err(fatal("server ignored the Range header"));
-    }
-    if status != StatusCode::PARTIAL_CONTENT {
-        let permanent = status.is_client_error()
-            && status != StatusCode::REQUEST_TIMEOUT
-            && status != StatusCode::TOO_MANY_REQUESTS;
-        if permanent {
-            return Err(fatal(format!("server returned {status}")));
+    match status {
+        StatusCode::PARTIAL_CONTENT => {}
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => {
+            let after = resp.headers().get(RETRY_AFTER).and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok());
+            return Err(Fail::Busy(after.map(|n| Duration::from_secs(n.min(30))), Error::Http(status)));
         }
-        bail!("server returned {status}");
+        StatusCode::OK => return Err(Fail::Fatal(if ctx.if_range.is_some() { Error::FileChanged } else { Error::RangeIgnored })),
+        StatusCode::PRECONDITION_FAILED => return Err(Fail::Fatal(Error::FileChanged)),
+        s if s.is_client_error() && s != StatusCode::REQUEST_TIMEOUT => return Err(Fail::Fatal(Error::Http(s))),
+        s => return Err(Fail::Retry(Error::Http(s))),
     }
-    let start_ok = resp
-        .headers()
-        .get(CONTENT_RANGE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("bytes "))
-        .and_then(|s| s.split('-').next())
-        .and_then(|s| s.parse::<u64>().ok())
-        == Some(pos);
-    if !start_ok {
-        return Err(fatal("server sent the wrong byte range"));
+    let cr = resp.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let rest = cr.strip_prefix("bytes ");
+    let start = rest.and_then(|s| s.split('-').next()?.parse::<u64>().ok());
+    let cr_total = rest.and_then(|s| s.rsplit('/').next()?.trim().parse::<u64>().ok());
+    if cr_total.is_some_and(|t| t != ctx.total) {
+        return Err(Fail::Fatal(Error::FileChanged));
+    }
+    if start != Some(pos) {
+        return Err(Fail::Fatal(Error::WrongRange));
     }
 
-    let mut stream = resp.bytes_stream();
-    let mut buf: Vec<u8> = Vec::with_capacity(BUF + 64 * 1024);
+    let mut buf = Vec::with_capacity(BUF + 64 * 1024);
     let mut off = pos;
     let mut last_flush = Instant::now();
     loop {
         let item = tokio::select! {
             biased;
-            _ = ctx.stop.cancelled() => {
-                flush(ctx, seg, &mut buf, &mut off).await?;
-                return Ok(());
-            }
-            i = stream.next() => i,
+            _ = ctx.stop.cancelled() => return flush(ctx, i, &mut buf, &mut off).await,
+            c = resp.chunk() => c,
         };
-        match item {
-            Some(Ok(chunk)) => {
-                if let Some(l) = &ctx.limiter {
-                    tokio::select! {
-                        biased;
-                        _ = ctx.stop.cancelled() => {
-                            flush(ctx, seg, &mut buf, &mut off).await?;
-                            return Ok(());
-                        }
-                        _ = l.acquire(chunk.len()) => {}
-                    }
-                }
-                let (take, finished) = {
-                    let mut g = seg.st.lock().unwrap();
-                    let rem = g.1.saturating_sub(g.0);
-                    let t = (chunk.len() as u64).min(rem);
-                    g.0 += t;
-                    (t as usize, g.0 >= g.1)
-                };
-                buf.extend_from_slice(&chunk[..take]);
-                // Flush when full, when done, or at least 4x a second so progress
-                // stays smooth even on slow or rate-limited connections.
-                if finished || buf.len() >= BUF || last_flush.elapsed() >= Duration::from_millis(250) {
-                    flush(ctx, seg, &mut buf, &mut off).await?;
-                    last_flush = Instant::now();
-                }
-                if finished {
-                    return Ok(());
-                }
+        let chunk = match item {
+            Ok(Some(c)) => c,
+            Err(e) => {
+                flush(ctx, i, &mut buf, &mut off).await?;
+                return Err(Fail::Retry(e.into()));
             }
-            Some(Err(e)) => {
-                let _ = flush(ctx, seg, &mut buf, &mut off).await;
-                return Err(e.into());
+            Ok(None) => {
+                flush(ctx, i, &mut buf, &mut off).await?;
+                let s = ctx.sched();
+                return if s.segs[i].pos >= s.segs[i].end { Ok(()) } else { Err(Fail::Retry(Error::ClosedEarly)) };
             }
-            None => {
-                flush(ctx, seg, &mut buf, &mut off).await?;
-                let done = {
-                    let g = seg.st.lock().unwrap();
-                    g.0 >= g.1
-                };
-                if done {
-                    return Ok(());
-                }
-                bail!("connection closed early");
+        };
+        if let Some(l) = &ctx.limiter {
+            tokio::select! {
+                biased;
+                _ = ctx.stop.cancelled() => return flush(ctx, i, &mut buf, &mut off).await,
+                _ = l.acquire(chunk.len()) => {}
             }
+        }
+        let (take, finished) = {
+            let mut s = ctx.sched();
+            let g = &mut s.segs[i];
+            let take = (chunk.len() as u64).min(g.end.saturating_sub(g.pos));
+            g.pos += take;
+            (take as usize, g.pos >= g.end)
+        };
+        ctx.stats.received.fetch_add(take as u64, Relaxed);
+        buf.extend_from_slice(&chunk[..take]);
+        if finished || buf.len() >= BUF || last_flush.elapsed() >= FLUSH_EVERY {
+            flush(ctx, i, &mut buf, &mut off).await?;
+            last_flush = Instant::now();
+        }
+        if finished {
+            return Ok(());
         }
     }
 }
 
-async fn run_segment(ctx: &Ctx, seg: &Seg) -> Result<Flow> {
+async fn run_segment(ctx: &Ctx, i: usize) -> Result<Flow> {
     let mut fails = 0u32;
     loop {
-        let before = seg.written.load(Relaxed);
-        match attempt(ctx, seg).await {
+        let before = ctx.sched().segs[i].written;
+        let (wait, err) = match attempt(ctx, i).await {
             Ok(()) => return Ok(Flow::Done),
-            Err(e) => {
-                if e.downcast_ref::<Fatal>().is_some() {
-                    return Err(e);
-                }
-                if seg.written.load(Relaxed) > before {
-                    fails = 0;
-                }
-                fails += 1;
-                let busy = e.downcast_ref::<Busy>();
-                // Server refuses this many connections: hand the segment back and
-                // run with fewer workers instead of hammering it.
-                if busy.is_some() && fails >= 2 && ctx.try_shrink() {
-                    seg.active.store(false, Release);
+            Err(Fail::Fatal(e)) => return Err(e),
+            Err(Fail::Retry(e)) => (None, e),
+            Err(Fail::Busy(after, e)) => {
+                // The server refuses this many connections: hand the segment back
+                // and run with fewer workers instead of hammering it.
+                if fails >= 1 && ctx.release(i) {
                     return Ok(Flow::Released);
                 }
-                if fails > MAX_RETRIES {
-                    return Err(e.context("too many retries"));
-                }
-                let wait = busy
-                    .and_then(|b| b.retry_after)
-                    .unwrap_or_else(|| Duration::from_millis((250u64 << (fails - 1).min(6)).min(15_000)));
-                tokio::select! {
-                    _ = ctx.stop.cancelled() => return Ok(Flow::Done),
-                    _ = tokio::time::sleep(wait) => {}
-                }
+                (after, e)
             }
+        };
+        fails = if ctx.sched().segs[i].written > before { 1 } else { fails + 1 };
+        if fails > MAX_RETRIES {
+            return Err(err);
+        }
+        let wait = wait.unwrap_or_else(|| Duration::from_millis((250u64 << (fails - 1).min(6)).min(15_000)));
+        tokio::select! {
+            _ = ctx.stop.cancelled() => return Ok(Flow::Done),
+            _ = tokio::time::sleep(wait) => {}
         }
     }
 }
 
 async fn worker(ctx: Arc<Ctx>) -> Result<()> {
-    while !ctx.stop.is_cancelled() {
-        let Some(seg) = ctx.steal() else { break };
-        ctx.active.fetch_add(1, Relaxed);
-        let r = run_segment(&ctx, &seg).await;
-        ctx.active.fetch_sub(1, Relaxed);
-        if let Flow::Released = r? {
-            return Ok(()); // slot already given up by try_shrink
+    loop {
+        let i = {
+            let mut s = ctx.sched();
+            match if ctx.stop.is_cancelled() { None } else { s.next() } {
+                Some(i) => i,
+                None => {
+                    s.live -= 1;
+                    return Ok(());
+                }
+            }
+        };
+        let _conn = ConnGuard::new(&ctx.stats.connections);
+        match run_segment(&ctx, i).await? {
+            Flow::Done => ctx.sched().segs[i].active = false,
+            Flow::Released => return Ok(()),
         }
     }
-    let _ = dec_above(&ctx.live, 0);
-    Ok(())
 }
 
 pub(crate) async fn run(
     client: &Client,
-    url: &str,
-    p: &Probe,
+    req: &Request,
+    mut p: Probe,
+    total: u64,
     paths: &Paths,
-    conns: usize,
-    opts: &Options,
+    stats: &Arc<Stats>,
     cancel: &CancellationToken,
-    on_progress: &mut impl FnMut(Progress),
 ) -> Result<Outcome> {
-    let total = p.total.ok_or_else(|| anyhow!("unknown size"))?;
-
-    // Resume only if the server still serves the exact same file.
-    let mut resumed: Option<Vec<(u64, u64)>> = None;
-    if let Some(m) = read_meta(&paths.meta) {
-        if m.url == url && m.total == p.total && m.etag == p.etag && m.last_modified == p.last_modified {
-            let part_len = std::fs::metadata(&paths.part).map(|m| m.len()).ok();
-            if let (Some(segs), Some(len)) = (m.segments, part_len) {
-                if len == total && segs.iter().all(|s| s[0] < s[1] && s[1] <= total) {
-                    resumed = Some(segs.iter().map(|s| (s[0], s[1])).collect());
-                }
-            }
+    let part_len = std::fs::metadata(&paths.part).map(|m| m.len()).ok();
+    let resumed = paths
+        .saved
+        .as_ref()
+        .filter(|m| m.matches(&req.url, &p) && part_len == Some(total))
+        .and_then(|m| m.segments.clone())
+        .filter(|segs| segs.iter().all(|s| s[0] < s[1] && s[1] <= total));
+    let conns = req.connections.clamp(1, 32);
+    let (part, dir) = (paths.part.clone(), paths.dest.parent().map(|d| d.to_path_buf()).unwrap_or_default());
+    let (file, segs) = tokio::task::spawn_blocking(move || -> Result<(File, Vec<Seg>)> {
+        if let Some(r) = resumed {
+            return Ok((OpenOptions::new().write(true).open(&part)?, r.iter().map(|s| Seg::new(s[0], s[1])).collect()));
         }
-    }
-    let part_path = paths.part.clone();
-    let dest_parent = paths.dest.parent().unwrap_or(std::path::Path::new(".")).to_path_buf();
-    let (file, ranges) = tokio::task::spawn_blocking(move || -> Result<(File, Vec<(u64, u64)>)> {
-        match resumed {
-            Some(r) => Ok((OpenOptions::new().write(true).open(&part_path)?, r)),
-            None => {
-                check_space(&dest_parent, total)?;
-                let f = File::create(&part_path)?;
-                f.set_len(total)?;
-                Ok((f, initial_split(total, conns)))
-            }
+        check_space(&dir, total)?;
+        let f = File::create(&part)?;
+        if let Err(e) = preallocate(&f, total, &dir) {
+            drop(f);
+            let _ = std::fs::remove_file(&part);
+            return Err(e);
         }
+        Ok((f, initial_split(total, conns)))
     })
-    .await??;
-    let left: u64 = ranges.iter().map(|(a, b)| b - a).sum();
+    .await
+    .expect("file setup")?;
 
+    let left: u64 = segs.iter().map(|s| s.end - s.written).sum();
+    stats.downloaded.store(total - left, Relaxed);
+    // Only useful if some remaining range starts at 0; otherwise close it now.
+    let first = p.body.take().filter(|_| segs.iter().any(|s| s.written == 0));
+    let workers = conns.min(segs.len()).max(1);
+    let if_range = p
+        .etag
+        .as_deref()
+        .filter(|e| !e.trim_start().starts_with("W/"))
+        .or(p.last_modified.as_deref())
+        .map(str::to_owned);
+    let meta = |ctx: &Ctx| Meta::new(&req.url, &p, Some(ctx.sched().remaining()));
     let ctx = Arc::new(Ctx {
         client: client.clone(),
         url: p.final_url.clone(),
+        headers: p.headers.clone(),
+        total,
+        if_range,
+        limiter: req.limiter.clone(),
         file: Arc::new(file),
-        segs: Mutex::new(ranges.iter().map(|&(a, b)| Seg::new(a, b)).collect()),
+        sched: Mutex::new(Sched { segs, live: workers }),
         stop: cancel.child_token(),
-        downloaded: AtomicU64::new(total - left),
-        active: AtomicUsize::new(0),
-        live: AtomicUsize::new(conns),
-        headers: opts.headers.clone(),
-        limiter: opts.limiter.clone(),
+        stats: stats.clone(),
+        first: Mutex::new(first),
     });
+    save_meta(&paths.meta, &meta(&ctx)).await?;
 
-    let meta_of = |ctx: &Ctx| Meta {
-        url: url.to_string(),
-        total: p.total,
-        etag: p.etag.clone(),
-        last_modified: p.last_modified.clone(),
-        segments: Some(ctx.remaining()),
-    };
-    save_meta(&paths.meta, &meta_of(&ctx)).await?;
-
-    let mut set: JoinSet<Result<()>> = JoinSet::new();
-    for _ in 0..conns {
+    let mut set = JoinSet::new();
+    for _ in 0..workers {
         set.spawn(worker(ctx.clone()));
     }
-
-    let report = |ctx: &Ctx| Progress {
-        downloaded: ctx.downloaded.load(Relaxed),
-        total: Some(total),
-        connections: ctx.active.load(Relaxed),
-    };
-    on_progress(report(&ctx));
-
-    let mut tick = tokio::time::interval(Duration::from_millis(100));
-    let mut last_save = Instant::now();
-    let mut first_err: Option<anyhow::Error> = None;
-    let mut rounds = 0u32;
+    let mut save = tokio::time::interval(SYNC_EVERY);
+    save.tick().await;
+    let mut err = None;
     loop {
         tokio::select! {
-            _ = tick.tick() => {
-                on_progress(report(&ctx));
-                if last_save.elapsed() >= Duration::from_secs(1) {
-                    last_save = Instant::now();
-                    let _ = save_meta(&paths.meta, &meta_of(&ctx)).await;
+            _ = save.tick() => {
+                let snapshot = meta(&ctx);
+                let file = ctx.file.clone();
+                if matches!(tokio::task::spawn_blocking(move || file.sync_data()).await, Ok(Ok(()))) {
+                    let _ = save_meta(&paths.meta, &snapshot).await;
                 }
             }
             r = set.join_next() => match r {
-                None => {
-                    // A worker that gave its segment back may have been the last one
-                    // standing; make sure leftovers are picked up.
-                    if first_err.is_none() && !cancel.is_cancelled() && !ctx.remaining().is_empty() && rounds < 8 {
-                        rounds += 1;
-                        ctx.live.store(1, Relaxed);
-                        set.spawn(worker(ctx.clone()));
-                        continue;
-                    }
-                    break;
-                }
-                Some(Ok(Ok(()))) => {}
-                Some(Ok(Err(e))) => { first_err.get_or_insert(e); ctx.stop.cancel(); }
-                Some(Err(e)) => { first_err.get_or_insert(anyhow!(e)); ctx.stop.cancel(); }
-            }
+                None => break,
+                Some(r) => if let Err(e) = r.expect("download worker") {
+                    err.get_or_insert(e);
+                    ctx.stop.cancel();
+                },
+            },
         }
     }
 
-    on_progress(report(&ctx));
-    save_meta(&paths.meta, &meta_of(&ctx)).await?;
-    if let Some(e) = first_err {
-        return Err(e);
+    if err.is_none() && !cancel.is_cancelled() && ctx.sched().remaining().is_empty() {
+        let file = ctx.file.clone();
+        let _ = tokio::task::spawn_blocking(move || file.sync_data()).await;
+        drop(ctx); // close the file before renaming (required on Windows)
+        return finish(paths).await;
     }
-    if cancel.is_cancelled() {
-        return Ok(Outcome::Paused);
+    if matches!(err, Some(Error::FileChanged)) {
+        drop(ctx);
+        discard(&paths.dest);
+        return Err(err.unwrap());
     }
-    if !ctx.remaining().is_empty() {
-        bail!("incomplete download (run again to resume)");
+    // Stopping: make the data durable before the state that describes it.
+    let file = ctx.file.clone();
+    let _ = tokio::task::spawn_blocking(move || file.sync_data()).await;
+    save_meta(&paths.meta, &meta(&ctx)).await?;
+    match err {
+        Some(e) => Err(e),
+        None if cancel.is_cancelled() => Ok(Outcome::Paused),
+        None => Err(Error::Incomplete { got: stats.downloaded(), total }),
     }
-
-    drop(set);
-    drop(ctx); // close the file before renaming (required on Windows)
-    tokio::fs::rename(&paths.part, &paths.dest).await?;
-    let _ = std::fs::remove_file(&paths.meta);
-    Ok(Outcome::Done(paths.dest.clone()))
 }

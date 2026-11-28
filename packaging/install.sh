@@ -1,6 +1,6 @@
 #!/bin/sh
 # Installs SDM for the current user (no root needed):
-#   binaries    -> ~/.local/lib/sdm   (symlinked into ~/.local/bin)
+#   binary      -> ~/.local/lib/sdm   (symlinked into ~/.local/bin)
 #   app grid    -> ~/.local/share/applications/sdm.desktop + icons
 # Usage: cargo build --release && packaging/install.sh      (PREFIX=/usr/local for system-wide)
 set -eu
@@ -10,12 +10,10 @@ src=${SDM_BIN_DIR:-$root/target/release}
 prefix=${PREFIX:-$HOME/.local}
 lib="$prefix/lib/sdm"
 
-for b in sdm sdm-host; do
-  [ -x "$src/$b" ] || { echo "Missing $src/$b - run: cargo build --release" >&2; exit 1; }
-done
+[ -x "$src/sdm" ] || { echo "Missing $src/sdm - run: cargo build --release" >&2; exit 1; }
 
 mkdir -p "$lib" "$prefix/bin" "$prefix/share/applications"
-install -m 755 "$src/sdm" "$src/sdm-host" "$lib/"
+install -m 755 "$src/sdm" "$lib/"
 ln -sf "$lib/sdm" "$prefix/bin/sdm"
 
 for s in 16 32 48 64 128 256 512; do
@@ -32,4 +30,4 @@ command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$
 command -v gtk-update-icon-cache  >/dev/null 2>&1 && gtk-update-icon-cache -q -t "$prefix/share/icons/hicolor" 2>/dev/null || true
 
 echo "SDM installed. Find it in your app grid, or run: $prefix/bin/sdm"
-echo "Browser extension: open SDM -> Settings -> Set up browser extension."
+echo "Browser extension: open SDM -> Browser Extension -> Set Up."
