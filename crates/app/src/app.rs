@@ -407,7 +407,6 @@ impl Ctl {
             clipboard: ui.get_clipboard_capture(),
             notifications: ui.get_notifications(),
             keep_running: ui.get_background_mode(),
-            system_titlebar: ui.get_system_titlebar(),
             window_width: self.win_size.0,
             window_height: self.win_size.1,
         }
@@ -458,9 +457,9 @@ impl Ctl {
     }
 
     fn notify_captured(&self, name: &str) {
-        self.toast(&format!("Captured {name} from your browser"));
+        self.toast("Download started");
         if self.notifications() {
-            sys::notify("SDM captured a download", name);
+            sys::notify("Download started", name);
         }
     }
 
@@ -514,9 +513,6 @@ impl Ctl {
         self.save_soon();
         // Window already closed and nothing left to do: finish quietly.
         if self.background && !self.busy() {
-            if self.notifications() {
-                sys::notify("SDM finished", "Nothing left to download.");
-            }
             self.quit();
         }
     }
@@ -886,13 +882,22 @@ impl Ctl {
 
     // ---- window lifecycle ----------------------------------------------------------
 
+    fn background_body(&self) -> String {
+        let mut active = self.items.iter().filter(|i| matches!(i.state, State::Running(_) | State::Queued));
+        let Some(first) = active.next() else { return String::new() };
+        match active.count() {
+            0 => first.name.clone(),
+            rest => format!("{} downloads active", rest + 1),
+        }
+    }
+
     /// The window was closed: keep downloading in the background, or quit.
     fn on_window_close(&mut self) {
         self.save_settings();
         if self.ui.upgrade().is_some_and(|u| u.get_background_mode()) && self.busy() {
             self.background = true;
             if self.notifications() {
-                sys::notify("SDM keeps downloading", "Open SDM again to see progress. It quits when everything is done.");
+                sys::notify("Downloading in background", &self.background_body());
             }
         } else {
             self.quit();
@@ -1079,10 +1084,7 @@ impl App {
         ui.set_clipboard_capture(s.clipboard);
         ui.set_notifications(s.notifications);
         ui.set_background_mode(s.keep_running);
-        ui.set_system_titlebar(s.system_titlebar);
-        // SDM draws its own header bar unless asked not to (setting, or SDM_SYSTEM_TITLEBAR=1
-        // as an escape hatch should a compositor misbehave).
-        ui.set_custom_frame(!(s.system_titlebar || std::env::var_os("SDM_SYSTEM_TITLEBAR").is_some()));
+        ui.set_custom_frame(std::env::var_os("SDM_SYSTEM_TITLEBAR").is_none());
         ui.set_version(ipc::VERSION.into());
         if s.window_width >= 760 && s.window_height >= 560 {
             ui.window().set_size(slint::LogicalSize::new(s.window_width as f32, s.window_height as f32));

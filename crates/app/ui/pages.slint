@@ -81,7 +81,6 @@ export component PreferencesPage inherits Rectangle {
     in-out property <bool> notify: true;
     in-out property <bool> keep-running: true;
     in-out property <int> theme-mode: 0;
-    in-out property <bool> system-titlebar: false;
     in property <string> version;
     in property <string> update-status;
     in property <UpdateState> update-state;
@@ -136,10 +135,6 @@ export component PreferencesPage inherits Rectangle {
                     current <=> root.theme-mode;
                     changed(i) => { root.theme-changed(i); }
                 }
-            }
-            Row {
-                title: "System title bar";
-                Toggle { checked <=> root.system-titlebar; }
             }
         }
 

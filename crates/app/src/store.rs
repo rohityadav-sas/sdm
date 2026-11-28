@@ -17,8 +17,6 @@ pub struct Settings {
     pub notifications: bool,
     /// Keep downloading after the window is closed.
     pub keep_running: bool,
-    /// Use the regular window frame instead of SDM's own header bar (applies after restart).
-    pub system_titlebar: bool,
     /// Last window size in logical pixels (0 = default).
     pub window_width: i32,
     pub window_height: i32,
@@ -35,7 +33,6 @@ impl Default for Settings {
             clipboard: true,
             notifications: true,
             keep_running: true,
-            system_titlebar: false,
             window_width: 0,
             window_height: 0,
         }

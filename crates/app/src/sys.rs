@@ -40,7 +40,10 @@ pub fn notify(title: &str, body: &str) {
         spawn(c);
     } else if cfg!(all(unix, not(target_os = "macos"))) {
         let mut c = Command::new("notify-send");
-        c.args(["--app-name=SDM", "--icon=sdm", "--", &escape_markup(title), &escape_markup(body)]);
+        c.args(["--app-name=SDM", "--icon=sdm", "--", &escape_markup(title)]);
+        if !body.is_empty() {
+            c.arg(escape_markup(body));
+        }
         spawn(c);
     }
 }
