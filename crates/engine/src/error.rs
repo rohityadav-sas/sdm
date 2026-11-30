@@ -16,10 +16,14 @@ pub enum Error {
     NoResume,
     #[error("connection closed early")]
     ClosedEarly,
+    #[error("connection stalled")]
+    Stalled,
     #[error("incomplete: got {got} of {total} bytes (run again to resume)")]
     Incomplete { got: u64, total: u64 },
     #[error("network error: {0}")]
     Network(#[from] reqwest::Error),
     #[error("disk error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("{0}")]
+    External(String),
 }

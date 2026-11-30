@@ -312,3 +312,174 @@ async fn discard_removes_leftovers() {
     engine::discard(&dir.join("test file.bin"));
     assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
 }
+
+#[tokio::test]
+async fn recovers_from_stalled_tail_connection() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let total: u64 = 3_000_000;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_srv = hits.clone();
+
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let hits = hits_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let mut n = 0;
+                while n < buf.len() {
+                    let Ok(r) = s.read(&mut buf[n..]).await else { return };
+                    if r == 0 {
+                        return;
+                    }
+                    n += r;
+                    if buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let hit = hits.fetch_add(1, SeqCst) + 1;
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let (a, b) = req
+                    .lines()
+                    .find_map(|l| l.strip_prefix("range: bytes="))
+                    .and_then(|r| {
+                        let (a, b) = r.trim().split_once('-')?;
+                        let b = if b.is_empty() { total - 1 } else { b.parse::<u64>().ok()?.min(total - 1) };
+                        Some((a.parse::<u64>().ok()?, b))
+                    })
+                    .unwrap_or((0, total - 1));
+                let len = b + 1 - a;
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{b}/{total}\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\nETag: \"s1\"\r\nConnection: close\r\n\r\n"
+                );
+                if s.write_all(head.as_bytes()).await.is_err() {
+                    return;
+                }
+                // Hit #2 stalls silently midway through its body, long past TAIL_STALL (4s).
+                let body_end = if hit == 2 && len > 200_000 { a + 100_000 } else { b + 1 };
+                let body: Vec<u8> = (a..body_end).map(testkit::pattern).collect();
+                let _ = s.write_all(&body).await;
+                if hit == 2 {
+                    tokio::time::sleep(Duration::from_secs(20)).await;
+                }
+            });
+        }
+    });
+
+    let dir = tmp("stall-tail");
+    let r = Request {
+        connections: 4,
+        ..Request::new(format!("http://{addr}/stall.bin"), Target::Dir(dir.clone()))
+    };
+    let started = Instant::now();
+    let out = fetch_req(&r).await.unwrap();
+    let took = started.elapsed();
+    assert_eq!(std::fs::read(&out).unwrap(), expected(total));
+    assert!(hits.load(SeqCst) >= 5, "expected stall retry on fresh connection");
+    assert!(took < Duration::from_secs(10), "tail stall took too long: {took:?}");
+}
+
+#[tokio::test]
+async fn recovers_from_trickling_tail_connection() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let total: u64 = 3_000_000;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_srv = hits.clone();
+
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let hits = hits_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let mut n = 0;
+                while n < buf.len() {
+                    let Ok(r) = s.read(&mut buf[n..]).await else { return };
+                    if r == 0 {
+                        return;
+                    }
+                    n += r;
+                    if buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let hit = hits.fetch_add(1, SeqCst) + 1;
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let (a, b) = req
+                    .lines()
+                    .find_map(|l| l.strip_prefix("range: bytes="))
+                    .and_then(|r| {
+                        let (a, b) = r.trim().split_once('-')?;
+                        let b = if b.is_empty() { total - 1 } else { b.parse::<u64>().ok()?.min(total - 1) };
+                        Some((a.parse::<u64>().ok()?, b))
+                    })
+                    .unwrap_or((0, total - 1));
+                let len = b + 1 - a;
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{b}/{total}\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\nETag: \"t1\"\r\nConnection: close\r\n\r\n"
+                );
+                if s.write_all(head.as_bytes()).await.is_err() {
+                    return;
+                }
+                // Hit #2 drips ~20 KB/s (chunks every 200ms) so zero-byte TAIL_STALL never fires.
+                if hit == 2 && len > 200_000 {
+                    let mut cur = a;
+                    while cur <= b {
+                        let end = (cur + 4096).min(b + 1);
+                        let chunk: Vec<u8> = (cur..end).map(testkit::pattern).collect();
+                        if s.write_all(&chunk).await.is_err() {
+                            return;
+                        }
+                        cur = end;
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                } else {
+                    let body: Vec<u8> = (a..=b).map(testkit::pattern).collect();
+                    let _ = s.write_all(&body).await;
+                }
+            });
+        }
+    });
+
+    let dir = tmp("trickle-tail");
+    let r = Request {
+        connections: 4,
+        ..Request::new(format!("http://{addr}/trickle.bin"), Target::Dir(dir.clone()))
+    };
+    let started = Instant::now();
+    let out = fetch_req(&r).await.unwrap();
+    let took = started.elapsed();
+    assert_eq!(std::fs::read(&out).unwrap(), expected(total));
+    assert!(hits.load(SeqCst) >= 5, "expected trickle retry on fresh connection");
+    assert!(took < Duration::from_secs(8), "trickling tail took too long: {took:?}");
+}
+
+#[tokio::test]
+async fn resumes_with_stable_key_across_rotating_urls() {
+    let srv = serve(Cfg { bps: every_ms(25), ..named(5_000_000) });
+    let dir = tmp("key-resume");
+    let first = Request {
+        key: Some("ytdlp:vid123:251".into()),
+        target: Target::File(dir.join("track.webm")),
+        ..req(&srv, &dir, 4)
+    };
+    let out = pause_when(&first, |done, total| done > total / 3).await;
+    assert!(matches!(out, Outcome::Paused));
+    let before_hits = srv.hits();
+
+    // Resume using a completely different signed URL path, keeping the same `key`.
+    let rotated = Request {
+        url: srv.url("rotated-signature-token"),
+        key: Some("ytdlp:vid123:251".into()),
+        target: Target::File(dir.join("track.webm")),
+        ..req(&srv, &dir, 4)
+    };
+    let done = fetch_req(&rotated).await.unwrap();
+    assert_eq!(done, dir.join("track.webm"));
+    assert_eq!(std::fs::read(&done).unwrap(), expected(5_000_000));
+    assert!(srv.sent() < 5_000_000 * 2, "must resume from partial rather than restarting; sent={} hits_before={before_hits}", srv.sent());
+}

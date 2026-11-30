@@ -1,12 +1,12 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { DownloadItem, Status, FileKind, UpdateState, ExtState, ResizeDir } from "types.slint";
+import { DownloadItem, Status, FileKind, UpdateState, ExtState, ResizeDir, VideoQualityOption, VideoSubtitleItem, VideoChapterItem } from "types.slint";
 import { IconButton, Button, Entry, Card, SidebarItem, MenuItem, MenuButton, TipState } from "components.slint";
 import { DownloadRow } from "row.slint";
-import { AddDialog, Toast } from "overlays.slint";
+import { AddDialog, VideoDialog, Toast } from "overlays.slint";
 import { PreferencesPage, ExtensionPage } from "pages.slint";
 
-export { Theme, DownloadItem, Status, FileKind, UpdateState, ExtState, ResizeDir }
+export { Theme, DownloadItem, Status, FileKind, UpdateState, ExtState, ResizeDir, VideoQualityOption, VideoSubtitleItem, VideoChapterItem }
 
 /// One header bar (title and buttons on the right). Dragging it moves the window.
 component HeaderBar inherits Rectangle {
@@ -87,6 +87,41 @@ export component MainWindow inherits Window {
     in-out property <string> dialog-url;
     in-out property <string> dialog-folder;
     in-out property <int> dialog-conns;
+    in-out property <int> dialog-quality: 0;
+    in-out property <bool> dialog-is-video: false;
+    in-out property <bool> video-dialog-open: false;
+    in-out property <string> video-dialog-url;
+    in-out property <string> video-dialog-folder;
+    in-out property <int> video-dialog-conns;
+    in-out property <bool> video-dialog-loading: false;
+    in-out property <string> video-dialog-error;
+    in-out property <bool> video-dialog-auth-required: false;
+    in property <[string]> cookie-browsers;
+    in-out property <int> video-dialog-selected-browser: 0;
+    in-out property <string> video-dialog-title;
+    in-out property <string> video-dialog-extractor;
+    in-out property <string> video-dialog-stats-line;
+    in-out property <string> video-dialog-duration;
+    in-out property <string> video-dialog-live-badge;
+    in-out property <string> video-dialog-playlist-note;
+    in-out property <image> video-dialog-thumbnail;
+    in-out property <bool> video-dialog-has-thumbnail: false;
+    in-out property <[VideoQualityOption]> video-dialog-qualities;
+    in-out property <int> video-dialog-selected-quality: 0;
+    in-out property <[VideoSubtitleItem]> video-dialog-subtitles;
+    in-out property <int> video-dialog-sub-mode: 0;
+    in-out property <[VideoChapterItem]> video-dialog-chapters;
+    in-out property <bool> video-dialog-embed-thumbnail: false;
+    in-out property <bool> video-dialog-embed-chapters: false;
+    in-out property <bool> video-dialog-embed-metadata: true;
+    in-out property <int> video-dialog-tab: 0;
+    in-out property <int> default-video-quality: 0;
+    in property <string> video-cookie-status: "Off";
+    in property <int> video-cookie-browser-idx: 0;
+    in property <string> video-tools-status: "";
+    in property <bool> video-tools-ready: true;
+    in property <bool> video-tools-installing: false;
+    in property <bool> ytdlp-upgrading: false;
     in-out property <string> link-text;
     // 0 all, 1 active, 2 completed, 3 stopped, 4 preferences, 5 browser extension
     in-out property <int> page: 0;
@@ -97,7 +132,20 @@ export component MainWindow inherits Window {
     in property <UpdateState> update-state;
 
     callback add-quick(string);
-    callback add-advanced(string, string, int) -> bool;
+    callback add-advanced(string, string, int, int) -> bool;
+    callback check-video-url(string) -> bool;
+    callback link-edited(string);
+    callback inspect-video(string);
+    callback retry-video-with-browser(int);
+    callback pick-video-cookies-file(bool);
+    callback select-cookie-browser(int);
+    callback upgrade-ytdlp();
+    callback toggle-video-subtitle(int);
+    callback set-all-video-subtitles(bool);
+    callback submit-video-dialog();
+    callback cancel-video-dialog();
+    callback browse-video-folder();
+    callback install-video-tools();
     callback paste-requested();
     callback toggle(int);
     callback open-folder(int);
@@ -126,12 +174,14 @@ export component MainWindow inherits Window {
 
     changed download-folder => { root.settings-changed(); }
     changed default-conns => { root.settings-changed(); }
+    changed default-video-quality => { root.settings-changed(); }
     changed clipboard-capture => { root.settings-changed(); }
     changed notifications => { root.settings-changed(); }
     changed background-mode => { root.settings-changed(); }
     changed max-active => { root.settings-changed(); root.limits-changed(); }
     changed speed-limit => { root.settings-changed(); root.limits-changed(); }
     changed page => { root.page-changed(root.page); }
+    changed link-text => { root.link-edited(root.link-text); }
     changed width => { root.frame-changed(); }
     changed height => { root.frame-changed(); }
 
@@ -162,6 +212,8 @@ export component MainWindow inherits Window {
         root.dialog-url = root.link-text;
         root.dialog-folder = root.download-folder;
         root.dialog-conns = root.default-conns;
+        root.dialog-quality = root.default-video-quality;
+        root.dialog-is-video = root.check-video-url(root.dialog-url);
         root.dialog-open = true;
     }
 
@@ -183,7 +235,7 @@ export component MainWindow inherits Window {
 
         fs := FocusScope {
             key-pressed(event) => {
-                if ((event.modifiers.control || event.modifiers.meta) && event.text == "v" && root.clipboard-capture && !root.dialog-open && root.page < 4) {
+                if ((event.modifiers.control || event.modifiers.meta) && event.text == "v" && root.clipboard-capture && !root.dialog-open && !root.video-dialog-open && root.page < 4) {
                     root.paste-requested();
                     return accept;
                 }
@@ -201,6 +253,7 @@ export component MainWindow inherits Window {
                 }
                 if (event.text == Key.Escape) {
                     root.dialog-open = false;
+                    root.cancel-video-dialog();
                     return accept;
                 }
                 return reject;
@@ -327,6 +380,7 @@ export component MainWindow inherits Window {
                                             copy-link => { root.copy-link(item.id); }
                                             remove => { root.remove(item.id); }
                                             open-file => { root.open-file(item.id); }
+                                            copy-error => { root.write-clipboard(item.detail); root.show-toast("Error copied"); }
                                         }
                                     }
                                 }
@@ -352,11 +406,23 @@ export component MainWindow inherits Window {
                             notify <=> root.notifications;
                             keep-running <=> root.background-mode;
                             theme-mode <=> Theme.mode;
+                            video-quality <=> root.default-video-quality;
+                            cookie-status: root.video-cookie-status;
+                            cookie-browsers: root.cookie-browsers;
+                            cookie-browser-idx: root.video-cookie-browser-idx;
+                            video-tools-status: root.video-tools-status;
+                            video-tools-ready: root.video-tools-ready;
+                            video-tools-installing: root.video-tools-installing;
+                            ytdlp-upgrading: root.ytdlp-upgrading;
                             version: root.version;
                             update-status: root.update-status;
                             update-state: root.update-state;
                             browse => { root.browse-folder(false); }
                             theme-changed(i) => { root.settings-changed(); }
+                            select-cookie-browser(i) => { root.select-cookie-browser(i); }
+                            pick-cookie-file => { root.pick-video-cookies-file(false); }
+                            upgrade-ytdlp => { root.upgrade-ytdlp(); }
+                            install-video-tools => { root.install-video-tools(); }
                             check-update => { root.check-update(); }
                             apply-update => { root.apply-update(); }
                             restart-app => { root.restart-app(); }
@@ -400,9 +466,51 @@ export component MainWindow inherits Window {
         url <=> root.dialog-url;
         folder <=> root.dialog-folder;
         conns <=> root.dialog-conns;
+        quality <=> root.dialog-quality;
+        is-video <=> root.dialog-is-video;
         close => { root.dialog-open = false; }
         browse => { root.browse-folder(true); }
-        submit(u, f, c) => { if (root.add-advanced(u, f, c)) { root.dialog-open = false; } }
+        inspect-video(u) => { root.dialog-open = false; root.inspect-video(u); }
+        url-edited(u) => { root.dialog-is-video = root.check-video-url(u); }
+        submit(u, f, c, q) => { if (root.add-advanced(u, f, c, q)) { root.dialog-open = false; } }
+    }
+
+    VideoDialog {
+        x: 0; y: 0; width: root.width; height: root.height;
+        open <=> root.video-dialog-open;
+        url <=> root.video-dialog-url;
+        folder <=> root.video-dialog-folder;
+        conns <=> root.video-dialog-conns;
+        loading: root.video-dialog-loading;
+        error: root.video-dialog-error;
+        auth-required: root.video-dialog-auth-required;
+        cookie-browsers: root.cookie-browsers;
+        selected-browser <=> root.video-dialog-selected-browser;
+        title: root.video-dialog-title;
+        extractor: root.video-dialog-extractor;
+        stats-line: root.video-dialog-stats-line;
+        duration: root.video-dialog-duration;
+        live-badge: root.video-dialog-live-badge;
+        playlist-note: root.video-dialog-playlist-note;
+        thumbnail: root.video-dialog-thumbnail;
+        has-thumbnail: root.video-dialog-has-thumbnail;
+        qualities: root.video-dialog-qualities;
+        selected-quality <=> root.video-dialog-selected-quality;
+        subtitles: root.video-dialog-subtitles;
+        sub-mode <=> root.video-dialog-sub-mode;
+        chapters: root.video-dialog-chapters;
+        embed-thumbnail <=> root.video-dialog-embed-thumbnail;
+        embed-chapters <=> root.video-dialog-embed-chapters;
+        embed-metadata <=> root.video-dialog-embed-metadata;
+        tab <=> root.video-dialog-tab;
+        close => { root.cancel-video-dialog(); }
+        refetch(u) => { root.inspect-video(u); }
+        retry-with-browser(i) => { root.retry-video-with-browser(i); }
+        pick-cookies-file => { root.pick-video-cookies-file(true); }
+        browse => { root.browse-video-folder(); }
+        toggle-subtitle(i) => { root.toggle-video-subtitle(i); }
+        set-all-subtitles(v) => { root.set-all-video-subtitles(v); }
+        submit => { root.submit-video-dialog(); }
     }
 
     toast := Toast {

@@ -7,5 +7,6 @@ pub mod ipc;
 pub mod store;
 pub mod sys;
 pub mod update;
+pub mod ytdlp;
 
 pub use app::{App, Config};

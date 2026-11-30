@@ -14,14 +14,14 @@ mod state;
 
 pub use error::Error;
 pub use limiter::RateLimiter;
-pub use probe::name_from_url;
+pub use probe::{name_from_url, sanitize};
 pub use reqwest::header::HeaderMap;
 pub use reqwest::{Client, StatusCode, Url};
-pub use state::discard;
+pub use state::{discard, saved_progress};
 pub use tokio_util::sync::CancellationToken;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -34,8 +34,9 @@ pub fn client() -> reqwest::Result<Client> {
     Client::builder()
         .http1_only()
         .user_agent(format!("Mozilla/5.0 (compatible; SDM/{}; {})", env!("CARGO_PKG_VERSION"), std::env::consts::OS))
-        .connect_timeout(Duration::from_secs(15))
-        .read_timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(15))
+        .tcp_keepalive(Duration::from_secs(10))
         .pool_max_idle_per_host(32)
         .build()
 }
@@ -62,11 +63,17 @@ pub struct Request {
     pub headers: HeaderMap,
     /// Optional shared bandwidth limiter.
     pub limiter: Option<Arc<RateLimiter>>,
+    /// Stable identity for resume matching across rotating signed URLs (defaults to `url`).
+    pub key: Option<String>,
 }
 
 impl Request {
     pub fn new(url: impl Into<String>, target: Target) -> Self {
-        Self { url: url.into(), target, filename: None, connections: 8, headers: HeaderMap::new(), limiter: None }
+        Self { url: url.into(), target, filename: None, connections: 8, headers: HeaderMap::new(), limiter: None, key: None }
+    }
+
+    pub fn resume_key(&self) -> &str {
+        self.key.as_deref().unwrap_or(&self.url)
     }
 }
 
@@ -92,6 +99,8 @@ pub struct Info {
 pub struct Stats {
     downloaded: AtomicU64,
     received: AtomicU64,
+    total: AtomicU64,
+    total_approx: AtomicBool,
     connections: AtomicUsize,
     info: OnceLock<Info>,
 }
@@ -112,7 +121,45 @@ impl Stats {
         self.info.get()
     }
     pub fn total(&self) -> Option<u64> {
-        self.info()?.total
+        let t = self.total.load(Relaxed);
+        if t > 0 { Some(t) } else { self.info()?.total }
+    }
+    pub fn is_total_approx(&self) -> bool {
+        self.total_approx.load(Relaxed)
+    }
+    pub fn set_info(&self, info: Info) {
+        if let Some(t) = info.total {
+            self.total.store(t, Relaxed);
+            self.total_approx.store(false, Relaxed);
+        }
+        let _ = self.info.set(info);
+    }
+    pub fn set_total(&self, total: u64) {
+        self.set_total_approx(total, false);
+    }
+    pub fn set_total_approx(&self, total: u64, approx: bool) {
+        self.total.store(total, Relaxed);
+        self.total_approx.store(approx, Relaxed);
+    }
+    pub fn set_downloaded(&self, downloaded: u64) {
+        self.downloaded.store(downloaded, Relaxed);
+    }
+    pub fn add_downloaded(&self, bytes: u64) {
+        self.downloaded.fetch_add(bytes, Relaxed);
+    }
+    pub fn sub_downloaded(&self, bytes: u64) {
+        self.downloaded.fetch_sub(bytes, Relaxed);
+    }
+    pub fn add_received(&self, bytes: u64) {
+        self.received.fetch_add(bytes, Relaxed);
+    }
+    pub fn set_connections(&self, connections: usize) {
+        self.connections.store(connections, Relaxed);
+    }
+    pub fn set_progress(&self, downloaded: u64, received: u64, connections: usize) {
+        self.downloaded.store(downloaded, Relaxed);
+        self.received.store(received, Relaxed);
+        self.connections.store(connections, Relaxed);
     }
 }
 
@@ -153,9 +200,9 @@ pub async fn download(client: &Client, req: &Request, stats: &Arc<Stats>, cancel
         Target::Dir(_) => req.filename.as_deref().map(probe::sanitize).filter(|n| !n.is_empty()).unwrap_or_else(|| p.filename.clone()),
         Target::File(f) => f.file_name().ok_or_else(|| std::io::Error::other("not a file path"))?.to_string_lossy().into_owned(),
     };
-    let paths = state::claim(dir, &req.url, &name)?;
+    let paths = state::claim(dir, req.resume_key(), &name)?;
     let filename = paths.dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let _ = stats.info.set(Info { path: paths.dest.clone(), filename, total: p.total });
+    stats.set_info(Info { path: paths.dest.clone(), filename, total: p.total });
     // A plain 200 where ranges used to work is usually an expired link or a login
     // page: keep the partial data. A changed file that still has ranges restarts.
     let partial = paths.saved.as_ref().is_some_and(|m| m.segments.is_some()) && paths.part.exists();

@@ -81,11 +81,23 @@ export component PreferencesPage inherits Rectangle {
     in-out property <bool> notify: true;
     in-out property <bool> keep-running: true;
     in-out property <int> theme-mode: 0;
+    in-out property <int> video-quality: 0;
+    in property <string> cookie-status: "Off";
+    in property <[string]> cookie-browsers;
+    in property <int> cookie-browser-idx: 0;
+    in property <string> video-tools-status;
+    in property <bool> video-tools-ready: true;
+    in property <bool> video-tools-installing: false;
+    in property <bool> ytdlp-upgrading: false;
     in property <string> version;
     in property <string> update-status;
     in property <UpdateState> update-state;
     callback browse();
     callback theme-changed(int);
+    callback select-cookie-browser(int);
+    callback pick-cookie-file();
+    callback upgrade-ytdlp();
+    callback install-video-tools();
     callback check-update();
     callback apply-update();
     callback restart-app();
@@ -121,6 +133,60 @@ export component PreferencesPage inherits Rectangle {
             Row {
                 title: "Keep running in background";
                 Toggle { checked <=> root.keep-running; }
+            }
+        }
+
+        Group {
+            title: "Video (yt-dlp)";
+            Row {
+                title: "Default quality";
+                divider: false;
+                Segmented {
+                    width: 320px;
+                    options: ["Best", "1080p", "720p", "480p", "Audio"];
+                    current <=> root.video-quality;
+                }
+            }
+            Row {
+                title: "Site cookies (for YouTube / login checks)";
+                value: root.cookie-status;
+                HorizontalLayout {
+                    spacing: 6px;
+                    Button {
+                        text: "Off";
+                        suggested: root.cookie-browser-idx == 0;
+                        clicked => { root.select-cookie-browser(0); }
+                    }
+                    for b[idx] in root.cookie-browsers : Button {
+                        text: b;
+                        suggested: root.cookie-browser-idx == (idx + 1);
+                        clicked => { root.select-cookie-browser(idx + 1); }
+                    }
+                    Button {
+                        text: "cookies.txt…";
+                        suggested: root.cookie-browser-idx < 0;
+                        clicked => { root.pick-cookie-file(); }
+                    }
+                }
+            }
+            Row {
+                title: "yt-dlp & ffmpeg";
+                value: root.video-tools-status;
+                if !root.video-tools-ready && !root.video-tools-installing : Button {
+                    text: "Install";
+                    clicked => { root.install-video-tools(); }
+                }
+                if root.video-tools-ready && !root.video-tools-installing && !root.ytdlp-upgrading : Button {
+                    text: "Update yt-dlp";
+                    clicked => { root.upgrade-ytdlp(); }
+                }
+                if root.video-tools-installing || root.ytdlp-upgrading : Text {
+                    text: root.ytdlp-upgrading ? "Updating yt-dlp…" : "Installing…";
+                    color: Theme.accent-text;
+                    font-size: 13px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
             }
         }
 

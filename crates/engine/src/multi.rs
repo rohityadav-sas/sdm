@@ -21,6 +21,12 @@ use tokio_util::sync::CancellationToken;
 const BUF: usize = 512 * 1024; // per-connection write buffer
 const FLUSH_EVERY: Duration = Duration::from_millis(250); // keeps progress smooth on slow links
 const SYNC_EVERY: Duration = Duration::from_secs(5);
+const HEADER_STALL: Duration = Duration::from_secs(8); // connect + response headers
+const TAIL_HEADER_STALL: Duration = Duration::from_secs(4); // faster connect retry when down to 1-2 connections
+const BODY_STALL: Duration = Duration::from_secs(10); // silence mid-body while several sockets run
+const TAIL_STALL: Duration = Duration::from_secs(3); // shorter silence threshold when down to 1-2 connections
+const TAIL_TRICKLE_WINDOW: Duration = Duration::from_millis(1500);
+const MAX_TRICKLE_RETRIES: u32 = 3;
 const MIN_INIT_SEG: u64 = 1 << 20; // don't start segments smaller than 1 MiB
 const MIN_SPLIT: u64 = 512 * 1024; // remaining bytes required to split a segment
 const MAX_RETRIES: u32 = 12;
@@ -89,6 +95,7 @@ struct Ctx {
     sched: Mutex<Sched>,
     stop: CancellationToken,
     stats: Arc<Stats>,
+    started: Instant,
     /// The probe response (streaming from byte 0), for whoever starts at 0.
     first: Mutex<Option<Response>>,
 }
@@ -96,6 +103,48 @@ struct Ctx {
 impl Ctx {
     fn sched(&self) -> std::sync::MutexGuard<'_, Sched> {
         self.sched.lock().unwrap()
+    }
+
+    fn is_tail(&self) -> bool {
+        self.sched().live <= 2
+    }
+
+    fn header_timeout(&self) -> Duration {
+        if self.is_tail() { TAIL_HEADER_STALL } else { HEADER_STALL }
+    }
+
+    fn stall_timeout(&self) -> Duration {
+        if self.is_tail() { TAIL_STALL } else { BODY_STALL }
+    }
+
+    /// Minimum acceptable throughput for a tail socket once the download has proven fast.
+    fn tail_min_bps(&self) -> Option<u64> {
+        if !self.is_tail() {
+            return None;
+        }
+        if let Some(lim) = &self.limiter {
+            let cap = lim.rate();
+            if cap > 0 && cap < 256 * 1024 {
+                return None;
+            }
+        }
+        let elapsed = self.started.elapsed().as_secs_f64();
+        let received = self.stats.received();
+        if elapsed < 0.25 || received < 512 * 1024 {
+            return None;
+        }
+        let avg_bps = (received as f64 / elapsed) as u64;
+        if avg_bps < 256 * 1024 {
+            return None;
+        }
+        let mut min_bps = (avg_bps / 8).clamp(64 * 1024, 512 * 1024);
+        if let Some(lim) = &self.limiter {
+            let cap = lim.rate();
+            if cap > 0 {
+                min_bps = min_bps.min((cap / 4).max(32 * 1024));
+            }
+        }
+        Some(min_bps)
     }
 
     /// Give segment `i` back and stop this worker (never the last one).
@@ -115,6 +164,8 @@ enum Fail {
     Fatal(Error),
     /// The server pushed back on this connection (429/503/connect timeout).
     Busy(Option<Duration>, Error),
+    /// A tail connection slowed to a crawl while the rest of the download was fast.
+    Trickle,
     Retry(Error),
 }
 
@@ -174,19 +225,20 @@ async fn connect(ctx: &Ctx, pos: u64, end: u64) -> Result<Option<Response>, Fail
     if let Some(val) = &ctx.if_range {
         req = req.header(IF_RANGE, val);
     }
-    let req = req.send();
+    let req = tokio::time::timeout(ctx.header_timeout(), req.send());
     // Pausing must work even while still connecting / waiting for headers.
     tokio::select! {
         biased;
         _ = ctx.stop.cancelled() => Ok(None),
         r = req => match r {
-            Ok(r) => Ok(Some(r)),
-            Err(e) => Err(Fail::Retry(e.into())),
+            Ok(Ok(r)) => Ok(Some(r)),
+            Ok(Err(e)) => Err(Fail::Retry(e.into())),
+            Err(_) => Err(Fail::Retry(Error::Stalled)),
         },
     }
 }
 
-async fn attempt(ctx: &Ctx, i: usize) -> Result<(), Fail> {
+async fn attempt(ctx: &Ctx, i: usize, check_trickle: bool) -> Result<(), Fail> {
     // Restart from what is safely on disk; unflushed bytes are fetched again.
     let (pos, end) = {
         let mut s = ctx.sched();
@@ -224,23 +276,25 @@ async fn attempt(ctx: &Ctx, i: usize) -> Result<(), Fail> {
     let mut buf = Vec::with_capacity(BUF + 64 * 1024);
     let mut off = pos;
     let mut last_flush = Instant::now();
+    let mut tail_win: Option<(Instant, u64)> = None;
     loop {
+        let stall = ctx.stall_timeout();
         let item = tokio::select! {
             biased;
             _ = ctx.stop.cancelled() => return flush(ctx, i, &mut buf, &mut off).await,
-            c = resp.chunk() => c,
+            c = tokio::time::timeout(stall, resp.chunk()) => c,
         };
-        let chunk = match item {
-            Ok(Some(c)) => c,
-            Err(e) => {
-                flush(ctx, i, &mut buf, &mut off).await?;
-                return Err(Fail::Retry(e.into()));
-            }
-            Ok(None) => {
-                flush(ctx, i, &mut buf, &mut off).await?;
-                let s = ctx.sched();
-                return if s.segs[i].pos >= s.segs[i].end { Ok(()) } else { Err(Fail::Retry(Error::ClosedEarly)) };
-            }
+        let Ok(Ok(Some(chunk))) = item else {
+            flush(ctx, i, &mut buf, &mut off).await?;
+            return match item {
+                Ok(Ok(None)) => {
+                    let s = ctx.sched();
+                    if s.segs[i].pos >= s.segs[i].end { Ok(()) } else { Err(Fail::Retry(Error::ClosedEarly)) }
+                }
+                Ok(Err(e)) => Err(Fail::Retry(e.into())),
+                Err(_) => Err(Fail::Retry(Error::Stalled)),
+                Ok(Ok(Some(_))) => unreachable!(),
+            };
         };
         if let Some(l) = &ctx.limiter {
             tokio::select! {
@@ -265,16 +319,40 @@ async fn attempt(ctx: &Ctx, i: usize) -> Result<(), Fail> {
         if finished {
             return Ok(());
         }
+        if check_trickle && let Some(min_bps) = ctx.tail_min_bps() {
+            let (win_t, win_b) = tail_win.get_or_insert((Instant::now(), 0));
+            *win_b += take as u64;
+            let elapsed = win_t.elapsed();
+            if elapsed >= TAIL_TRICKLE_WINDOW {
+                let rate = (*win_b as f64 / elapsed.as_secs_f64()) as u64;
+                if rate < min_bps {
+                    flush(ctx, i, &mut buf, &mut off).await?;
+                    return Err(Fail::Trickle);
+                }
+                *win_t = Instant::now();
+                *win_b = 0;
+            }
+        } else {
+            tail_win = None;
+        }
     }
 }
 
 async fn run_segment(ctx: &Ctx, i: usize) -> Result<Flow> {
     let mut fails = 0u32;
+    let mut trickles = 0u32;
     loop {
         let before = ctx.sched().segs[i].written;
-        let (wait, err) = match attempt(ctx, i).await {
+        let (wait, err) = match attempt(ctx, i, trickles < MAX_TRICKLE_RETRIES).await {
             Ok(()) => return Ok(Flow::Done),
             Err(Fail::Fatal(e)) => return Err(e),
+            Err(Fail::Trickle) => {
+                trickles += 1;
+                tokio::select! {
+                    _ = ctx.stop.cancelled() => return Ok(Flow::Done),
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => continue,
+                }
+            }
             Err(Fail::Retry(e)) => (None, e),
             Err(Fail::Busy(after, e)) => {
                 // The server refuses this many connections: hand the segment back
@@ -289,7 +367,14 @@ async fn run_segment(ctx: &Ctx, i: usize) -> Result<Flow> {
         if fails > MAX_RETRIES {
             return Err(err);
         }
-        let wait = wait.unwrap_or_else(|| Duration::from_millis((250u64 << (fails - 1).min(6)).min(15_000)));
+        let fast_tail = fails == 1 && matches!(err, Error::Stalled) && ctx.is_tail();
+        let wait = wait.unwrap_or_else(|| {
+            if fast_tail {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_millis((250u64 << (fails - 1).min(6)).min(15_000))
+            }
+        });
         tokio::select! {
             _ = ctx.stop.cancelled() => return Ok(Flow::Done),
             _ = tokio::time::sleep(wait) => {}
@@ -330,7 +415,7 @@ pub(crate) async fn run(
     let resumed = paths
         .saved
         .as_ref()
-        .filter(|m| m.matches(&req.url, &p) && part_len == Some(total))
+        .filter(|m| m.matches(req.resume_key(), &p) && part_len == Some(total))
         .and_then(|m| m.segments.clone())
         .filter(|segs| segs.iter().all(|s| s[0] < s[1] && s[1] <= total));
     let conns = req.connections.clamp(1, 32);
@@ -362,7 +447,7 @@ pub(crate) async fn run(
         .filter(|e| !e.trim_start().starts_with("W/"))
         .or(p.last_modified.as_deref())
         .map(str::to_owned);
-    let meta = |ctx: &Ctx| Meta::new(&req.url, &p, Some(ctx.sched().remaining()));
+    let meta = |ctx: &Ctx| Meta::new(req.resume_key(), &p, Some(ctx.sched().remaining()));
     let ctx = Arc::new(Ctx {
         client: client.clone(),
         url: p.final_url.clone(),
@@ -374,6 +459,7 @@ pub(crate) async fn run(
         sched: Mutex::new(Sched { segs, live: workers }),
         stop: cancel.child_token(),
         stats: stats.clone(),
+        started: Instant::now(),
         first: Mutex::new(first),
     });
     save_meta(&paths.meta, &meta(&ctx)).await?;

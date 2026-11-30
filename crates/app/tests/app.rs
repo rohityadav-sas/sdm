@@ -124,6 +124,28 @@ fn full_flow() {
         pump_until(30, "limit lifted, download finishes", || status(&ui, 0) == Some(Status::Done));
         assert_eq!(std::fs::read(dl.join("limited.bin")).unwrap(), expected(12_000_000));
 
+        // pasting a video link opens VideoDialog instead of immediately starting
+        let rows_before = ui.get_downloads().row_count();
+        CLIP.with(|c| *c.borrow_mut() = Some("https://youtu.be/O7cwFYAQvEU".into()));
+        ctrl_v(&win);
+        pump_for(80);
+        assert!(ui.get_video_dialog_open(), "Ctrl+V on YouTube link must open VideoDialog");
+        assert_eq!(ui.get_video_dialog_url(), "https://youtu.be/O7cwFYAQvEU");
+        assert_eq!(ui.get_downloads().row_count(), rows_before);
+        ui.invoke_cancel_video_dialog();
+        pump_for(40);
+        assert!(!ui.get_video_dialog_open());
+
+        // pasting a video link into the top Link bar also opens VideoDialog cleanly
+        ui.set_link_text("https://youtu.be/dQw4w9WgXcQ".into());
+        pump_for(80);
+        assert!(ui.get_video_dialog_open(), "pasting YouTube link in Link bar must open VideoDialog");
+        assert_eq!(ui.get_video_dialog_url(), "https://youtu.be/dQw4w9WgXcQ");
+        assert!(ui.get_link_text().is_empty());
+        ui.invoke_cancel_video_dialog();
+        pump_for(40);
+        assert!(!ui.get_video_dialog_open());
+
         // settings persist
         ui.set_max_active(3);
         ui.set_default_conns(7);

@@ -9,7 +9,10 @@
 
 use crate::format::*;
 use crate::store::{self, Saved, Settings};
-use crate::{DownloadItem, ExtState, MainWindow, ResizeDir, Status, Theme, UpdateState, install, ipc, sys, update};
+use crate::{
+    DownloadItem, ExtState, MainWindow, ResizeDir, Status, Theme, UpdateState, VideoChapterItem, VideoQualityOption,
+    VideoSubtitleItem, install, ipc, sys, update, ytdlp,
+};
 use engine::{CancellationToken, Outcome, RateLimiter, Stats, Target};
 use slint::winit_030::{WinitWindowAccessor, winit};
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
@@ -19,6 +22,7 @@ use std::fmt::Write;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub struct Config {
@@ -49,6 +53,7 @@ fn now_secs() -> u64 {
 struct Job {
     stats: Arc<Stats>,
     cancel: CancellationToken,
+    phase: Option<Arc<AtomicU8>>,
     /// Resolves to "finished the download".
     handle: tokio::task::JoinHandle<bool>,
     /// Pause requested; the task is still winding down.
@@ -75,11 +80,19 @@ struct Item {
     dir: PathBuf,
     path: Option<PathBuf>,
     total: u64,
+    approx: bool,
     done: u64,
     conns: i32,
+    video_quality: Option<i32>,
+    video_format: Option<String>,
+    video_prefs: Option<ytdlp::VideoPrefs>,
+    video_pre_extract: Option<Arc<ytdlp::PreExtracted>>,
+    video_thumb: Option<Arc<ytdlp::ThumbData>>,
     /// Cookies / referer from the browser (needed again to resume).
     headers: Vec<(String, String)>,
     state: State,
+    /// Temporary diagnostic tag (`SDM`, `SDM HLS`, or `yt-dlp`) shown in row detail.
+    backend: Option<&'static str>,
     speed: f64,
     samples: VecDeque<(Instant, u64)>,
     notify_capture: bool,
@@ -155,8 +168,9 @@ impl Item {
             self.name.clone_from(&info.filename);
             self.path = Some(info.path.clone());
         }
-        if let Some(t) = info.total {
+        if let Some(t) = s.total() {
             self.total = t;
+            self.approx = s.is_total_approx();
         }
         self.done = s.downloaded();
         if self.notify_capture {
@@ -167,30 +181,52 @@ impl Item {
         }
     }
 
+    fn refresh_backend(&mut self) {
+        if let Some(job) = self.job()
+            && let Some(p) = &job.phase
+            && let Some(label) = ytdlp::phase::backend_label(p.load(Relaxed))
+        {
+            self.backend = Some(label);
+        }
+    }
+
     fn row(&self) -> DownloadItem {
         let progress = if self.total == 0 { 0.0 } else { (self.done as f32 / self.total as f32).min(1.0) };
         let percent = fmt_percent(progress);
         let status = self.status();
+        let with_backend = |s: String| match self.backend {
+            Some(b) => format!("{s} · [{b}]"),
+            None => s,
+        };
         let (speed, detail) = match (&self.state, status) {
             (State::Running(job), Status::Downloading) => {
-                let detail = if self.done == 0 && self.speed < 1.0 {
-                    "Connecting…".to_string()
-                } else {
-                    let n = job.stats.connections().max(1);
-                    let conns = if n == 1 { "1 connection".to_string() } else { format!("{n} connections") };
-                    if self.total > 0 && self.speed > 1.0 {
-                        format!("{conns} · {}", fmt_eta((self.total.saturating_sub(self.done) as f64 / self.speed) as u64))
-                    } else {
-                        conns
+                match job.phase.as_ref().map(|p| ytdlp::phase::stage(p.load(Relaxed))) {
+                    Some(ytdlp::phase::INSTALLING) => (String::new(), "Installing yt-dlp & ffmpeg…".into()),
+                    Some(ytdlp::phase::EXTRACTING) => (String::new(), "Fetching video info…".into()),
+                    Some(ytdlp::phase::MERGING) => (String::new(), with_backend("Merging video & audio…".into())),
+                    _ => {
+                        let detail = if self.done == 0 && self.speed < 1.0 {
+                            with_backend("Connecting…".to_string())
+                        } else {
+                            let n = job.stats.connections().max(1);
+                            let conns = if n == 1 { "1 connection".to_string() } else { format!("{n} connections") };
+                            let base = if self.total > 0 && self.speed > 1.0 {
+                                format!("{conns} · {}", fmt_eta((self.total.saturating_sub(self.done) as f64 / self.speed) as u64))
+                            } else {
+                                conns
+                            };
+                            with_backend(base)
+                        };
+                        (fmt_speed(self.speed), detail)
                     }
-                };
-                (fmt_speed(self.speed), detail)
+                }
             }
             (State::Queued, _) => (String::new(), "Queued".into()),
-            (State::Done { at }, _) => (String::new(), format!("Finished {}", fmt_ago(now_secs().saturating_sub(*at)))),
+            (State::Done { at }, _) => (String::new(), with_backend(format!("Finished {}", fmt_ago(now_secs().saturating_sub(*at))))),
             (State::Failed(e), _) => (String::new(), e.clone()),
-            _ => (String::new(), format!("Paused at {percent}")),
+            _ => (String::new(), with_backend(format!("Paused at {percent}"))),
         };
+        let displayed_done = if self.approx && self.total > 0 { self.done.min(self.total) } else { self.done };
         DownloadItem {
             id: self.id,
             name: self.name.as_str().into(),
@@ -198,8 +234,12 @@ impl Item {
             status,
             progress,
             percent: percent.into(),
-            downloaded: if self.total == 0 && self.done == 0 { "Unknown size".into() } else { fmt_size(self.done).into() },
-            total: if self.total > 0 { fmt_size(self.total).into() } else { SharedString::new() },
+            downloaded: if self.total == 0 && self.done == 0 { "Unknown size".into() } else { fmt_size(displayed_done).into() },
+            total: if self.total > 0 {
+                if self.approx { format!("~{}", fmt_size(self.total)).into() } else { fmt_size(self.total).into() }
+            } else {
+                SharedString::new()
+            },
             speed: speed.into(),
             detail: detail.into(),
         }
@@ -221,19 +261,39 @@ impl Item {
                 _ => None,
             },
             headers: self.headers.clone(),
+            video_quality: self.video_quality,
+            video_format: self.video_format.clone(),
+            video_prefs: self.video_prefs.clone(),
         }
     }
 
     fn from_saved(s: Saved) -> Self {
+        let path = s.path.map(PathBuf::from);
+        let (mut done, mut total) = (s.done, s.total);
+        if !s.complete {
+            let saved = path
+                .as_deref()
+                .and_then(|p| engine::saved_progress(p).or_else(|| ytdlp::saved_progress(p)));
+            if let Some((d, t)) = saved {
+                (done, total) = (d, t);
+            }
+        }
         Item {
             id: s.id,
             name: s.name,
             dir: PathBuf::from(s.dir),
-            path: s.path.map(PathBuf::from),
-            total: s.total,
-            done: s.done,
+            path,
+            total,
+            approx: false,
+            done,
             conns: s.connections,
+            video_quality: s.video_quality,
+            video_format: s.video_format,
+            video_prefs: s.video_prefs,
+            video_pre_extract: None,
+            video_thumb: None,
             state: if s.complete { State::Done { at: s.finished.unwrap_or_else(now_secs) } } else { State::Paused },
+            backend: None,
             url: s.url,
             headers: s.headers,
             speed: 0.0,
@@ -248,6 +308,13 @@ enum Added {
     New,
     Existing,
     Invalid,
+}
+
+struct VideoDialogState {
+    seq: u64,
+    cancel: CancellationToken,
+    inspection: Option<ytdlp::VideoInspection>,
+    thumb: Option<Arc<ytdlp::ThumbData>>,
 }
 
 pub(crate) struct Ctl {
@@ -273,6 +340,11 @@ pub(crate) struct Ctl {
     restart: bool,
     /// Last sensible window size (a minimised window reports a tiny one).
     win_size: (i32, i32),
+    video_inspect: Option<VideoDialogState>,
+    video_seq: u64,
+    last_link_text: String,
+    cookie_browsers: Vec<(&'static str, &'static str)>,
+    video_cookies: String,
 }
 
 thread_local! {
@@ -409,6 +481,8 @@ impl Ctl {
             keep_running: ui.get_background_mode(),
             window_width: self.win_size.0,
             window_height: self.win_size.1,
+            video_quality: ui.get_default_video_quality(),
+            video_cookies: self.video_cookies.clone(),
         }
     }
 
@@ -433,23 +507,62 @@ impl Ctl {
             Some(p) => Target::File(p.clone()),
             None => Target::Dir(it.dir.clone()),
         };
-        let req = engine::Request {
-            // A name that differs from the URL's own was supplied by the browser.
-            filename: (it.name != engine::name_from_url(&it.url)).then(|| it.name.clone()),
-            connections: it.conns.clamp(1, 32) as usize,
-            headers: engine::header_map(it.headers.iter().map(|(k, v)| (k.as_str(), v.as_str()))),
-            limiter: Some(self.limiter.clone()),
-            ..engine::Request::new(&it.url, target)
-        };
         let (stats, cancel) = (Arc::new(Stats::default()), CancellationToken::new());
+        if it.done > 0 {
+            stats.set_downloaded(it.done);
+        }
+        if it.total > 0 {
+            stats.set_total_approx(it.total, it.approx);
+        }
         let (s, t, client, id) = (stats.clone(), cancel.clone(), self.client.clone(), it.id);
-        let handle = self.rt.spawn(async move {
-            let res = engine::download(&client, &req, &s, &t).await;
-            let finished = matches!(res, Ok(Outcome::Done(_)));
-            let _ = slint::invoke_from_event_loop(move || with_ctl(move |c| c.on_end(id, &s, res)));
-            finished
-        });
-        it.state = State::Running(Job { stats, cancel, handle, pausing: false, resume: false });
+        let conns = it.conns.clamp(1, 32) as usize;
+        let phase = it.video_quality.map(|_| Arc::new(AtomicU8::new(ytdlp::phase::EXTRACTING)));
+        let handle = if let Some(q) = it.video_quality {
+            let url = it.url.clone();
+            let headers = it.headers.clone();
+            let limiter = self.limiter.clone();
+            let phase = phase.clone().unwrap();
+            let mut prefs = it.video_prefs.clone().unwrap_or_default();
+            if prefs.cookies.is_none() && !self.video_cookies.is_empty() {
+                prefs.cookies = Some(self.video_cookies.clone());
+            }
+            let opts = ytdlp::VideoDownloadOpts {
+                quality: ytdlp::Quality::from_i32(q),
+                format_expr: it.video_format.clone(),
+                pre_extract: it.video_pre_extract.take(),
+                thumbnail: it.video_thumb.clone(),
+                prefs,
+            };
+            let w = self.ui.clone();
+            self.rt.spawn(async move {
+                let res = ytdlp::download(&client, &url, target, conns, opts, headers, limiter, s.clone(), phase, t).await;
+                let finished = matches!(res, Ok(Outcome::Done(_)));
+                let _ = w.upgrade_in_event_loop(|ui| {
+                    let (yt, ff) = ytdlp::tools_ready();
+                    ui.set_video_tools_ready(yt && ff);
+                    ui.set_video_tools_status(ytdlp::tools_status_text().into());
+                });
+                let _ = slint::invoke_from_event_loop(move || with_ctl(move |c| c.on_end(id, &s, res)));
+                finished
+            })
+        } else {
+            let req = engine::Request {
+                // A name that differs from the URL's own was supplied by the browser.
+                filename: (it.name != engine::name_from_url(&it.url)).then(|| it.name.clone()),
+                connections: conns,
+                headers: engine::header_map(it.headers.iter().map(|(k, v)| (k.as_str(), v.as_str()))),
+                limiter: Some(self.limiter.clone()),
+                ..engine::Request::new(&it.url, target)
+            };
+            self.rt.spawn(async move {
+                let res = engine::download(&client, &req, &s, &t).await;
+                let finished = matches!(res, Ok(Outcome::Done(_)));
+                let _ = slint::invoke_from_event_loop(move || with_ctl(move |c| c.on_end(id, &s, res)));
+                finished
+            })
+        };
+        it.backend = if it.video_quality.is_none() { Some("SDM") } else { None };
+        it.state = State::Running(Job { stats, cancel, phase, handle, pausing: false, resume: false });
         it.reset_speed();
         self.ensure_tick();
         self.sync_row(i);
@@ -470,6 +583,7 @@ impl Ctl {
         // Ignore results of tasks this item no longer runs (removed and re-added, shut down, ...).
         let Some(job) = it.job().filter(|j| Arc::ptr_eq(&j.stats, stats)) else { return };
         let resume = job.pausing && job.resume;
+        it.refresh_backend();
         let captured = it.absorb(stats);
         it.notify_capture = false;
         it.reset_speed();
@@ -479,6 +593,7 @@ impl Ctl {
                 it.path = Some(path);
                 it.total = it.total.max(it.done);
                 it.done = it.total;
+                it.approx = false;
                 it.headers.clear(); // cookies are only needed to resume
                 finished = Some(it.name.clone());
                 State::Done { at: now_secs() }
@@ -532,6 +647,7 @@ impl Ctl {
             }
             resolved |= unnamed && it.path.is_some();
             it.update_speed(now, stats.received(), pausing);
+            it.refresh_backend();
             self.sync_row(i);
         }
         for name in captured {
@@ -550,16 +666,48 @@ impl Ctl {
         }
     }
 
+    fn same_target(it: &Item, url: &str, video_key: Option<&str>) -> bool {
+        it.url == url || video_key.is_some_and(|k| ytdlp::is_video_url(&it.url) && ytdlp::dedupe_key(&it.url) == k)
+    }
+
+    fn finished_match(&self, url: &str, video_key: Option<&str>, want_quality: Option<i32>) -> Option<usize> {
+        self.items.iter().position(|it| {
+            Self::same_target(it, url, video_key)
+                && matches!(it.state, State::Done { .. })
+                && it.path.as_ref().is_some_and(|p| p.exists())
+                && want_quality.is_none_or(|q| it.video_quality == Some(q))
+        })
+    }
+
     fn add(&mut self, url: &str, dir: Option<PathBuf>, conns: Option<i32>, headers: Vec<(String, String)>, name: Option<String>) -> Added {
+        self.add_with_quality(url, dir, conns, None, headers, name)
+    }
+
+    fn add_with_quality(
+        &mut self,
+        url: &str,
+        dir: Option<PathBuf>,
+        conns: Option<i32>,
+        quality: Option<i32>,
+        headers: Vec<(String, String)>,
+        name: Option<String>,
+    ) -> Added {
         let url = url.trim();
         let Some(ui) = self.ui.upgrade() else { return Added::Invalid };
         if !is_http_link(url) {
             self.toast(if url.is_empty() { "Nothing to download yet" } else { "That doesn't look like a web link" });
             return Added::Invalid;
         }
-        if let Some(i) = self.items.iter().position(|i| i.url == url && !matches!(i.state, State::Done { .. })) {
+        let video_quality = ytdlp::is_video_url(url).then(|| quality.unwrap_or_else(|| ui.get_default_video_quality()).clamp(0, 4));
+        let want_key = video_quality.map(|_| ytdlp::dedupe_key(url));
+        if let Some(i) = self.items.iter().position(|i| {
+            !matches!(i.state, State::Done { .. }) && Self::same_target(i, url, want_key.as_deref())
+        }) {
             if !headers.is_empty() {
                 self.items[i].headers = headers; // fresher cookies
+            }
+            if video_quality.is_some() && quality.is_some() {
+                self.items[i].video_quality = video_quality;
             }
             if self.items[i].job().is_none() {
                 self.start(i);
@@ -569,17 +717,412 @@ impl Ctl {
             }
             return Added::Existing;
         }
+        if video_quality.is_some()
+            && let Some(i) = self.finished_match(url, want_key.as_deref(), quality.and(video_quality))
+        {
+            let name = self.items[i].name.clone();
+            self.toast(&format!("Already downloaded {name}"));
+            return Added::Existing;
+        }
+        let initial_name = name
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| if video_quality.is_some() { "Fetching video info…".into() } else { engine::name_from_url(url) });
+        let needs_quick_title = video_quality.is_some() && initial_name == "Fetching video info…";
+        let item_id = self.next_id;
         let item = Item {
-            id: self.next_id,
+            id: item_id,
             url: url.to_string(),
-            name: name.filter(|n| !n.is_empty()).unwrap_or_else(|| engine::name_from_url(url)),
+            name: initial_name,
             dir: dir.filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| ui.get_download_folder().as_str().into()),
             path: None,
             total: 0,
+            approx: false,
             done: 0,
             conns: conns.unwrap_or_else(|| ui.get_default_conns()),
+            video_quality,
+            video_format: None,
+            video_prefs: None,
+            video_pre_extract: None,
+            video_thumb: None,
             headers,
             state: State::Queued,
+            backend: None,
+            speed: 0.0,
+            samples: VecDeque::new(),
+            notify_capture: false,
+        };
+        self.next_id += 1;
+        self.model.insert(0, item.row());
+        self.items.insert(0, item);
+        if needs_quick_title {
+            let client = self.client.clone();
+            let u = url.to_string();
+            self.rt.spawn(async move {
+                if let Some(title) = ytdlp::quick_title(&client, &u).await {
+                    let _ = slint::invoke_from_event_loop(move || with_ctl(move |c| c.set_quick_title(item_id, title)));
+                }
+            });
+        }
+        if self.running_count() < self.max_active() {
+            self.start(0);
+        } else {
+            self.toast("Added to the queue");
+        }
+        self.refresh_stats();
+        self.save_soon();
+        Added::New
+    }
+
+    fn add_quick(&mut self, url: &str) {
+        let trimmed = url.trim();
+        if ytdlp::is_video_url(trimmed) {
+            if let Some(ui) = self.ui.upgrade() {
+                self.last_link_text.clear();
+                ui.set_link_text(SharedString::new());
+            }
+            self.open_video_dialog(trimmed);
+            return;
+        }
+        if self.add(url, None, None, Vec::new(), None) == Added::New
+            && let Some(ui) = self.ui.upgrade()
+        {
+            self.last_link_text.clear();
+            ui.set_link_text(SharedString::new());
+        }
+    }
+
+    fn on_link_edited(&mut self, text: &str) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let pasted_jump = text.len() >= self.last_link_text.len().saturating_add(8);
+        self.last_link_text = text.to_string();
+        if !pasted_jump || ui.get_dialog_open() || ui.get_video_dialog_open() {
+            return;
+        }
+        let links = links_in(text);
+        if let [single] = links.as_slice()
+            && ytdlp::is_video_url(single)
+        {
+            self.last_link_text.clear();
+            ui.set_link_text(SharedString::new());
+            self.open_video_dialog(single);
+        }
+    }
+
+    fn open_video_dialog(&mut self, url: &str) {
+        let url = url.trim();
+        if !is_http_link(url) {
+            self.toast("That doesn't look like a web link");
+            return;
+        }
+        if let Some(prev) = self.video_inspect.take() {
+            prev.cancel.cancel();
+        }
+        self.video_seq += 1;
+        let seq = self.video_seq;
+        let cancel = CancellationToken::new();
+        self.video_inspect = Some(VideoDialogState { seq, cancel: cancel.clone(), inspection: None, thumb: None });
+
+        let Some(ui) = self.ui.upgrade() else { return };
+        ui.set_video_dialog_url(url.into());
+        if ui.get_video_dialog_folder().trim().is_empty() {
+            ui.set_video_dialog_folder(ui.get_download_folder());
+        }
+        if ui.get_video_dialog_conns() <= 0 {
+            ui.set_video_dialog_conns(ui.get_default_conns());
+        }
+        ui.set_video_dialog_loading(true);
+        ui.set_video_dialog_error(SharedString::new());
+        ui.set_video_dialog_auth_required(false);
+        ui.set_video_dialog_title(SharedString::new());
+        ui.set_video_dialog_extractor(SharedString::new());
+        ui.set_video_dialog_stats_line(SharedString::new());
+        ui.set_video_dialog_duration(SharedString::new());
+        ui.set_video_dialog_live_badge(SharedString::new());
+        ui.set_video_dialog_playlist_note(SharedString::new());
+        ui.set_video_dialog_thumbnail(slint::Image::default());
+        ui.set_video_dialog_has_thumbnail(false);
+        ui.set_video_dialog_qualities(ModelRc::new(VecModel::default()));
+        ui.set_video_dialog_subtitles(ModelRc::new(VecModel::default()));
+        ui.set_video_dialog_chapters(ModelRc::new(VecModel::default()));
+        ui.set_video_dialog_selected_quality(0);
+        ui.set_video_dialog_sub_mode(0);
+        ui.set_video_dialog_embed_thumbnail(false);
+        ui.set_video_dialog_embed_chapters(false);
+        ui.set_video_dialog_embed_metadata(true);
+        ui.set_video_dialog_tab(0);
+        ui.set_video_dialog_open(true);
+
+        if let Some(vid) = ytdlp::youtube_id(url) {
+            let client = self.client.clone();
+            let u_title = url.to_string();
+            let yt_thumb = format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg");
+            self.rt.spawn(async move {
+                let (qt, th) = tokio::join!(
+                    ytdlp::quick_title(&client, &u_title),
+                    ytdlp::fetch_thumbnail(&client, &yt_thumb),
+                );
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_ctl(move |c| {
+                        if !c.video_inspect.as_ref().is_some_and(|s| s.seq == seq) {
+                            return;
+                        }
+                        if let Some(title) = qt
+                            && let Some(ui) = c.ui.upgrade()
+                            && ui.get_video_dialog_title().is_empty()
+                        {
+                            ui.set_video_dialog_title(title.into());
+                        }
+                        if let Some(t) = th {
+                            c.set_video_thumbnail(seq, Arc::new(t));
+                        }
+                    });
+                });
+            });
+        }
+
+        let u = url.to_string();
+        let client = self.client.clone();
+        let cookies = self.video_cookies.clone();
+        self.rt.spawn(async move {
+            let res = ytdlp::inspect(&client, &u, &cookies, &[], &cancel).await;
+            let _ = slint::invoke_from_event_loop(move || with_ctl(move |c| c.on_video_inspected(seq, res)));
+        });
+    }
+
+    fn on_video_inspected(&mut self, seq: u64, res: engine::Result<Option<ytdlp::VideoInspection>>) {
+        if !self.video_inspect.as_ref().is_some_and(|s| s.seq == seq) {
+            return;
+        }
+        let Some(ui) = self.ui.upgrade() else { return };
+        ui.set_video_dialog_loading(false);
+        let (yt, ff) = ytdlp::tools_ready();
+        ui.set_video_tools_ready(yt && ff);
+        ui.set_video_tools_status(ytdlp::tools_status_text().into());
+        let info = match res {
+            Ok(Some(info)) => info,
+            Ok(None) => return,
+            Err(e) => {
+                let msg = friendly(&e);
+                ui.set_video_dialog_auth_required(ytdlp::is_auth_required_error(&msg));
+                ui.set_video_dialog_error(msg.into());
+                return;
+            }
+        };
+        if let Some(ref resolved) = info.resolved_cookies
+            && resolved != &self.video_cookies
+        {
+            self.video_cookies = resolved.clone();
+            self.sync_cookies_ui(&ui);
+            self.save_settings();
+        }
+        let Some(state) = self.video_inspect.as_mut().filter(|s| s.seq == seq) else { return };
+
+        let stats_line = format!(
+            "{} format{} · {} manual subtitle{} · {} chapter{}",
+            info.qualities.len(),
+            if info.qualities.len() == 1 { "" } else { "s" },
+            info.subtitles.len(),
+            if info.subtitles.len() == 1 { "" } else { "s" },
+            info.chapters.len(),
+            if info.chapters.len() == 1 { "" } else { "s" },
+        );
+
+        ui.set_video_dialog_title(info.title.as_str().into());
+        ui.set_video_dialog_extractor(info.extractor.as_str().into());
+        ui.set_video_dialog_stats_line(stats_line.into());
+        ui.set_video_dialog_duration(info.duration.as_str().into());
+        ui.set_video_dialog_live_badge(info.live_badge.as_str().into());
+        ui.set_video_dialog_playlist_note(info.playlist_note.as_str().into());
+        ui.set_video_dialog_has_thumbnail(info.thumbnail_url.is_some() || state.thumb.is_some());
+        ui.set_video_dialog_embed_chapters(!info.chapters.is_empty());
+
+        let q_model = VecModel::from(
+            info.qualities
+                .iter()
+                .map(|q| VideoQualityOption {
+                    label: q.label.as_str().into(),
+                    detail: q.detail.as_str().into(),
+                    size: q.size.as_str().into(),
+                    proto: q.proto.as_str().into(),
+                })
+                .collect::<Vec<_>>(),
+        );
+        let s_model = VecModel::from(
+            info.subtitles
+                .iter()
+                .map(|s| VideoSubtitleItem {
+                    lang: s.lang.as_str().into(),
+                    name: s.name.as_str().into(),
+                    exts: s.exts.as_str().into(),
+                    selected: false,
+                })
+                .collect::<Vec<_>>(),
+        );
+        let c_model = VecModel::from(
+            info.chapters
+                .iter()
+                .map(|c| VideoChapterItem { time: c.time.as_str().into(), title: c.title.as_str().into() })
+                .collect::<Vec<_>>(),
+        );
+        ui.set_video_dialog_qualities(ModelRc::new(q_model));
+        ui.set_video_dialog_subtitles(ModelRc::new(s_model));
+        ui.set_video_dialog_chapters(ModelRc::new(c_model));
+
+        let need_thumb = state.thumb.is_none();
+        let thumb_url = info.thumbnail_url.clone();
+        state.inspection = Some(info);
+        if need_thumb && let Some(u) = thumb_url {
+            let client = self.client.clone();
+            self.rt.spawn(async move {
+                if let Some(t) = ytdlp::fetch_thumbnail(&client, &u).await {
+                    let _ = slint::invoke_from_event_loop(move || with_ctl(move |c| c.set_video_thumbnail(seq, Arc::new(t))));
+                }
+            });
+        }
+    }
+
+    fn set_video_thumbnail(&mut self, seq: u64, thumb: Arc<ytdlp::ThumbData>) {
+        let Some(state) = self.video_inspect.as_mut().filter(|s| s.seq == seq) else { return };
+        if let Some(ui) = self.ui.upgrade() {
+            let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&thumb.rgba, thumb.width, thumb.height);
+            ui.set_video_dialog_thumbnail(slint::Image::from_rgba8(buf));
+            ui.set_video_dialog_has_thumbnail(true);
+        }
+        state.thumb = Some(thumb);
+    }
+
+    fn toggle_video_subtitle(&self, idx: i32) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let model = ui.get_video_dialog_subtitles();
+        let i = idx as usize;
+        if let Some(mut row) = model.row_data(i) {
+            row.selected = !row.selected;
+            model.set_row_data(i, row);
+        }
+    }
+
+    fn set_all_video_subtitles(&self, selected: bool) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let model = ui.get_video_dialog_subtitles();
+        for i in 0..model.row_count() {
+            if let Some(mut row) = model.row_data(i)
+                && row.selected != selected
+            {
+                row.selected = selected;
+                model.set_row_data(i, row);
+            }
+        }
+    }
+
+    fn cancel_video_dialog(&mut self) {
+        if let Some(prev) = self.video_inspect.take() {
+            prev.cancel.cancel();
+        }
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_video_dialog_open(false);
+        }
+    }
+
+    fn browse_video_folder(&self) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let start = ui.get_video_dialog_folder();
+        let w = self.ui.clone();
+        self.rt.spawn(async move {
+            let pick = rfd::AsyncFileDialog::new().set_title("Choose download folder").set_directory(start.as_str()).pick_folder().await;
+            let _ = w.upgrade_in_event_loop(move |ui| {
+                if let Some(f) = pick {
+                    ui.set_video_dialog_folder(f.path().to_string_lossy().as_ref().into());
+                }
+            });
+        });
+    }
+
+    fn submit_video_dialog(&mut self) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let Some(state) = self.video_inspect.take() else { return };
+        let Some(info) = state.inspection else { return };
+        let q_idx = (ui.get_video_dialog_selected_quality().max(0) as usize).min(info.qualities.len().saturating_sub(1));
+        let Some(q) = info.qualities.get(q_idx) else { return };
+
+        let sub_mode = ui.get_video_dialog_sub_mode(); // 0 = Embed, 1 = Save SRT, 2 = Save VTT
+        let embed_subs = sub_mode == 0;
+        let sub_fmt_is_vtt = sub_mode == 2;
+        let subs_model = ui.get_video_dialog_subtitles();
+        let mut selected_subs = Vec::new();
+        for (idx, sub_entry) in info.subtitles.iter().enumerate() {
+            if subs_model.row_data(idx).is_some_and(|r| r.selected) {
+                let picked = if sub_fmt_is_vtt {
+                    sub_entry.vtt_url.as_ref().map(|u| ("vtt", u)).or_else(|| sub_entry.srt_url.as_ref().map(|u| ("srt", u)))
+                } else {
+                    sub_entry.srt_url.as_ref().map(|u| ("srt", u)).or_else(|| sub_entry.vtt_url.as_ref().map(|u| ("vtt", u)))
+                };
+                if let Some((ext, url)) = picked {
+                    selected_subs.push(ytdlp::SubtitleDownload {
+                        lang: sub_entry.lang.clone(),
+                        ext: ext.to_string(),
+                        url: url.clone(),
+                    });
+                }
+            }
+        }
+
+        let dir_str = ui.get_video_dialog_folder();
+        let dir = if dir_str.trim().is_empty() {
+            PathBuf::from(ui.get_download_folder().as_str())
+        } else {
+            PathBuf::from(dir_str.as_str())
+        };
+        let conns = ui.get_video_dialog_conns().clamp(1, 32);
+        let embed_thumb = ui.get_video_dialog_embed_thumbnail();
+        let embed_chapters = ui.get_video_dialog_embed_chapters();
+        let embed_meta = ui.get_video_dialog_embed_metadata();
+        let thumb = embed_thumb.then(|| state.thumb).flatten();
+        let prefs = ytdlp::VideoPrefs {
+            subtitles: selected_subs,
+            embed_subtitles: embed_subs,
+            embed_thumbnail: embed_thumb,
+            thumbnail_url: embed_thumb.then(|| info.thumbnail_url.clone()).flatten(),
+            embed_chapters,
+            chapters: if embed_chapters { info.chapters_raw } else { Vec::new() },
+            embed_metadata: embed_meta.then(|| (info.title.clone(), info.artist.clone())),
+            cookies: info.resolved_cookies.or_else(|| (!self.video_cookies.is_empty()).then(|| self.video_cookies.clone())),
+        };
+        ui.set_video_dialog_open(false);
+
+        let want_key = ytdlp::dedupe_key(&info.url);
+        if let Some(i) = self.items.iter().position(|it| !matches!(it.state, State::Done { .. }) && Self::same_target(it, &info.url, Some(&want_key))) {
+            self.items[i].video_format = Some(q.format_expr.clone());
+            self.items[i].video_prefs = Some(prefs);
+            self.items[i].video_pre_extract = q.pre_extract.clone();
+            self.items[i].video_thumb = thumb;
+            if self.items[i].job().is_none() {
+                self.start(i);
+                self.toast("Resuming download");
+            } else {
+                self.toast("That download is already in your list");
+            }
+            return;
+        }
+
+        let item_id = self.next_id;
+        let item = Item {
+            id: item_id,
+            url: info.url,
+            name: info.title,
+            dir,
+            path: None,
+            total: 0,
+            approx: false,
+            done: 0,
+            conns,
+            video_quality: Some(0),
+            video_format: Some(q.format_expr.clone()),
+            video_prefs: Some(prefs),
+            video_pre_extract: q.pre_extract.clone(),
+            video_thumb: thumb,
+            headers: Vec::new(),
+            state: State::Queued,
+            backend: None,
             speed: 0.0,
             samples: VecDeque::new(),
             notify_capture: false,
@@ -594,15 +1137,6 @@ impl Ctl {
         }
         self.refresh_stats();
         self.save_soon();
-        Added::New
-    }
-
-    fn add_quick(&mut self, url: &str) {
-        if self.add(url, None, None, Vec::new(), None) == Added::New
-            && let Some(ui) = self.ui.upgrade()
-        {
-            ui.set_link_text(SharedString::new());
-        }
     }
 
     fn pause(&mut self, i: usize) {
@@ -682,18 +1216,19 @@ impl Ctl {
         let it = self.items.remove(i);
         self.model.remove(i);
         // Unfinished downloads take their partial files with them; finished files stay.
+        let is_video = it.video_quality.is_some();
         match it.state {
             State::Running(job) => {
                 job.cancel.cancel();
                 self.rt.spawn(async move {
                     let _ = job.handle.await;
                     if let Some(p) = it.path.or_else(|| job.stats.info().map(|i| i.path.clone())) {
-                        engine::discard(&p);
+                        if is_video { ytdlp::cleanup(&p); } else { engine::discard(&p); }
                     }
                 });
             }
             State::Done { .. } => {}
-            _ => it.path.iter().for_each(|p| engine::discard(p)),
+            _ => it.path.iter().for_each(|p| if is_video { ytdlp::cleanup(p); } else { engine::discard(p); }),
         }
         self.pump_queue();
         self.refresh_stats();
@@ -751,8 +1286,18 @@ impl Ctl {
             self.toast("No download link found in the clipboard");
             return;
         }
-        let added: Vec<String> =
-            links.iter().filter(|l| self.add(l, None, None, Vec::new(), None) == Added::New).map(|l| engine::name_from_url(l)).collect();
+        let mut first_video: Option<&str> = None;
+        let mut added = Vec::new();
+        for l in &links {
+            if ytdlp::is_video_url(l) {
+                first_video.get_or_insert(l);
+            } else if self.add(l, None, None, Vec::new(), None) == Added::New {
+                added.push(engine::name_from_url(l));
+            }
+        }
+        if let Some(video_url) = first_video {
+            self.open_video_dialog(video_url);
+        }
         match added.as_slice() {
             [] => {}
             [one] => self.toast(&format!("Capturing {one}")),
@@ -806,12 +1351,10 @@ impl Ctl {
                 // crash and offers them to the extension again. If SDM already
                 // finished this URL and the file is still there, keep the
                 // existing copy instead of downloading it a second time.
+                let trimmed = url.trim();
+                let want_key = ytdlp::is_video_url(trimmed).then(|| ytdlp::dedupe_key(trimmed));
                 if from_extension
-                    && let Some(i) = self.items.iter().position(|it| {
-                        it.url == url.trim()
-                            && matches!(it.state, State::Done { .. })
-                            && it.path.as_ref().is_some_and(|p| p.exists())
-                    })
+                    && let Some(i) = self.finished_match(trimmed, want_key.as_deref(), None)
                 {
                     let name = self.items[i].name.clone();
                     self.toast(&format!("Already downloaded {name}"));
@@ -1023,6 +1566,14 @@ impl Ctl {
         }
     }
 
+    fn set_quick_title(&mut self, id: i32, title: String) {
+        let Some(i) = self.idx(id) else { return };
+        if self.items[i].path.is_none() {
+            self.items[i].name = title;
+            self.sync_row(i);
+        }
+    }
+
     fn apply_update(&mut self) {
         let Some(info) = self.pending_update.clone() else { return self.check_update(false) };
         self.set_update(UpdateState::Updating, &format!("Downloading v{}…", info.latest));
@@ -1037,6 +1588,118 @@ impl Ctl {
                         c.toast(&format!("Update failed: {e}"));
                     }
                 })
+            });
+        });
+    }
+
+    fn install_video_tools(&mut self) {
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_video_tools_installing(true);
+        }
+        let w = self.ui.clone();
+        self.rt.spawn(async move {
+            let res = tokio::task::spawn_blocking(ytdlp::install_missing_tools)
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r);
+            let _ = w.upgrade_in_event_loop(move |ui| {
+                ui.set_video_tools_installing(false);
+                let (yt, ff) = ytdlp::tools_ready();
+                ui.set_video_tools_ready(yt && ff);
+                ui.set_video_tools_status(ytdlp::tools_status_text().into());
+                match res {
+                    Ok(()) => ui.invoke_show_toast("yt-dlp & ffmpeg are ready".into()),
+                    Err(e) => ui.invoke_show_toast(format!("Install failed: {e}").into()),
+                }
+            });
+        });
+    }
+
+    fn sync_cookies_ui(&self, ui: &MainWindow) {
+        let c = self.video_cookies.trim();
+        let (status, idx) = if c.is_empty() {
+            ("Off".to_string(), 0)
+        } else if let Some(path) = c.strip_prefix("file:") {
+            let name = std::path::Path::new(path.trim()).file_name().and_then(|s| s.to_str()).unwrap_or(path.trim());
+            (format!("Using cookies file: {name}"), -1)
+        } else if let Some(pos) = self.cookie_browsers.iter().position(|&(_, key)| key == c) {
+            (format!("Using {} session cookies", self.cookie_browsers[pos].0), (pos + 1) as i32)
+        } else {
+            (format!("Using {c} cookies"), 0)
+        };
+        ui.set_video_cookie_status(status.into());
+        ui.set_video_cookie_browser_idx(idx);
+    }
+
+    fn select_cookie_browser(&mut self, ui_idx: i32) {
+        if ui_idx <= 0 {
+            self.video_cookies.clear();
+        } else if let Some(&(_, key)) = self.cookie_browsers.get((ui_idx - 1) as usize) {
+            self.video_cookies = key.to_string();
+        } else {
+            return;
+        }
+        if let Some(ui) = self.ui.upgrade() {
+            self.sync_cookies_ui(&ui);
+        }
+        self.save_settings();
+    }
+
+    fn retry_video_with_browser(&mut self, idx: i32) {
+        let Some(&(_, key)) = self.cookie_browsers.get(idx.max(0) as usize) else { return };
+        self.video_cookies = key.to_string();
+        let Some(ui) = self.ui.upgrade() else { return };
+        self.sync_cookies_ui(&ui);
+        self.save_settings();
+        let u = ui.get_video_dialog_url().to_string();
+        self.open_video_dialog(&u);
+    }
+
+    fn pick_video_cookies_file(&mut self, refetch_dialog: bool) {
+        let w = self.ui.clone();
+        self.rt.spawn(async move {
+            let pick = rfd::AsyncFileDialog::new()
+                .set_title("Choose cookies.txt file")
+                .add_filter("Netscape cookies.txt", &["txt"])
+                .pick_file()
+                .await;
+            let Some(file) = pick else { return };
+            let path_str = format!("file:{}", file.path().to_string_lossy());
+            let _ = slint::invoke_from_event_loop(move || {
+                with_ctl(move |c| {
+                    c.video_cookies = path_str;
+                    if let Some(ui) = c.ui.upgrade() {
+                        c.sync_cookies_ui(&ui);
+                        c.save_settings();
+                        if refetch_dialog {
+                            let u = ui.get_video_dialog_url().to_string();
+                            c.open_video_dialog(&u);
+                        }
+                    }
+                });
+            });
+            let _ = w;
+        });
+    }
+
+    fn upgrade_ytdlp(&mut self) {
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_ytdlp_upgrading(true);
+        }
+        let client = self.client.clone();
+        let w = self.ui.clone();
+        self.rt.spawn(async move {
+            let cancel = CancellationToken::new();
+            let res = ytdlp::upgrade_ytdlp(&client, &cancel).await;
+            let _ = w.upgrade_in_event_loop(move |ui| {
+                ui.set_ytdlp_upgrading(false);
+                let (yt, ff) = ytdlp::tools_ready();
+                ui.set_video_tools_ready(yt && ff);
+                ui.set_video_tools_status(ytdlp::tools_status_text().into());
+                match res {
+                    Ok(_) => ui.invoke_show_toast("Updated yt-dlp to latest release".into()),
+                    Err(e) => ui.invoke_show_toast(format!("yt-dlp update failed: {e}").into()),
+                }
             });
         });
     }
@@ -1090,6 +1753,10 @@ impl App {
             ui.window().set_size(slint::LogicalSize::new(s.window_width as f32, s.window_height as f32));
         }
         ui.global::<Theme>().set_mode(s.theme.clamp(0, 2));
+        ui.set_default_video_quality(s.video_quality.clamp(0, 4));
+        let (yt, ff) = ytdlp::tools_ready();
+        ui.set_video_tools_ready(yt && ff);
+        ui.set_video_tools_status(ytdlp::tools_status_text().into());
         ui.set_ext_state(if install::is_installed() { ExtState::Ready } else { ExtState::NotSetUp });
 
         // ---- history: one model, the sidebar pages are filtered views of it ---------
@@ -1112,6 +1779,9 @@ impl App {
         });
 
         let check_updates = cfg.ipc && update::should_check_background(&cfg.data_dir);
+        let cookie_browsers = install::cookie_browsers();
+        let browser_labels: Vec<SharedString> = cookie_browsers.iter().map(|&(name, _)| SharedString::from(name)).collect();
+        ui.set_cookie_browsers(ModelRc::new(VecModel::from(browser_labels)));
         let ctl = Rc::new(RefCell::new(Ctl {
             ui: ui.as_weak(),
             rt: rt.handle().clone(),
@@ -1131,24 +1801,42 @@ impl App {
             pending_update: None,
             restart: false,
             win_size: (s.window_width, s.window_height),
+            video_inspect: None,
+            video_seq: 0,
+            last_link_text: String::new(),
+            cookie_browsers,
+            video_cookies: s.video_cookies,
         }));
         CTL.with(|c| *c.borrow_mut() = Rc::downgrade(&ctl));
+        ctl.borrow().sync_cookies_ui(ui);
         ctl.borrow().refresh_stats();
         if check_updates {
             ctl.borrow().update_timer.start(TimerMode::SingleShot, Duration::from_secs(4), || with_ctl(|c| c.check_update(true)));
         }
 
         // ---- UI callbacks -------------------------------------------------------
-        ui.on_add_advanced(|url, folder, conns| {
+        ui.on_check_video_url(|url| ytdlp::is_video_url(&url));
+        ui.on_add_advanced(|url, folder, conns, quality| {
             let dir = (!folder.trim().is_empty()).then(|| PathBuf::from(folder.as_str()));
             CTL.with(|c| {
                 c.borrow()
                     .upgrade()
-                    .is_some_and(|rc| rc.borrow_mut().add(&url, dir, Some(conns), Vec::new(), None) != Added::Invalid)
+                    .is_some_and(|rc| rc.borrow_mut().add_with_quality(&url, dir, Some(conns), Some(quality), Vec::new(), None) != Added::Invalid)
             })
         });
         bind!(ui,
             on_add_quick => |c, url| c.add_quick(&url);
+            on_link_edited => |c, text| c.on_link_edited(&text);
+            on_inspect_video => |c, url| c.open_video_dialog(&url);
+            on_retry_video_with_browser => |c, idx| c.retry_video_with_browser(idx);
+            on_pick_video_cookies_file => |c, refetch| c.pick_video_cookies_file(refetch);
+            on_select_cookie_browser => |c, idx| c.select_cookie_browser(idx);
+            on_upgrade_ytdlp => |c| c.upgrade_ytdlp();
+            on_toggle_video_subtitle => |c, idx| c.toggle_video_subtitle(idx);
+            on_set_all_video_subtitles => |c, v| c.set_all_video_subtitles(v);
+            on_submit_video_dialog => |c| c.submit_video_dialog();
+            on_cancel_video_dialog => |c| c.cancel_video_dialog();
+            on_browse_video_folder => |c| c.browse_video_folder();
             on_paste_requested => |c| c.paste();
             on_toggle => |c, id| c.toggle(id);
             on_remove => |c, id| c.remove(id);
@@ -1163,6 +1851,7 @@ impl App {
             on_clear_done => |c| c.clear_done();
             on_open_download_folder => |c| c.open_download_folder();
             on_quit_requested => |c| c.quit();
+            on_install_video_tools => |c| c.install_video_tools();
             on_check_update => |c| c.check_update(false);
             on_apply_update => |c| c.apply_update();
             on_restart_app => |c| c.restart();
@@ -1254,10 +1943,17 @@ mod tests {
             dir: PathBuf::from("/tmp"),
             path: None,
             total: 100_000_000,
+            approx: false,
             done: 0,
             conns: 8,
+            video_quality: None,
+            video_format: None,
+            video_prefs: None,
+            video_pre_extract: None,
+            video_thumb: None,
             headers: Vec::new(),
             state: State::Queued,
+            backend: None,
             speed: 0.0,
             samples: VecDeque::new(),
             notify_capture: false,
@@ -1294,5 +1990,100 @@ mod tests {
         it.update_speed(t, received, true);
         assert_eq!(it.speed, 0.0);
         assert!(it.samples.is_empty());
+    }
+
+    #[test]
+    fn restores_progress_from_part_metadata() {
+        let dir = std::env::temp_dir().join(format!("sdm-resume-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("movie.mkv");
+        let part = dir.join("movie.mkv.part");
+        let meta = dir.join("movie.mkv.part.json");
+
+        // Preallocated 1000-byte partial with only [800, 1000) left to download (80% done).
+        std::fs::File::create(&part).unwrap().set_len(1000).unwrap();
+        std::fs::write(&meta, r#"{"url":"https://example.com/movie.mkv","total":1000,"segments":[[800,1000]]}"#).unwrap();
+
+        let saved = Saved {
+            id: 1,
+            url: "https://example.com/movie.mkv".into(),
+            name: "movie.mkv".into(),
+            dir: dir.to_string_lossy().into_owned(),
+            path: Some(dest.to_string_lossy().into_owned()),
+            total: 1000,
+            done: 0, // stale history snapshot from before force-kill
+            complete: false,
+            connections: 8,
+            finished: None,
+            headers: Vec::new(),
+            video_quality: None,
+            video_format: None,
+            video_prefs: None,
+        };
+        let it = Item::from_saved(saved.clone());
+        assert_eq!((it.done, it.total), (800, 1000));
+
+        // Corrupt/missing .part size falls back to history's saved done.
+        std::fs::File::create(&part).unwrap().set_len(500).unwrap();
+        let fallback = Item::from_saved(saved);
+        assert_eq!((fallback.done, fallback.total), (0, 1000));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canonical_video_dedupe_matches_completed_variants() {
+        let mut it = test_item();
+        it.url = "https://www.youtube.com/watch?v=O7cwFYAQvEU".into();
+        it.video_quality = Some(0);
+        it.state = State::Done { at: 1 };
+
+        let key = ytdlp::dedupe_key("https://youtu.be/O7cwFYAQvEU?t=30");
+        assert!(Ctl::same_target(&it, "https://youtu.be/O7cwFYAQvEU?t=30", Some(&key)));
+        assert!(!Ctl::same_target(&it, "https://youtu.be/DIFFERENT", Some(&ytdlp::dedupe_key("https://youtu.be/DIFFERENT"))));
+    }
+
+    #[test]
+    fn row_detail_shows_backend_tag() {
+        let mut it = test_item();
+        it.backend = Some("SDM HLS");
+        it.state = State::Done { at: now_secs() };
+        assert!(it.row().detail.ends_with("· [SDM HLS]"));
+
+        it.backend = Some("yt-dlp");
+        it.state = State::Paused;
+        assert!(it.row().detail.contains("[yt-dlp]"));
+
+        it.backend = None;
+        assert!(!it.row().detail.contains('['));
+    }
+
+    #[test]
+    fn video_prefs_survive_pause_and_restart() {
+        let mut it = test_item();
+        let prefs = ytdlp::VideoPrefs {
+            subtitles: vec![ytdlp::SubtitleDownload {
+                lang: "en".into(),
+                ext: "srt".into(),
+                url: "https://example.com/en.srt".into(),
+            }],
+            embed_subtitles: true,
+            embed_thumbnail: true,
+            thumbnail_url: Some("https://example.com/thumb.jpg".into()),
+            embed_chapters: true,
+            chapters: vec![(0.0, 10.0, "Intro".into())],
+            embed_metadata: Some(("Title".into(), Some("Artist".into()))),
+            cookies: Some("chrome".into()),
+        };
+        it.video_quality = Some(0);
+        it.video_format = Some("137+140".into());
+        it.video_prefs = Some(prefs.clone());
+
+        let json = serde_json::to_vec(&it.saved()).unwrap();
+        let decoded: Saved = serde_json::from_slice(&json).unwrap();
+        let restored = Item::from_saved(decoded);
+        assert_eq!(restored.video_format.as_deref(), Some("137+140"));
+        assert_eq!(restored.video_prefs.as_ref(), Some(&prefs));
     }
 }

@@ -20,6 +20,13 @@ pub struct Settings {
     /// Last window size in logical pixels (0 = default).
     pub window_width: i32,
     pub window_height: i32,
+    /// 0 = best, 1 = 1080p, 2 = 720p, 3 = 480p, 4 = audio only
+    #[serde(default)]
+    pub video_quality: i32,
+    /// `yt-dlp` cookie source: `""` (none), a browser key (`chrome`, `firefox`, …),
+    /// or `file:<path>` pointing at a Netscape `cookies.txt` file.
+    #[serde(default)]
+    pub video_cookies: String,
 }
 
 impl Default for Settings {
@@ -35,6 +42,8 @@ impl Default for Settings {
             keep_running: true,
             window_width: 0,
             window_height: 0,
+            video_quality: 0,
+            video_cookies: String::new(),
         }
     }
 }
@@ -53,6 +62,12 @@ pub struct Saved {
     pub finished: Option<u64>,
     /// Cookies / referer captured by the browser extension (needed to resume).
     pub headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub video_quality: Option<i32>,
+    #[serde(default)]
+    pub video_format: Option<String>,
+    #[serde(default)]
+    pub video_prefs: Option<crate::ytdlp::VideoPrefs>,
 }
 
 fn tmp_path(path: &Path) -> PathBuf {

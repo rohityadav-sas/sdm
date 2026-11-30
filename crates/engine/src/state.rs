@@ -110,6 +110,23 @@ pub fn discard(dest: &Path) {
     let _ = std::fs::remove_file(with_suffix(dest, ".part.json"));
 }
 
+/// Downloaded bytes and total size recorded in `<dest>.part.json`, if valid
+/// for `<dest>.part`. Used to show accurate progress after an unclean exit.
+pub fn saved_progress(dest: &Path) -> Option<(u64, u64)> {
+    let paths = Paths::at(dest.to_path_buf());
+    let meta = paths.saved?;
+    let total = meta.total?;
+    let segs = meta.segments?;
+    if std::fs::metadata(&paths.part).ok()?.len() != total {
+        return None;
+    }
+    if !segs.iter().all(|s| s[0] < s[1] && s[1] <= total) {
+        return None;
+    }
+    let left: u64 = segs.iter().map(|s| s[1] - s[0]).sum();
+    Some((total.saturating_sub(left), total))
+}
+
 pub(crate) fn check_space(dir: &Path, need: u64) -> Result<(), Error> {
     match fs4::available_space(dir) {
         Ok(free) if free < need => Err(Error::DiskFull { need, free }),

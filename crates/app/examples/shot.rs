@@ -51,7 +51,7 @@ fn saved(id: i32, name: &str, total_mb: u64, done_mb: u64, complete: bool, ago: 
     Saved {
         id, url: format!("https://downloads.example.com/{name}"), name: name.into(), dir: "/tmp".into(),
         path: Some(format!("/tmp/{name}")), total: total_mb << 20, done: done_mb << 20, complete,
-        connections: 8, finished: complete.then(|| now - ago), headers: Vec::new(),
+        connections: 8, finished: complete.then(|| now - ago), headers: Vec::new(), video_quality: None, video_format: None, video_prefs: None,
     }
 }
 

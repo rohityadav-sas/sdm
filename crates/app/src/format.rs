@@ -6,7 +6,7 @@ pub fn kind_of(name: &str) -> FileKind {
     match ext.as_str() {
         "zip" | "rar" | "7z" | "tar" | "gz" | "xz" | "bz2" | "zst" | "iso" => FileKind::Archive,
         "mp4" | "mkv" | "avi" | "mov" | "webm" => FileKind::Video,
-        "mp3" | "flac" | "wav" | "ogg" | "m4a" | "aac" => FileKind::Audio,
+        "mp3" | "flac" | "wav" | "ogg" | "m4a" | "aac" | "opus" => FileKind::Audio,
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" => FileKind::Image,
         "pdf" | "doc" | "docx" | "txt" | "epub" | "xls" | "xlsx" | "ppt" | "pptx" => FileKind::Doc,
         "exe" | "msi" | "deb" | "rpm" | "appimage" | "dmg" | "apk" => FileKind::App,

@@ -1,0 +1,4006 @@
+//! Hybrid video download support powered by `yt-dlp` + `ffmpeg` + SDM's `engine`.
+//!
+//! * Checks global `yt-dlp` and `ffmpeg` first; installs missing tools globally
+//!   via the system package manager (prompting with `pkexec`/`sudo` when needed).
+//! * Extracts stream URLs with `yt-dlp -J`, then downloads direct HTTP/HTTPS
+//!   video & audio tracks in parallel using SDM's multi-connection `engine` and
+//!   remuxes with `ffmpeg -c copy` (zero re-encoding).
+//! * Falls back to `yt-dlp` subprocess for HLS/segmented streams with live progress.
+
+use engine::{CancellationToken, Client, Error, Info, Outcome, RateLimiter, Stats, Target};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, ErrorKind, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use tokio::task::JoinSet;
+
+pub mod phase {
+    pub const IDLE: u8 = 0;
+    pub const INSTALLING: u8 = 1;
+    pub const EXTRACTING: u8 = 2;
+    pub const MERGING: u8 = 3;
+
+    // Temporary diagnostic tags packed into the upper nibble so UI shows SDM vs yt-dlp.
+    const PHASE_MASK: u8 = 0x0F;
+    const BACKEND_MASK: u8 = 0xF0;
+    pub const BACKEND_SDM: u8 = 0x10;
+    pub const BACKEND_SDM_HLS: u8 = 0x20;
+    pub const BACKEND_YTDLP: u8 = 0x30;
+
+    pub fn stage(v: u8) -> u8 {
+        v & PHASE_MASK
+    }
+
+    pub fn backend_label(v: u8) -> Option<&'static str> {
+        match v & BACKEND_MASK {
+            BACKEND_SDM => Some("SDM"),
+            BACKEND_SDM_HLS => Some("SDM HLS"),
+            BACKEND_YTDLP => Some("yt-dlp"),
+            _ => None,
+        }
+    }
+}
+
+fn update_packed(phase: &AtomicU8, mask: u8, bits: u8) {
+    let mut cur = phase.load(Relaxed);
+    while let Err(v) = phase.compare_exchange_weak(cur, (cur & !mask) | (bits & mask), Relaxed, Relaxed) {
+        cur = v;
+    }
+}
+
+fn set_stage(phase: &AtomicU8, stage: u8) {
+    update_packed(phase, 0x0F, stage);
+}
+
+fn set_backend(phase: &AtomicU8, backend: u8) {
+    update_packed(phase, 0xF0, backend);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub enum Quality {
+    Best = 0,
+    P1080 = 1,
+    P720 = 2,
+    P480 = 3,
+    Audio = 4,
+}
+
+impl Quality {
+    pub fn from_i32(v: i32) -> Self {
+        match v {
+            1 => Self::P1080,
+            2 => Self::P720,
+            3 => Self::P480,
+            4 => Self::Audio,
+            _ => Self::Best,
+        }
+    }
+
+    pub fn format_expr(self) -> &'static str {
+        match self {
+            Self::Best => "bv*+ba/b",
+            Self::P1080 => "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b",
+            Self::P720 => "bv*[height<=720]+ba/b[height<=720]/bv*+ba/b",
+            Self::P480 => "bv*[height<=480]+ba/b[height<=480]/bv*+ba/b",
+            Self::Audio => "ba/b",
+        }
+    }
+}
+
+const DIRECT_EXTS: &[&str] = &[
+    "zip", "rar", "7z", "tar", "gz", "xz", "bz2", "zst", "iso", "img", "exe", "msi", "dmg", "deb", "rpm", "appimage", "apk", "pdf", "doc",
+    "docx", "xls", "xlsx", "ppt", "pptx", "epub", "mp4", "mkv", "avi", "mov", "webm", "flv", "ts", "mp3", "flac", "wav", "ogg", "m4a",
+    "aac", "opus", "png", "jpg", "jpeg", "gif", "webp", "svg", "json", "csv", "txt", "bin",
+];
+
+const VIDEO_HOSTS: &[&str] = &[
+    "youtube.com",
+    "youtu.be",
+    "youtube-nocookie.com",
+    "vimeo.com",
+    "twitch.tv",
+    "dailymotion.com",
+    "dai.ly",
+    "tiktok.com",
+    "soundcloud.com",
+    "bandcamp.com",
+    "rumble.com",
+    "kick.com",
+    "streamable.com",
+    "loom.com",
+    "odysee.com",
+    "bilibili.com",
+    "b23.tv",
+    "fb.watch",
+    "v.redd.it",
+];
+
+fn host_matches(host: &str, domain: &str) -> bool {
+    host == domain || host.ends_with(&format!(".{domain}"))
+}
+
+/// Fast heuristic: does `url` point to a video/audio web page handled by `yt-dlp`
+/// rather than a direct downloadable file?
+pub fn is_video_url(url: &str) -> bool {
+    let Ok(u) = engine::Url::parse(url.trim()) else {
+        return false;
+    };
+    if !matches!(u.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = u.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return false;
+    };
+    let path = u.path().to_ascii_lowercase();
+    if let Some(ext) = path.rsplit('/').next().and_then(|s| s.rsplit_once('.')).map(|(_, e)| e)
+        && DIRECT_EXTS.contains(&ext)
+    {
+        return false;
+    }
+    if VIDEO_HOSTS.iter().any(|d| host_matches(&host, d)) {
+        return true;
+    }
+    if (host_matches(&host, "x.com") || host_matches(&host, "twitter.com")) && path.contains("/status/") {
+        return true;
+    }
+    if host_matches(&host, "reddit.com") && (path.contains("/comments/") || path.contains("/s/")) {
+        return true;
+    }
+    if host_matches(&host, "instagram.com")
+        && (path.starts_with("/reel") || path.starts_with("/p/") || path.starts_with("/tv/"))
+    {
+        return true;
+    }
+    if host_matches(&host, "facebook.com")
+        && (path.starts_with("/watch") || path.starts_with("/reel") || path.contains("/videos/"))
+    {
+        return true;
+    }
+    false
+}
+
+pub fn youtube_id(url: &str) -> Option<String> {
+    let u = engine::Url::parse(url.trim()).ok()?;
+    let host = u.host_str()?.to_ascii_lowercase();
+    if host_matches(&host, "youtu.be") {
+        let id = u.path_segments()?.next().filter(|s| !s.is_empty())?;
+        return Some(id.to_string());
+    }
+    if host_matches(&host, "youtube.com") || host_matches(&host, "youtube-nocookie.com") {
+        let mut segs = u.path_segments()?;
+        match segs.next() {
+            Some("watch") => return u.query_pairs().find(|(k, _)| k == "v").map(|(_, v)| v.into_owned()).filter(|s| !s.is_empty()),
+            Some("shorts" | "live" | "embed") => return segs.next().filter(|s| !s.is_empty()).map(str::to_string),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Canonical key for deduplicating video URLs (e.g. `youtu.be/X` == `watch?v=X&t=30`).
+pub fn dedupe_key(url: &str) -> String {
+    match youtube_id(url) {
+        Some(id) => format!("yt:{id}"),
+        None => url.trim().to_string(),
+    }
+}
+
+/// Fast non-blocking title lookup (YouTube oEmbed) so rows don't sit showing a raw ID.
+pub async fn quick_title(client: &Client, url: &str) -> Option<String> {
+    youtube_id(url)?;
+    let oembed = engine::Url::parse_with_params("https://www.youtube.com/oembed", &[("format", "json"), ("url", url.trim())]).ok()?;
+    let resp = tokio::time::timeout(Duration::from_secs(4), client.get(oembed).send()).await.ok()?.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = tokio::time::timeout(Duration::from_secs(4), resp.bytes()).await.ok()?.ok()?;
+    #[derive(Deserialize)]
+    struct OEmbed {
+        title: Option<String>,
+    }
+    serde_json::from_slice::<OEmbed>(&bytes).ok()?.title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+}
+
+/// Directory where SDM keeps self-managed tools (latest standalone `yt-dlp`).
+pub fn managed_tools_dir() -> PathBuf {
+    crate::ipc::data_dir().join("tools")
+}
+
+/// Locate an executable (`yt-dlp`, `ffmpeg`, `node`, etc.) checking SDM's managed
+/// tool directory first, then `PATH` and common system directories.
+pub fn find_tool(name: &str) -> Option<PathBuf> {
+    let exe = if cfg!(windows) && !name.ends_with(".exe") { format!("{name}.exe") } else { name.to_string() };
+    let mut dirs = vec![managed_tools_dir()];
+    if let Some(path_var) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path_var));
+    }
+    #[cfg(not(windows))]
+    {
+        for extra in ["/usr/local/bin", "/usr/bin", "/bin", "/opt/homebrew/bin"] {
+            dirs.push(PathBuf::from(extra));
+        }
+        if let Some(home) = dirs::home_dir() {
+            dirs.push(home.join(".local/bin"));
+        }
+    }
+    #[cfg(windows)]
+    if let Some(local) = dirs::data_local_dir() {
+        dirs.push(local.join("Microsoft/WinGet/Links"));
+    }
+
+    dirs.into_iter().map(|d| d.join(&exe)).find(|p| is_executable(p))
+}
+
+fn is_executable(p: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(p) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Detect an installed JavaScript runtime (`deno`, `node`, `bun`, `quickjs`) for `yt-dlp --js-runtimes`.
+fn detect_js_runtime() -> Option<String> {
+    const CANDIDATES: &[(&str, &str)] = &[
+        ("deno", "deno"),
+        ("node", "node"),
+        ("nodejs", "node"),
+        ("bun", "bun"),
+        ("qjs", "quickjs"),
+        ("quickjs", "quickjs"),
+    ];
+    for &(bin, rt) in CANDIDATES {
+        if let Some(path) = find_tool(bin) {
+            return Some(format!("{rt}:{}", path.display()));
+        }
+    }
+    None
+}
+
+fn ytdlp_release_url() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
+    } else if find_tool("python3").is_some() {
+        // 3 MB zipapp executable (10x smaller & faster than the 41 MB PyInstaller binary).
+        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
+    } else if cfg!(target_os = "macos") {
+        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos"
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux"
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux_aarch64"
+    } else {
+        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
+    }
+}
+
+static UPGRADE_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+/// Download the latest official standalone `yt-dlp` binary into `managed_tools_dir()`.
+/// Requires zero elevated privileges and avoids stale distro packages.
+pub async fn upgrade_ytdlp(client: &Client, cancel: &CancellationToken) -> std::result::Result<PathBuf, String> {
+    let lock = UPGRADE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
+    let _guard = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err("Cancelled".into()),
+        g = lock.lock() => g,
+    };
+
+    let dir = managed_tools_dir();
+    crate::store::create_private_dir(&dir).map_err(|e| e.to_string())?;
+    let exe_name = if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" };
+    let dest = dir.join(exe_name);
+    let tmp = dir.join(format!("{exe_name}.tmp"));
+    let _tmp_guard = TempFileGuard(tmp.clone());
+    let _part_guard = TempFileGuard(with_suffix(&tmp, ".part"));
+    let _json_guard = TempFileGuard(with_suffix(&tmp, ".part.json"));
+    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_file(with_suffix(&tmp, ".part"));
+    let _ = std::fs::remove_file(with_suffix(&tmp, ".part.json"));
+
+    let mut req = engine::Request::new(ytdlp_release_url(), Target::File(tmp.clone()));
+    req.connections = 16;
+    let stats = Arc::new(Stats::default());
+    let outcome = tokio::time::timeout(Duration::from_secs(60), engine::download(client, &req, &stats, cancel))
+        .await
+        .map_err(|_| "Timed out downloading yt-dlp".to_string())?
+        .map_err(|e| format!("Failed downloading yt-dlp: {e}"))?;
+    let downloaded = match outcome {
+        Outcome::Done(p) => p,
+        Outcome::Paused => return Err("Cancelled".into()),
+    };
+    let len = std::fs::metadata(&downloaded).map(|m| m.len()).unwrap_or(0);
+    if len < 512 * 1024 {
+        return Err("Downloaded yt-dlp binary looks incomplete".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&downloaded, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(&downloaded, &dest).map_err(|e| e.to_string())?;
+    Ok(dest)
+}
+
+pub fn tools_ready() -> (bool, bool) {
+    (find_tool("yt-dlp").is_some(), find_tool("ffmpeg").is_some())
+}
+
+pub fn tools_status_text() -> String {
+    let managed = is_executable(&managed_tools_dir().join(if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" }));
+    let has_js = detect_js_runtime().is_some();
+    match (tools_ready(), managed, has_js) {
+        ((true, true), true, true) => "Ready (SDM-managed yt-dlp, ffmpeg & JS runtime)".into(),
+        ((true, true), true, false) => "Ready (SDM-managed yt-dlp & ffmpeg)".into(),
+        ((true, true), false, true) => "Installed globally (yt-dlp, ffmpeg & JS runtime)".into(),
+        ((true, true), false, false) => "yt-dlp & ffmpeg ready (install Node or Deno for full YouTube formats)".into(),
+        ((true, false), _, _) => "yt-dlp installed; ffmpeg missing".into(),
+        ((false, true), _, _) => "ffmpeg installed; yt-dlp missing".into(),
+        ((false, false), _, _) => "yt-dlp & ffmpeg not installed".into(),
+    }
+}
+
+fn run_privileged(program: &str, args: &[&str]) -> std::result::Result<(), String> {
+    #[cfg(unix)]
+    {
+        let is_root = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .ok()
+            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "0");
+        let status = if is_root {
+            std::process::Command::new(program).args(args).status()
+        } else if let Some(pkexec) = find_tool("pkexec") {
+            let resolved = find_tool(program).unwrap_or_else(|| PathBuf::from(program));
+            let mut cmd = std::process::Command::new(pkexec);
+            cmd.arg(resolved).args(args);
+            cmd.status()
+        } else if let Some(sudo) = find_tool("sudo") {
+            let mut cmd = std::process::Command::new(sudo);
+            cmd.arg(program).args(args);
+            cmd.status()
+        } else {
+            return Err("Neither pkexec nor sudo was found to elevate privileges".into());
+        };
+        let status = status.map_err(|e| e.to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("{program} exited with status {status}"))
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let status = std::process::Command::new(program).args(args).status().map_err(|e| e.to_string())?;
+        if status.success() { Ok(()) } else { Err(format!("{program} exited with status {status}")) }
+    }
+}
+
+/// Install missing `yt-dlp` and/or `ffmpeg` globally via the system package manager.
+pub fn install_missing_tools() -> std::result::Result<(), String> {
+    let (has_yt, has_ff) = tools_ready();
+    if has_yt && has_ff {
+        return Ok(());
+    }
+    let mut pkgs = Vec::new();
+    if !has_yt {
+        pkgs.push("yt-dlp");
+    }
+    if !has_ff {
+        pkgs.push("ffmpeg");
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if find_tool("dnf").is_some() {
+            let mut args = vec!["install", "-y"];
+            args.extend_from_slice(&pkgs);
+            if run_privileged("dnf", &args).is_err() && !has_ff {
+                // Stock Fedora without RPM Fusion provides `ffmpeg-free` instead of `ffmpeg`.
+                let mut alt = Vec::new();
+                if !has_yt {
+                    alt.push("yt-dlp");
+                }
+                alt.push("ffmpeg-free");
+                let mut args2 = vec!["install", "-y"];
+                args2.extend_from_slice(&alt);
+                let _ = run_privileged("dnf", &args2);
+            }
+        } else if find_tool("apt-get").is_some() {
+            let joined = pkgs.join(" ");
+            let script = format!("apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y {joined}");
+            run_privileged("sh", &["-c", &script])?;
+        } else if find_tool("pacman").is_some() {
+            let mut args = vec!["-S", "--noconfirm", "--needed"];
+            args.extend_from_slice(&pkgs);
+            run_privileged("pacman", &args)?;
+        } else if find_tool("zypper").is_some() {
+            let mut args = vec!["--non-interactive", "install"];
+            args.extend_from_slice(&pkgs);
+            run_privileged("zypper", &args)?;
+        } else if find_tool("apk").is_some() {
+            let mut args = vec!["add", "--no-cache"];
+            args.extend_from_slice(&pkgs);
+            run_privileged("apk", &args)?;
+        } else {
+            return Err("No supported package manager (dnf, apt-get, pacman, zypper, apk) found".into());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let brew = find_tool("brew").ok_or_else(|| "Homebrew not found; install yt-dlp and ffmpeg manually".to_string())?;
+        let status = std::process::Command::new(brew).arg("install").args(&pkgs).status().map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err(format!("brew install exited with status {status}"));
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let winget = find_tool("winget").ok_or_else(|| "winget not found; install yt-dlp and ffmpeg manually".to_string())?;
+        if !has_yt {
+            let st = std::process::Command::new(&winget)
+                .args(["install", "-e", "--id", "yt-dlp.yt-dlp", "--accept-package-agreements", "--accept-source-agreements"])
+                .status()
+                .map_err(|e| e.to_string())?;
+            if !st.success() {
+                return Err(format!("winget yt-dlp install exited with status {st}"));
+            }
+        }
+        if !has_ff {
+            let st = std::process::Command::new(&winget)
+                .args(["install", "-e", "--id", "Gyan.FFmpeg", "--accept-package-agreements", "--accept-source-agreements"])
+                .status()
+                .map_err(|e| e.to_string())?;
+            if !st.success() {
+                return Err(format!("winget ffmpeg install exited with status {st}"));
+            }
+        }
+    }
+
+    match tools_ready() {
+        (true, true) => Ok(()),
+        (false, _) => Err("yt-dlp is still missing after installation".into()),
+        (_, false) => Err("ffmpeg is still missing after installation".into()),
+    }
+}
+
+async fn ensure_tools(need_ffmpeg: bool, phase: &AtomicU8, cancel: &CancellationToken) -> engine::Result<(PathBuf, Option<PathBuf>)> {
+    let (yt, ff) = tools_ready();
+    if yt && (!need_ffmpeg || ff) {
+        return Ok((find_tool("yt-dlp").unwrap(), find_tool("ffmpeg")));
+    }
+    set_stage(phase, phase::INSTALLING);
+    let fut = tokio::task::spawn_blocking(install_missing_tools);
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(Error::External("Paused".into())),
+        res = fut => res.map_err(|e| Error::External(e.to_string()))?.map_err(Error::External)?,
+    }
+    let yt = find_tool("yt-dlp").ok_or_else(|| Error::External("yt-dlp not found after install".into()))?;
+    let ff = find_tool("ffmpeg");
+    if need_ffmpeg && ff.is_none() {
+        return Err(Error::External("ffmpeg not found after install".into()));
+    }
+    Ok((yt, ff))
+}
+
+#[derive(Clone, Deserialize)]
+pub struct FormatInfo {
+    format_id: Option<String>,
+    url: Option<String>,
+    ext: Option<String>,
+    protocol: Option<String>,
+    filesize: Option<u64>,
+    filesize_approx: Option<u64>,
+    vcodec: Option<String>,
+    acodec: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    fps: Option<f32>,
+    tbr: Option<f64>,
+    abr: Option<f64>,
+    format_note: Option<String>,
+    http_headers: Option<HashMap<String, String>>,
+}
+
+impl FormatInfo {
+    fn is_http_or_hls(&self) -> bool {
+        self.url.as_deref().is_some_and(|u| u.starts_with("http://") || u.starts_with("https://"))
+            && matches!(self.protocol.as_deref(), Some("http" | "https" | "m3u8" | "m3u8_native"))
+    }
+    fn has_video(&self) -> bool {
+        self.vcodec.as_deref().is_some_and(|c| !c.is_empty() && c != "none")
+    }
+    fn has_audio(&self) -> bool {
+        self.acodec.as_deref().is_some_and(|c| !c.is_empty() && c != "none")
+    }
+    fn size_hint(&self) -> Option<(u64, bool)> {
+        if let Some(exact) = self.filesize {
+            Some((exact, false))
+        } else {
+            self.filesize_approx.map(|est| (est, true))
+        }
+    }
+}
+
+#[derive(Clone, Deserialize)]
+struct SubtitleEntry {
+    ext: Option<String>,
+    name: Option<String>,
+    url: Option<String>,
+}
+
+#[derive(Clone, Deserialize)]
+struct ChapterEntry {
+    start_time: Option<f64>,
+    end_time: Option<f64>,
+    title: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Extract {
+    id: Option<String>,
+    title: Option<String>,
+    ext: Option<String>,
+    filesize: Option<u64>,
+    filesize_approx: Option<u64>,
+    url: Option<String>,
+    protocol: Option<String>,
+    http_headers: Option<HashMap<String, String>>,
+    requested_formats: Option<Vec<FormatInfo>>,
+    uploader: Option<String>,
+    channel: Option<String>,
+    duration: Option<f64>,
+    duration_string: Option<String>,
+    thumbnail: Option<String>,
+    extractor_key: Option<String>,
+    is_live: Option<bool>,
+    was_live: Option<bool>,
+    // Deliberately omit `automatic_captions` so only real manual subtitles are kept.
+    subtitles: Option<HashMap<String, Vec<SubtitleEntry>>>,
+    chapters: Option<Vec<ChapterEntry>>,
+    formats: Option<Vec<FormatInfo>>,
+}
+
+#[derive(Clone)]
+pub struct PreExtracted {
+    pub id: Option<String>,
+    pub title: String,
+    pub ext: String,
+    pub tracks: Vec<FormatInfo>,
+    pub single: Option<FormatInfo>,
+    pub raw_json: Vec<u8>,
+}
+
+#[derive(Clone)]
+pub struct VideoQualityEntry {
+    pub label: String,
+    pub detail: String,
+    pub size: String,
+    pub proto: String,
+    pub ext: String,
+    pub format_expr: String,
+    pub pre_extract: Option<Arc<PreExtracted>>,
+}
+
+#[derive(Clone)]
+pub struct VideoSubtitleEntry {
+    pub lang: String,
+    pub name: String,
+    pub exts: String,
+    pub srt_url: Option<String>,
+    pub vtt_url: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct VideoChapterEntry {
+    pub time: String,
+    pub title: String,
+}
+
+pub struct VideoInspection {
+    pub url: String,
+    pub title: String,
+    pub extractor: String,
+    pub duration: String,
+    pub artist: Option<String>,
+    pub thumbnail_url: Option<String>,
+    pub playlist_note: String,
+    pub live_badge: String,
+    pub qualities: Vec<VideoQualityEntry>,
+    pub subtitles: Vec<VideoSubtitleEntry>,
+    pub chapters: Vec<VideoChapterEntry>,
+    pub chapters_raw: Vec<(f64, f64, String)>,
+    /// Cookie source that succeeded during inspection (e.g. `chrome` or `file:/path`), if any.
+    pub resolved_cookies: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct ThumbData {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub encoded: Vec<u8>,
+    pub mime: &'static str,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SubtitleDownload {
+    pub lang: String,
+    pub ext: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct VideoPrefs {
+    #[serde(default)]
+    pub subtitles: Vec<SubtitleDownload>,
+    #[serde(default)]
+    pub embed_subtitles: bool,
+    #[serde(default)]
+    pub embed_thumbnail: bool,
+    #[serde(default)]
+    pub thumbnail_url: Option<String>,
+    #[serde(default)]
+    pub embed_chapters: bool,
+    #[serde(default)]
+    pub chapters: Vec<(f64, f64, String)>,
+    #[serde(default)]
+    pub embed_metadata: Option<(String, Option<String>)>,
+    /// Effective cookie source (`""` = none, `chrome` / `firefox` / `file:<path>`).
+    #[serde(default)]
+    pub cookies: Option<String>,
+}
+
+#[derive(Clone, Default)]
+pub struct VideoDownloadOpts {
+    pub quality: Quality,
+    pub format_expr: Option<String>,
+    pub pre_extract: Option<Arc<PreExtracted>>,
+    pub thumbnail: Option<Arc<ThumbData>>,
+    pub prefs: VideoPrefs,
+}
+
+impl Default for Quality {
+    fn default() -> Self {
+        Self::Best
+    }
+}
+
+fn short_codec(raw: Option<&str>) -> &'static str {
+    let c = raw.unwrap_or("").to_ascii_lowercase();
+    if c.starts_with("avc") || c.starts_with("h264") {
+        "H.264"
+    } else if c.starts_with("vp09") || c.starts_with("vp9") {
+        "VP9"
+    } else if c.starts_with("av01") {
+        "AV1"
+    } else if c.starts_with("hev") || c.starts_with("hvc") {
+        "HEVC"
+    } else if c.contains("opus") {
+        "Opus"
+    } else if c.starts_with("mp4a") || c.contains("aac") {
+        "AAC"
+    } else if c.contains("vorbis") {
+        "Vorbis"
+    } else {
+        ""
+    }
+}
+
+fn is_mp4_codec(raw: Option<&str>) -> bool {
+    let c = raw.unwrap_or("").to_ascii_lowercase();
+    c.starts_with("avc") || c.starts_with("h264") || c.starts_with("av01") || c.starts_with("hev") || c.starts_with("hvc") || c.starts_with("mp4a")
+}
+
+fn is_webm_codec(raw: Option<&str>) -> bool {
+    let c = raw.unwrap_or("").to_ascii_lowercase();
+    c.starts_with("vp") || c.starts_with("av01") || c.contains("opus") || c.contains("vorbis")
+}
+
+fn choose_mux_ext(v: &FormatInfo, a: &FormatInfo) -> String {
+    if is_mp4_codec(v.vcodec.as_deref()) && is_mp4_codec(a.acodec.as_deref()) {
+        "mp4".into()
+    } else if is_webm_codec(v.vcodec.as_deref()) && is_webm_codec(a.acodec.as_deref()) {
+        "webm".into()
+    } else {
+        "mkv".into()
+    }
+}
+
+fn fmt_duration_secs(secs: f64) -> String {
+    let total = secs.max(0.0).round() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+}
+
+fn proto_badge(formats: &[&FormatInfo]) -> String {
+    if formats.iter().any(|f| matches!(f.protocol.as_deref(), Some("m3u8" | "m3u8_native"))) {
+        "SDM HLS".into()
+    } else if formats.iter().all(|f| f.is_http_or_hls()) {
+        "SDM".into()
+    } else {
+        "yt-dlp".into()
+    }
+}
+
+fn format_size_label(formats: &[&FormatInfo]) -> String {
+    let hints: Vec<Option<(u64, bool)>> = formats.iter().map(|f| f.size_hint()).collect();
+    if hints.iter().all(Option::is_some) {
+        let sum: u64 = hints.iter().flatten().map(|(s, _)| *s).sum();
+        let approx = hints.iter().flatten().any(|(_, a)| *a);
+        return if approx { format!("~{}", crate::format::fmt_size(sum)) } else { crate::format::fmt_size(sum) };
+    }
+    let tbr_sum: f64 = formats.iter().filter_map(|f| f.tbr).sum();
+    if tbr_sum > 0.0 {
+        format!("~{} kbps", tbr_sum.round() as u64)
+    } else {
+        "Size unknown".into()
+    }
+}
+
+fn pick_best_audio<'a>(audios: &[&'a FormatInfo], want_mp4: bool) -> Option<&'a FormatInfo> {
+    audios
+        .iter()
+        .copied()
+        .max_by(|a, b| {
+            let score = |f: &FormatInfo| {
+                let compat = usize::from(!want_mp4 || f.ext.as_deref() == Some("m4a") || is_mp4_codec(f.acodec.as_deref()));
+                let br = f.abr.or(f.tbr).unwrap_or(0.0);
+                (compat, br.round() as u64, f.filesize.unwrap_or(0))
+            };
+            score(a).cmp(&score(b))
+        })
+}
+
+fn build_qualities(url: &str, extract: &Extract, raw_json: &[u8]) -> Vec<VideoQualityEntry> {
+    let title = extract.title.clone().unwrap_or_else(|| engine::name_from_url(url));
+    let raw_arc = Arc::new(raw_json.to_vec());
+    let formats = extract.formats.as_deref().unwrap_or(&[]);
+
+    let audios: Vec<&FormatInfo> = formats
+        .iter()
+        .filter(|f| f.has_audio() && !f.has_video() && f.format_id.is_some() && f.is_http_or_hls())
+        .collect();
+
+    let mut videos: Vec<&FormatInfo> = formats
+        .iter()
+        .filter(|f| {
+            f.format_id.is_some()
+                && f.protocol.as_deref() != Some("mhtml")
+                && f.url.as_deref().is_some_and(|u| u.starts_with("http://") || u.starts_with("https://"))
+                && (f.has_video() || f.height.is_some())
+        })
+        .collect();
+
+    // Sort highest resolution -> premium note -> bitrate -> exact filesize.
+    videos.sort_by(|a, b| {
+        let key = |f: &FormatInfo| {
+            let h = f.height.unwrap_or(0);
+            let prem = usize::from(f.format_note.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("premium")));
+            let br = f.tbr.unwrap_or(0.0).round() as u64;
+            let sz = f.filesize.unwrap_or(0);
+            (h, prem, br, sz)
+        };
+        key(b).cmp(&key(a))
+    });
+
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for v in videos {
+        let v_id = v.format_id.as_deref().unwrap();
+        let h = v.height.unwrap_or(0);
+        let fps = v.fps.map(|f| f.round() as u32).unwrap_or(0);
+        let vcodec = short_codec(v.vcodec.as_deref());
+        let is_hls = matches!(v.protocol.as_deref(), Some("m3u8" | "m3u8_native"));
+        let prem = v.format_note.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("premium"));
+        let muxed = v.has_audio();
+
+        if !seen.insert((h, fps, vcodec, is_hls, prem, muxed)) {
+            continue;
+        }
+
+        let want_mp4_audio = v.ext.as_deref() == Some("mp4") && is_mp4_codec(v.vcodec.as_deref()) && !is_hls;
+        let pair_audio = (!muxed).then(|| pick_best_audio(&audios, want_mp4_audio)).flatten();
+
+        let res_tag = if h > 0 { format!("{h}p") } else { v.format_note.clone().unwrap_or_else(|| "Video".into()) };
+        let mut label_parts = vec![res_tag];
+        if prem {
+            label_parts.push("Premium".into());
+        } else if !vcodec.is_empty() {
+            label_parts.push(vcodec.into());
+        }
+        let label = label_parts.join(" · ");
+
+        let mut detail_parts = Vec::new();
+        if let (Some(w), Some(hh)) = (v.width, v.height) {
+            detail_parts.push(format!("{w}×{hh}"));
+        }
+        if fps > 0 {
+            detail_parts.push(format!("{fps}fps"));
+        }
+
+        let (format_expr, size, proto, pre_ext, pre_extract) = if let Some(a) = pair_audio {
+            let a_id = a.format_id.as_deref().unwrap();
+            let a_codec = short_codec(a.acodec.as_deref());
+            let ext = choose_mux_ext(v, a);
+            if !a_codec.is_empty() {
+                detail_parts.push(format!("{} + {a_codec}", ext.to_ascii_uppercase()));
+            } else {
+                detail_parts.push(ext.to_ascii_uppercase());
+            }
+            let pre = PreExtracted {
+                id: extract.id.clone(),
+                title: title.clone(),
+                ext: ext.clone(),
+                tracks: vec![(*v).clone(), (*a).clone()],
+                single: None,
+                raw_json: (*raw_arc).clone(),
+            };
+            (format!("{v_id}+{a_id}"), format_size_label(&[v, a]), proto_badge(&[v, a]), ext, Some(Arc::new(pre)))
+        } else {
+            let ext = v.ext.clone().unwrap_or_else(|| "mp4".into());
+            detail_parts.push(ext.to_ascii_uppercase());
+            if muxed {
+                detail_parts.push("Single stream".into());
+            }
+            let pre = PreExtracted {
+                id: extract.id.clone(),
+                title: title.clone(),
+                ext: ext.clone(),
+                tracks: Vec::new(),
+                single: Some((*v).clone()),
+                raw_json: (*raw_arc).clone(),
+            };
+            (v_id.to_string(), format_size_label(&[v]), proto_badge(&[v]), ext, Some(Arc::new(pre)))
+        };
+
+        out.push(VideoQualityEntry {
+            label,
+            detail: detail_parts.join(" · "),
+            size,
+            proto,
+            ext: pre_ext,
+            format_expr,
+            pre_extract,
+        });
+    }
+
+    // Audio-only options (e.g. best Opus and best M4A when available).
+    let mut audio_seen = std::collections::HashSet::new();
+    let mut sorted_audios = audios;
+    sorted_audios.sort_by(|a, b| {
+        let br = |f: &FormatInfo| (f.abr.or(f.tbr).unwrap_or(0.0).round() as u64, f.filesize.unwrap_or(0));
+        br(b).cmp(&br(a))
+    });
+    for a in sorted_audios {
+        let Some(a_id) = a.format_id.as_deref() else { continue };
+        let codec = short_codec(a.acodec.as_deref());
+        let ext = a.ext.as_deref().unwrap_or("m4a");
+        if !audio_seen.insert((codec, ext)) {
+            continue;
+        }
+        let title_tag = if codec.is_empty() { ext.to_ascii_uppercase() } else { codec.to_string() };
+        let br_text = a.abr.or(a.tbr).map(|b| format!("{} kbps · ", b.round() as u64)).unwrap_or_default();
+        let pre = PreExtracted {
+            id: extract.id.clone(),
+            title: title.clone(),
+            ext: ext.to_string(),
+            tracks: Vec::new(),
+            single: Some((*a).clone()),
+            raw_json: (*raw_arc).clone(),
+        };
+        out.push(VideoQualityEntry {
+            label: format!("Audio only · {title_tag}"),
+            detail: format!("{br_text}{}", ext.to_ascii_uppercase()),
+            size: format_size_label(&[a]),
+            proto: proto_badge(&[a]),
+            ext: ext.to_string(),
+            format_expr: a_id.to_string(),
+            pre_extract: Some(Arc::new(pre)),
+        });
+    }
+
+    if out.is_empty() {
+        let single_fmt = FormatInfo {
+            format_id: None,
+            url: extract.url.clone(),
+            ext: extract.ext.clone(),
+            protocol: extract.protocol.clone(),
+            filesize: extract.filesize,
+            filesize_approx: extract.filesize_approx,
+            vcodec: None,
+            acodec: None,
+            width: None,
+            height: None,
+            fps: None,
+            tbr: None,
+            abr: None,
+            format_note: None,
+            http_headers: extract.http_headers.clone(),
+        };
+        let ext = extract.ext.clone().unwrap_or_else(|| "mp4".into());
+        out.push(VideoQualityEntry {
+            label: "Best available".into(),
+            detail: ext.to_ascii_uppercase(),
+            size: format_size_label(&[&single_fmt]),
+            proto: proto_badge(&[&single_fmt]),
+            ext: ext.clone(),
+            format_expr: Quality::Best.format_expr().into(),
+            pre_extract: single_fmt.is_http_or_hls().then(|| {
+                Arc::new(PreExtracted {
+                    id: extract.id.clone(),
+                    title,
+                    ext,
+                    tracks: Vec::new(),
+                    single: Some(single_fmt),
+                    raw_json: (*raw_arc).clone(),
+                })
+            }),
+        });
+    }
+    out
+}
+
+fn build_subtitles(extract: &Extract) -> Vec<VideoSubtitleEntry> {
+    let Some(map) = &extract.subtitles else { return Vec::new() };
+    let mut out = Vec::new();
+    for (lang, entries) in map {
+        if lang.eq_ignore_ascii_case("live_chat") {
+            continue;
+        }
+        let srt_url = entries.iter().find(|e| e.ext.as_deref() == Some("srt")).and_then(|e| e.url.clone());
+        let vtt_url = entries.iter().find(|e| e.ext.as_deref() == Some("vtt")).and_then(|e| e.url.clone());
+        if srt_url.is_none() && vtt_url.is_none() {
+            continue;
+        }
+        let name = entries.iter().find_map(|e| e.name.as_deref()).filter(|n| !n.is_empty()).unwrap_or(lang).to_string();
+        let exts = match (srt_url.is_some(), vtt_url.is_some()) {
+            (true, true) => "SRT / VTT",
+            (true, false) => "SRT",
+            (false, true) => "VTT",
+            (false, false) => unreachable!(),
+        }
+        .to_string();
+        out.push(VideoSubtitleEntry { lang: lang.clone(), name, exts, srt_url, vtt_url });
+    }
+    out.sort_by(|a, b| {
+        let rank = |l: &str| if l == "en" { 0 } else if l.starts_with("en-") || l.starts_with("en_") { 1 } else { 2 };
+        (rank(&a.lang), a.name.to_ascii_lowercase(), a.lang.clone()).cmp(&(rank(&b.lang), b.name.to_ascii_lowercase(), b.lang.clone()))
+    });
+    out
+}
+
+fn build_chapters(extract: &Extract) -> (Vec<VideoChapterEntry>, Vec<(f64, f64, String)>) {
+    let entries = extract.chapters.as_deref().unwrap_or(&[]);
+    let total_dur = extract.duration.unwrap_or(0.0);
+    let mut ui_list = Vec::new();
+    let mut raw_list = Vec::new();
+    let valid: Vec<&ChapterEntry> = entries
+        .iter()
+        .filter(|c| c.title.as_deref().is_some_and(|t| !t.trim().is_empty()))
+        .collect();
+    for (idx, c) in valid.iter().enumerate() {
+        let title = c.title.as_deref().unwrap().trim().to_string();
+        let start = c.start_time.unwrap_or(0.0).max(0.0);
+        let next_start = valid.get(idx + 1).and_then(|n| n.start_time).unwrap_or(total_dur);
+        let end = c.end_time.unwrap_or(next_start).max(start + 0.1);
+        ui_list.push(VideoChapterEntry { time: fmt_duration_secs(start), title: title.clone() });
+        raw_list.push((start, end, title));
+    }
+    (ui_list, raw_list)
+}
+
+pub fn parse_inspection(url: &str, raw_json: &[u8]) -> engine::Result<VideoInspection> {
+    let extract: Extract = serde_json::from_slice(raw_json)
+        .map_err(|e| Error::External(format!("invalid yt-dlp metadata: {e}")))?;
+    let title = extract.title.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| engine::name_from_url(url));
+    let artist = extract.channel.clone().or_else(|| extract.uploader.clone()).filter(|s| !s.trim().is_empty());
+    let extractor = extract.extractor_key.clone().unwrap_or_default();
+    let is_live = extract.is_live == Some(true);
+    let was_live = extract.was_live == Some(true);
+    let live_badge = if is_live {
+        "Live stream".into()
+    } else if was_live {
+        "Recorded stream".into()
+    } else {
+        String::new()
+    };
+    let duration = extract
+        .duration_string
+        .clone()
+        .or_else(|| extract.duration.map(fmt_duration_secs))
+        .unwrap_or_else(|| if is_live { "LIVE".into() } else { String::new() });
+    let playlist_note = if url.contains("list=") || url.contains("/playlist") {
+        "Playlist URL — single video (--no-playlist)".into()
+    } else {
+        String::new()
+    };
+
+    let qualities = build_qualities(url, &extract, raw_json);
+    let subtitles = build_subtitles(&extract);
+    let (chapters, chapters_raw) = build_chapters(&extract);
+
+    Ok(VideoInspection {
+        url: url.to_string(),
+        title,
+        extractor,
+        duration,
+        artist,
+        thumbnail_url: extract.thumbnail,
+        playlist_note,
+        live_badge,
+        qualities,
+        subtitles,
+        chapters,
+        chapters_raw,
+        resolved_cookies: None,
+    })
+}
+
+pub fn is_auth_required_error(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    low.contains("sign in to confirm")
+        || low.contains("verify you're signed in")
+        || low.contains("not a bot")
+        || low.contains("--cookies-from-browser")
+        || low.contains("--cookies")
+        || low.contains("members-only")
+        || low.contains("private video")
+        || low.contains("login required")
+}
+
+fn stale_ytdlp_signal(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    low.contains("n challenge solving failed")
+        || low.contains("only images are available")
+        || low.contains("requested format is not available")
+        || low.contains("supported javascript runtime")
+}
+
+fn extract_has_playable_media(e: &Extract) -> bool {
+    if e.url.is_some() {
+        return true;
+    }
+    if e.requested_formats.as_deref().is_some_and(|fs| fs.iter().any(FormatInfo::is_http_or_hls)) {
+        return true;
+    }
+    e.formats.as_deref().is_some_and(|fs| {
+        fs.iter().any(|f| {
+            f.format_id.is_some()
+                && f.protocol.as_deref() != Some("mhtml")
+                && f.url.as_deref().is_some_and(|u| u.starts_with("http://") || u.starts_with("https://"))
+                && (f.has_video() || f.has_audio() || f.height.is_some())
+        })
+    })
+}
+
+pub fn format_ytdlp_error(raw: &str) -> String {
+    let clean = raw.trim().strip_prefix("ERROR:").unwrap_or(raw).trim();
+    if is_auth_required_error(clean) {
+        return "YouTube / this site asked to verify you're signed in. Pick a browser you're signed into below (or choose a cookies.txt file) and retry.".into();
+    }
+    clean.to_string()
+}
+
+/// Inspect full video metadata (`yt-dlp -J`) without starting a download yet.
+/// When `cookies` is empty and the site requests browser authentication on Linux,
+/// automatically retries with detected installed browsers before surfacing an error.
+pub async fn inspect(
+    client: &Client,
+    url: &str,
+    cookies: &str,
+    headers: &[(String, String)],
+    cancel: &CancellationToken,
+) -> engine::Result<Option<VideoInspection>> {
+    let phase = AtomicU8::new(phase::EXTRACTING);
+    let (mut ytdlp, _) = match ensure_tools(false, &phase, cancel).await {
+        Ok(t) => t,
+        Err(Error::External(m)) if m == "Paused" && cancel.is_cancelled() => return Ok(None),
+        Err(e) => return Err(e),
+    };
+
+    let mut used_cookies = cookies.trim().to_string();
+    let res = run_ytdlp_json(client, &mut ytdlp, url, None, headers, &used_cookies, cancel).await;
+    let raw = match res {
+        Ok(Some((_extract, raw))) => raw,
+        Ok(None) => return Ok(None),
+        Err(Error::External(msg)) if used_cookies.is_empty() && cfg!(target_os = "linux") && is_auth_required_error(&msg) => {
+            let mut found = None;
+            for (_name, key) in crate::install::cookie_browsers() {
+                if cancel.is_cancelled() {
+                    return Ok(None);
+                }
+                if let Ok(Some((_e, raw_b))) = run_ytdlp_json(client, &mut ytdlp, url, None, headers, key, cancel).await {
+                    used_cookies = key.to_string();
+                    found = Some(raw_b);
+                    break;
+                }
+            }
+            match found {
+                Some(r) => r,
+                None => return Err(Error::External(msg)),
+            }
+        }
+        Err(e) => return Err(e),
+    };
+
+    let mut info = parse_inspection(url, &raw)?;
+    if !used_cookies.is_empty() {
+        info.resolved_cookies = Some(used_cookies);
+    }
+    Ok(Some(info))
+}
+
+/// Fetch and decode a thumbnail URL into UI pixels plus container-ready JPEG/PNG bytes.
+pub async fn fetch_thumbnail(client: &Client, url: &str) -> Option<ThumbData> {
+    let resp = tokio::time::timeout(Duration::from_secs(10), client.get(url).send()).await.ok()?.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = tokio::time::timeout(Duration::from_secs(10), resp.bytes()).await.ok()?.ok()?;
+    if bytes.len() > 8 * 1024 * 1024 {
+        return None;
+    }
+    tokio::task::spawn_blocking(move || {
+        let img = image::load_from_memory(&bytes).ok()?;
+        let is_jpeg = bytes.starts_with(&[0xFF, 0xD8, 0xFF]);
+        let is_png = bytes.starts_with(b"\x89PNG\r\n\x1a\n");
+        let (encoded, mime) = if is_jpeg {
+            (bytes.to_vec(), "image/jpeg")
+        } else if is_png {
+            (bytes.to_vec(), "image/png")
+        } else {
+            let mut png_bytes = Vec::new();
+            img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png).ok()?;
+            (png_bytes, "image/png")
+        };
+        let resized = if img.width() > 384 || img.height() > 216 {
+            img.thumbnail(384, 216)
+        } else {
+            img
+        };
+        let rgba = resized.to_rgba8();
+        Some(ThumbData { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw(), encoded, mime })
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn save_subtitles_beside(
+    final_video: &Path,
+    downloaded_subs: &[(String, String, Vec<u8>)],
+) {
+    let Some(parent) = final_video.parent() else { return };
+    let stem = final_video.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
+    for (lang, ext, bytes) in downloaded_subs {
+        let lang = engine::sanitize(lang);
+        let ext = engine::sanitize(ext);
+        if !lang.is_empty() && !ext.is_empty() {
+            let _ = std::fs::write(parent.join(format!("{stem}.{lang}.{ext}")), bytes);
+        }
+    }
+}
+
+async fn fetch_subtitles_parallel(
+    client: &Client,
+    headers: &[(String, String)],
+    subs: &[SubtitleDownload],
+    cancel: &CancellationToken,
+) -> Vec<(String, String, Vec<u8>)> {
+    if subs.is_empty() {
+        return Vec::new();
+    }
+    let hmap = format_headers(headers, None);
+    let mut set = JoinSet::new();
+    for (idx, sub) in subs.iter().enumerate() {
+        let c = client.clone();
+        let h = hmap.clone();
+        let s = sub.clone();
+        set.spawn(async move {
+            let r = tokio::time::timeout(Duration::from_secs(10), c.get(&s.url).headers(h).send()).await.ok()?.ok()?;
+            if !r.status().is_success() {
+                return None;
+            }
+            let bytes = tokio::time::timeout(Duration::from_secs(10), r.bytes()).await.ok()?.ok()?;
+            Some((idx, s.lang, s.ext, bytes.to_vec()))
+        });
+    }
+    let mut out = Vec::new();
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                set.shutdown().await;
+                return Vec::new();
+            }
+            res = set.join_next() => match res {
+                Some(Ok(Some((idx, lang, ext, bytes)))) => out.push((idx, lang, ext, bytes)),
+                Some(_) => {}
+                None => break,
+            }
+        }
+    }
+    out.sort_by_key(|(idx, _, _, _)| *idx);
+    out.into_iter().map(|(_, lang, ext, bytes)| (lang, ext, bytes)).collect()
+}
+
+struct TempFileGuard(PathBuf);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn filtered_cli_headers(headers: &[(String, String)]) -> Vec<(&str, &str)> {
+    headers
+        .iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("cookie") && !k.eq_ignore_ascii_case("user-agent"))
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect()
+}
+
+fn temp_netscape_cookies(url: &str, headers: &[(String, String)]) -> Option<TempFileGuard> {
+    let cookie_val = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+        .map(|(_, v)| v.trim())
+        .filter(|v| !v.is_empty())?;
+    let parsed = engine::Url::parse(url).ok()?;
+    let host = parsed.host_str()?;
+    let secure = if parsed.scheme().eq_ignore_ascii_case("https") { "TRUE" } else { "FALSE" };
+    let mut text = String::from("# Netscape HTTP Cookie File\n");
+    for part in cookie_val.split(';') {
+        let Some((name, val)) = part.trim().split_once('=') else { continue };
+        let (name, val) = (name.trim(), val.trim());
+        if name.is_empty() {
+            continue;
+        }
+        text.push_str(&format!(".{host}\tTRUE\t/\t{secure}\t0\t{name}\t{val}\n"));
+    }
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Relaxed);
+    let path = std::env::temp_dir().join(format!("sdm-cookies-{}-{seq}.txt", std::process::id()));
+    crate::store::write_atomic(&path, text.as_bytes(), true).ok()?;
+    Some(TempFileGuard(path))
+}
+
+fn apply_ytdlp_common(cmd: &mut Command, url: &str, headers: &[(String, String)], cookies: &str) -> Option<TempFileGuard> {
+    set_process_group(cmd);
+    if let Some(js) = detect_js_runtime() {
+        cmd.args(["--js-runtimes", &js]);
+    }
+    let mut cookie_guard = None;
+    let c = cookies.trim();
+    if let Some(file_path) = c.strip_prefix("file:") {
+        let trimmed = file_path.trim();
+        if !trimmed.is_empty() {
+            cmd.args(["--cookies", trimmed]);
+        }
+    } else if !c.is_empty() {
+        cmd.args(["--cookies-from-browser", c]);
+    } else if let Some(guard) = temp_netscape_cookies(url, headers) {
+        cmd.arg("--cookies").arg(&guard.0);
+        cookie_guard = Some(guard);
+    }
+    for (k, v) in filtered_cli_headers(headers) {
+        cmd.args(["--add-header", &format!("{k}: {v}")]);
+    }
+    cookie_guard
+}
+
+fn set_process_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    cmd.process_group(0);
+    #[cfg(not(unix))]
+    let _ = cmd;
+}
+
+struct ProcessGroupGuard(Option<u32>);
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.0.take() {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", &format!("-{pid}")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+async fn run_ytdlp_json_once(
+    ytdlp: &Path,
+    url: &str,
+    format_expr: Option<&str>,
+    headers: &[(String, String)],
+    cookies: &str,
+    cancel: &CancellationToken,
+) -> std::result::Result<Option<(Extract, Vec<u8>, String)>, String> {
+    let mut cmd = Command::new(ytdlp);
+    cmd.args(["--dump-single-json", "--no-playlist", "--no-progress"]);
+    if let Some(fmt) = format_expr {
+        cmd.args(["-f", fmt]);
+    }
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    let _cookie_guard = apply_ytdlp_common(&mut cmd, url, headers, cookies);
+    cmd.arg(url);
+
+    let child = cmd.spawn().map_err(|e| format!("failed to run yt-dlp: {e}"))?;
+    let mut group_guard = ProcessGroupGuard(child.id());
+    let out = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Ok(None),
+        res = child.wait_with_output() => {
+            group_guard.0 = None;
+            res.map_err(|e| format!("yt-dlp failed: {e}"))?
+        }
+    };
+    let stderr_str = String::from_utf8_lossy(&out.stderr).into_owned();
+    if !out.status.success() {
+        let line = stderr_str.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("yt-dlp failed").trim();
+        return Err(format!("{line}\n{stderr_str}"));
+    }
+    let parsed: Extract = serde_json::from_slice(&out.stdout).map_err(|e| format!("invalid yt-dlp metadata: {e}"))?;
+    Ok(Some((parsed, out.stdout, stderr_str)))
+}
+
+async fn run_ytdlp_json(
+    client: &Client,
+    ytdlp: &mut PathBuf,
+    url: &str,
+    format_expr: Option<&str>,
+    headers: &[(String, String)],
+    cookies: &str,
+    cancel: &CancellationToken,
+) -> engine::Result<Option<(Extract, Vec<u8>)>> {
+    let can_upgrade = !ytdlp.starts_with(managed_tools_dir());
+    match run_ytdlp_json_once(ytdlp, url, format_expr, headers, cookies, cancel).await {
+        Ok(Some((parsed, raw, stderr_str))) => {
+            if can_upgrade && !extract_has_playable_media(&parsed) && stale_ytdlp_signal(&stderr_str)
+                && let Ok(new_bin) = upgrade_ytdlp(client, cancel).await
+            {
+                *ytdlp = new_bin;
+                if let Some((p2, r2, _)) = run_ytdlp_json_once(ytdlp, url, format_expr, headers, cookies, cancel)
+                    .await
+                    .map_err(|e| Error::External(format_ytdlp_error(e.lines().next().unwrap_or(&e))))?
+                {
+                    return Ok(Some((p2, r2)));
+                }
+                return Ok(None);
+            }
+            Ok(Some((parsed, raw)))
+        }
+        Ok(None) => Ok(None),
+        Err(raw_err) => {
+            if can_upgrade && stale_ytdlp_signal(&raw_err)
+                && let Ok(new_bin) = upgrade_ytdlp(client, cancel).await
+            {
+                *ytdlp = new_bin;
+                return match run_ytdlp_json_once(ytdlp, url, format_expr, headers, cookies, cancel).await {
+                    Ok(Some((p2, r2, _))) => Ok(Some((p2, r2))),
+                    Ok(None) => Ok(None),
+                    Err(e2) => Err(Error::External(format_ytdlp_error(e2.lines().next().unwrap_or(&e2)))),
+                };
+            }
+            let first = raw_err.lines().next().unwrap_or(&raw_err);
+            Err(Error::External(format_ytdlp_error(first)))
+        }
+    }
+}
+
+async fn extract_json(
+    client: &Client,
+    ytdlp: &mut PathBuf,
+    url: &str,
+    format_expr: &str,
+    headers: &[(String, String)],
+    cookies: &str,
+    cancel: &CancellationToken,
+) -> engine::Result<Option<(Extract, Vec<u8>)>> {
+    run_ytdlp_json(client, ytdlp, url, Some(format_expr), headers, cookies, cancel).await
+}
+
+fn with_suffix(p: &Path, suffix: &str) -> PathBuf {
+    let mut s = p.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+/// Pick and atomically reserve a free destination path in `dir` via a `.sdm-lock`
+/// marker so two concurrent downloads with the same title never collide.
+fn reserve_unique_dest(dir: &Path, title: &str, ext: &str) -> std::io::Result<PathBuf> {
+    let raw = engine::sanitize(title);
+    let stem = if raw.is_empty() { "video" } else { raw.as_str() };
+    let ext = ext.trim().trim_start_matches('.');
+    for n in 0u32.. {
+        let name = match (n, ext.is_empty()) {
+            (0, true) => stem.to_string(),
+            (0, false) => format!("{stem}.{ext}"),
+            (_, true) => format!("{stem} ({n})"),
+            (_, false) => format!("{stem} ({n}).{ext}"),
+        };
+        let p = dir.join(&name);
+        if p.exists() || with_suffix(&p, ".part").exists() || with_suffix(&p, ".part.json").exists() {
+            continue;
+        }
+        match File::create_new(with_suffix(&p, ".sdm-lock")) {
+            Ok(_) => return Ok(p),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("some name is free")
+}
+
+fn format_headers(extra: &[(String, String)], fmt_hdrs: Option<&HashMap<String, String>>) -> engine::HeaderMap {
+    let mut pairs: Vec<(String, String)> = fmt_hdrs
+        .into_iter()
+        .flat_map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())))
+        .collect();
+    for (k, v) in filtered_cli_headers(extra) {
+        if !pairs.iter().any(|(ek, _)| ek.eq_ignore_ascii_case(k)) {
+            pairs.push((k.to_string(), v.to_string()));
+        }
+    }
+    engine::header_map(pairs)
+}
+
+/// Remove any unfinished video/audio/mux leftovers associated with `dest`.
+pub fn cleanup(dest: &Path) {
+    engine::discard(dest);
+    let _ = std::fs::remove_file(with_suffix(dest, ".sdm-lock"));
+    let Some(parent) = dest.parent() else { return };
+    let Some(name) = dest.file_name().and_then(|s| s.to_str()) else { return };
+    let prefix = format!("{name}.sdm-");
+    let ytdl_prefix = format!("{name}.");
+    if let Ok(entries) = std::fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let s = fname.to_string_lossy();
+            if s.starts_with(&prefix)
+                || (s.starts_with(&ytdl_prefix)
+                    && (s.ends_with(".part")
+                        || s.ends_with(".ytdl")
+                        || s.ends_with(".hls.json")
+                        || s.ends_with(".hls.json.tmp")
+                        || s.ends_with(".hls.pending")
+                        || s.ends_with(".hls.pending.tmp")))
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+fn escape_ffmeta(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' | '=' | ';' | '#' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '\n' => out.push_str("\\\n"),
+            '\r' => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn format_ffmetadata(chapters: &[(f64, f64, String)], meta: Option<&(String, Option<String>)>) -> String {
+    let mut out = String::from(";FFMETADATA1\n");
+    if let Some((title, artist)) = meta {
+        if !title.trim().is_empty() {
+            out.push_str("title=");
+            out.push_str(&escape_ffmeta(title.trim()));
+            out.push('\n');
+        }
+        if let Some(a) = artist.as_deref().filter(|s| !s.trim().is_empty()) {
+            out.push_str("artist=");
+            out.push_str(&escape_ffmeta(a.trim()));
+            out.push('\n');
+        }
+    }
+    for (start, end, title) in chapters {
+        let s_ms = (*start * 1000.0).max(0.0).round() as u64;
+        let e_ms = (*end * 1000.0).max(s_ms as f64 + 100.0).round() as u64;
+        out.push_str("[CHAPTER]\nTIMEBASE=1/1000\nSTART=");
+        out.push_str(&s_ms.to_string());
+        out.push_str("\nEND=");
+        out.push_str(&e_ms.to_string());
+        out.push_str("\ntitle=");
+        out.push_str(&escape_ffmeta(title));
+        out.push('\n');
+    }
+    out
+}
+
+enum MuxInputs<'a> {
+    Two { video: &'a Path, audio: &'a Path },
+    One { media: &'a Path },
+}
+
+async fn mux_and_embed(
+    ffmpeg: &Path,
+    inputs: MuxInputs<'_>,
+    dest: &Path,
+    ext: &str,
+    sub_files: &[(String, String, Vec<u8>)],
+    thumb: Option<(&[u8], &'static str)>,
+    chapters: &[(f64, f64, String)],
+    metadata: Option<&(String, Option<String>)>,
+    has_video: bool,
+    cancel: &CancellationToken,
+) -> engine::Result<Option<PathBuf>> {
+    let mux_tmp = with_suffix(dest, &format!(".sdm-mux.{ext}"));
+    let mut guards = Vec::new();
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-y", "-v", "error"]);
+
+    let mut next_input = match inputs {
+        MuxInputs::Two { video, audio } => {
+            cmd.arg("-i").arg(video).arg("-i").arg(audio);
+            2
+        }
+        MuxInputs::One { media } => {
+            cmd.arg("-i").arg(media);
+            1
+        }
+    };
+
+    let mut thumb_input_idx = None;
+    let mut thumb_attach_path = None;
+    if let Some((t_bytes, mime)) = thumb {
+        let t_ext = if mime == "image/png" { "png" } else { "jpg" };
+        let t_path = with_suffix(dest, &format!(".sdm-thumb.{t_ext}"));
+        if std::fs::write(&t_path, t_bytes).is_ok() {
+            guards.push(TempFileGuard(t_path.clone()));
+            if ext == "mkv" || ext == "mka" {
+                thumb_attach_path = Some((t_path, mime));
+            } else {
+                cmd.arg("-i").arg(&t_path);
+                thumb_input_idx = Some(next_input);
+                next_input += 1;
+            }
+        }
+    }
+
+    let mut sub_inputs = Vec::new();
+    for (idx, (lang, s_ext, bytes)) in sub_files.iter().enumerate() {
+        let s_path = with_suffix(dest, &format!(".sdm-sub{idx}.{s_ext}"));
+        if std::fs::write(&s_path, bytes).is_ok() {
+            guards.push(TempFileGuard(s_path.clone()));
+            cmd.arg("-i").arg(&s_path);
+            sub_inputs.push((next_input, lang.clone()));
+            next_input += 1;
+        }
+    }
+
+    let mut meta_input_idx = None;
+    if !chapters.is_empty() || metadata.is_some() {
+        let m_path = with_suffix(dest, ".sdm-ffmeta.txt");
+        if std::fs::write(&m_path, format_ffmetadata(chapters, metadata)).is_ok() {
+            guards.push(TempFileGuard(m_path.clone()));
+            cmd.args(["-f", "ffmetadata", "-i"]).arg(&m_path);
+            meta_input_idx = Some(next_input);
+        }
+    }
+
+    match inputs {
+        MuxInputs::Two { .. } => {
+            cmd.args(["-map", "0:v:0", "-map", "1:a:0"]);
+        }
+        MuxInputs::One { .. } => {
+            cmd.args(["-map", "0:v?", "-map", "0:a?"]);
+        }
+    }
+    if let Some(ti) = thumb_input_idx {
+        cmd.args(["-map", &format!("{ti}:0")]);
+        let disp_idx = usize::from(has_video);
+        cmd.args([&format!("-disposition:v:{disp_idx}"), "attached_pic"]);
+    }
+    for (out_s, (si, lang)) in sub_inputs.iter().enumerate() {
+        cmd.args(["-map", &format!("{si}:0")]);
+        cmd.args([&format!("-metadata:s:s:{out_s}"), &format!("language={lang}")]);
+    }
+    if let Some(mi) = meta_input_idx {
+        let mi_s = mi.to_string();
+        cmd.args(["-map_metadata", &mi_s, "-map_chapters", &mi_s]);
+    }
+    if let Some((ref t_path, mime)) = thumb_attach_path {
+        cmd.arg("-attach").arg(t_path);
+        cmd.args(["-metadata:s:t", &format!("mimetype={mime}")]);
+    }
+
+    cmd.args(["-c:v", "copy", "-c:a", "copy"]);
+    if !sub_inputs.is_empty() {
+        let s_codec = if matches!(ext, "mp4" | "m4a" | "mov") {
+            "mov_text"
+        } else if ext == "webm" {
+            "webvtt"
+        } else {
+            "copy"
+        };
+        cmd.args(["-c:s", s_codec]);
+    }
+    cmd.arg(&mux_tmp)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    set_process_group(&mut cmd);
+
+    let child = cmd.spawn().map_err(|e| Error::External(format!("failed to run ffmpeg: {e}")))?;
+    let mut group_guard = ProcessGroupGuard(child.id());
+    let out = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            drop(group_guard);
+            let _ = std::fs::remove_file(&mux_tmp);
+            return Ok(None);
+        }
+        res = child.wait_with_output() => {
+            group_guard.0 = None;
+            res.map_err(|e| Error::External(format!("ffmpeg failed: {e}")))?
+        }
+    };
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&mux_tmp);
+        let msg = String::from_utf8_lossy(&out.stderr);
+        let line = msg.lines().next().unwrap_or("ffmpeg merge failed").trim();
+        return Err(Error::External(if line.is_empty() { "ffmpeg merge failed".into() } else { line.into() }));
+    }
+    match inputs {
+        MuxInputs::Two { video, audio } => {
+            let _ = std::fs::remove_file(video);
+            let _ = std::fs::remove_file(audio);
+        }
+        MuxInputs::One { media } if media != dest => {
+            let _ = std::fs::remove_file(media);
+        }
+        MuxInputs::One { .. } => {}
+    }
+    let _ = std::fs::remove_file(with_suffix(dest, ".sdm-lock"));
+    std::fs::rename(&mux_tmp, dest)?;
+    Ok(Some(dest.to_path_buf()))
+}
+
+struct HlsSegment {
+    url: String,
+    secs: f64,
+}
+
+struct HlsManifest {
+    init_map: Option<String>,
+    segments: Vec<HlsSegment>,
+    total_secs: f64,
+}
+
+/// Parse an unencrypted VOD M3U8 playlist. Returns `None` for master playlists,
+/// live streams without `#EXT-X-ENDLIST`, encrypted keys, or byte-range segments.
+fn parse_hls_manifest(base_url: &str, text: &str) -> Option<HlsManifest> {
+    let base = engine::Url::parse(base_url).ok()?;
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    if !lines.next().is_some_and(|l| l.starts_with("#EXTM3U")) {
+        return None;
+    }
+    let mut init_map = None;
+    let mut segments = Vec::new();
+    let mut has_endlist = false;
+    let mut next_secs = 0.0f64;
+    let mut total_secs = 0.0f64;
+    for line in lines {
+        if line.starts_with("#EXT-X-KEY")
+            || line.starts_with("#EXT-X-SESSION-KEY")
+            || line.starts_with("#EXT-X-STREAM-INF")
+            || line.starts_with("#EXT-X-BYTERANGE")
+            || line.starts_with("#EXT-X-DISCONTINUITY")
+        {
+            return None;
+        }
+        if line.starts_with("#EXT-X-ENDLIST") {
+            has_endlist = true;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#EXTINF:") {
+            next_secs = rest.split(',').next().and_then(|s| s.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0);
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#EXT-X-MAP:") {
+            if init_map.is_none()
+                && let Some(idx) = rest.find("URI=")
+            {
+                let after = rest[idx + 4..].trim_start();
+                let quote = after.chars().next().filter(|&c| c == '"' || c == '\'');
+                let raw = match quote {
+                    Some(q) => after[1..].split(q).next()?,
+                    None => after.split(',').next()?,
+                };
+                init_map = Some(base.join(raw).ok()?.to_string());
+            }
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        total_secs += next_secs;
+        segments.push(HlsSegment { url: base.join(line).ok()?.to_string(), secs: std::mem::take(&mut next_secs) });
+    }
+    (has_endlist && !segments.is_empty()).then_some(HlsManifest { init_map, segments, total_secs })
+}
+
+/// YouTube HLS segment URLs carry the source stream's byte length (`clen`).
+fn youtube_clen(url: &str) -> Option<u64> {
+    if !engine::Url::parse(url).ok()?.host_str()?.ends_with(".googlevideo.com") {
+        return None;
+    }
+    let url = url.replace("%3D", "=").replace("%3d", "=");
+    // `sgovp` holds the video source's parameters (`sgoap` is the audio's).
+    let params = url.split_once("/sgovp/").map_or(url.as_str(), |(_, rest)| rest);
+    let (_, value) = params.split_once("clen=")?;
+    let end = value.find(|c: char| !c.is_ascii_digit()).unwrap_or(value.len());
+    value[..end].parse().ok().filter(|&n| n > 0)
+}
+
+async fn fetch_hls_segment(
+    client: Client,
+    idx: usize,
+    url: String,
+    mut partial: Vec<u8>,
+    headers: engine::HeaderMap,
+    limiter: Arc<RateLimiter>,
+    stats: Arc<Stats>,
+    cancel: CancellationToken,
+) -> std::result::Result<(usize, Vec<u8>, bool), Error> {
+    let mut attempts = 0u32;
+    let mut trickles = 0u32;
+    let drop_partial_on_err = |partial: &mut Vec<u8>| {
+        if !partial.is_empty() {
+            stats.sub_downloaded(partial.len() as u64);
+            partial.clear();
+        }
+    };
+    loop {
+        if cancel.is_cancelled() {
+            return Ok((idx, partial, false));
+        }
+        attempts += 1;
+        let tail = stats.connections() <= 2;
+        let header_wait = Duration::from_secs(if tail { 4 } else { 10 });
+        let chunk_wait = Duration::from_secs(if tail { 3 } else { 8 });
+        let check_trickle = trickles < 2
+            && stats.received() >= 512 * 1024
+            && (limiter.rate() == 0 || limiter.rate() >= 256 * 1024);
+
+        let mut req = client.get(&url).headers(headers.clone());
+        let base_len = partial.len() as u64;
+        if base_len > 0 {
+            req = req.header("Range", format!("bytes={base_len}-"));
+        }
+
+        let resp = match tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok((idx, partial, false)),
+            r = tokio::time::timeout(header_wait, req.send()) => r,
+        } {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                if attempts >= 5 {
+                    drop_partial_on_err(&mut partial);
+                    return Err(Error::Network(e));
+                }
+                let delay = Duration::from_millis(200 * u64::from(attempts));
+                tokio::select! {
+                    _ = cancel.cancelled() => return Ok((idx, partial, false)),
+                    _ = tokio::time::sleep(delay) => continue,
+                }
+            }
+            Err(_) => {
+                if attempts >= 5 {
+                    drop_partial_on_err(&mut partial);
+                    return Err(Error::Stalled);
+                }
+                let delay = Duration::from_millis(if tail && trickles <= 2 { 50 } else { 200 * u64::from(attempts) });
+                tokio::select! {
+                    _ = cancel.cancelled() => return Ok((idx, partial, false)),
+                    _ = tokio::time::sleep(delay) => continue,
+                }
+            }
+        };
+
+        let status = resp.status();
+        if base_len > 0 && status == engine::StatusCode::RANGE_NOT_SATISFIABLE {
+            let cr = resp.headers().get("content-range").and_then(|v| v.to_str().ok()).unwrap_or("");
+            if cr.rsplit('/').next().and_then(|s| s.trim().parse::<u64>().ok()) == Some(base_len) {
+                return Ok((idx, partial, true));
+            }
+            drop_partial_on_err(&mut partial);
+            continue;
+        }
+        if !status.is_success() {
+            if status.is_client_error() && status.as_u16() != 408 && status.as_u16() != 429 || attempts >= 5 {
+                drop_partial_on_err(&mut partial);
+                return Err(Error::Http(status));
+            }
+            let delay = Duration::from_millis(200 * u64::from(attempts));
+            tokio::select! {
+                _ = cancel.cancelled() => return Ok((idx, partial, false)),
+                _ = tokio::time::sleep(delay) => continue,
+            }
+        }
+        if base_len > 0 && status == engine::StatusCode::OK {
+            // Server ignored `Range`: reset from 0 cleanly so we never duplicate bytes.
+            drop_partial_on_err(&mut partial);
+        }
+        if let Some(len) = resp.content_length() {
+            partial.reserve(len.min(8 * 1024 * 1024) as usize);
+        }
+
+        let mut resp = resp;
+        let mut win: Option<(std::time::Instant, u64)> = None;
+        let body_res: std::result::Result<bool, Error> = loop {
+            let next = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break Ok(false),
+                c = tokio::time::timeout(chunk_wait, resp.chunk()) => c,
+            };
+            match next {
+                Ok(Ok(Some(chunk))) => {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break Ok(false),
+                        _ = limiter.acquire(chunk.len()) => {}
+                    }
+                    let n = chunk.len() as u64;
+                    stats.add_received(n);
+                    stats.add_downloaded(n);
+                    partial.extend_from_slice(&chunk);
+                    if check_trickle && stats.connections() <= 2 {
+                        let (t0, bytes) = win.get_or_insert((std::time::Instant::now(), 0));
+                        *bytes += n;
+                        let el = t0.elapsed();
+                        if el >= Duration::from_millis(1500) {
+                            if (*bytes as f64 / el.as_secs_f64()) < 64.0 * 1024.0 {
+                                break Err(Error::Stalled);
+                            }
+                            *t0 = std::time::Instant::now();
+                            *bytes = 0;
+                        }
+                    } else {
+                        win = None;
+                    }
+                }
+                Ok(Ok(None)) => break Ok(true),
+                Ok(Err(e)) => break Err(Error::Network(e)),
+                Err(_) => break Err(Error::Stalled),
+            }
+        };
+
+        match body_res {
+            Ok(true) => return Ok((idx, partial, true)),
+            Ok(false) => return Ok((idx, partial, false)),
+            Err(e) => {
+                if cancel.is_cancelled() {
+                    return Ok((idx, partial, false));
+                }
+                if attempts >= 5 {
+                    drop_partial_on_err(&mut partial);
+                    return Err(e);
+                }
+                let fast_tail = matches!(e, Error::Stalled) && stats.connections() <= 2;
+                if fast_tail {
+                    trickles += 1;
+                }
+                let delay = if fast_tail && trickles <= 2 {
+                    Duration::from_millis(50)
+                } else {
+                    Duration::from_millis(200 * u64::from(attempts))
+                };
+                tokio::select! {
+                    _ = cancel.cancelled() => return Ok((idx, partial, false)),
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct HlsState {
+    key: String,
+    total_segs: usize,
+    next_seg: usize,
+    written: u64,
+    init_bytes: u64,
+    media_done: u64,
+    media_bytes: u64,
+    #[serde(default)]
+    media_secs: f64,
+}
+
+fn save_hls_state(path: &Path, st: &HlsState) {
+    if let Ok(bytes) = serde_json::to_vec(st) {
+        let tmp = with_suffix(path, ".tmp");
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            let _ = std::fs::rename(tmp, path);
+        }
+    }
+}
+
+const HLS_PENDING_MAGIC: &[u8; 8] = b"SDMHLS2\0";
+
+fn save_hls_pending(path: &Path, pending: &BTreeMap<usize, Vec<u8>>, partials: &BTreeMap<usize, Vec<u8>>) {
+    if pending.is_empty() && partials.is_empty() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    let tmp = with_suffix(path, ".tmp");
+    let Ok(f) = File::create(&tmp) else { return };
+    let mut w = BufWriter::with_capacity(256 * 1024, f);
+    let ok = (|| -> std::io::Result<()> {
+        w.write_all(HLS_PENDING_MAGIC)?;
+        w.write_all(&((pending.len() + partials.len()) as u64).to_le_bytes())?;
+        for (&idx, bytes) in pending {
+            w.write_all(&(idx as u64).to_le_bytes())?;
+            w.write_all(&[1u8])?;
+            w.write_all(&(bytes.len() as u64).to_le_bytes())?;
+            w.write_all(bytes)?;
+        }
+        for (&idx, bytes) in partials {
+            if !bytes.is_empty() {
+                w.write_all(&(idx as u64).to_le_bytes())?;
+                w.write_all(&[0u8])?;
+                w.write_all(&(bytes.len() as u64).to_le_bytes())?;
+                w.write_all(bytes)?;
+            }
+        }
+        w.flush()
+    })();
+    if ok.is_ok() {
+        let _ = std::fs::rename(tmp, path);
+    } else {
+        let _ = std::fs::remove_file(tmp);
+    }
+}
+
+fn load_hls_pending(path: &Path, min_idx: usize, max_idx: usize) -> (BTreeMap<usize, Vec<u8>>, BTreeMap<usize, Vec<u8>>) {
+    let mut pending = BTreeMap::new();
+    let mut partials = BTreeMap::new();
+    let Ok(bytes) = std::fs::read(path) else { return (pending, partials) };
+    if bytes.len() < 16 || &bytes[..8] != HLS_PENDING_MAGIC {
+        return (pending, partials);
+    }
+    let count = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+    let mut pos = 16usize;
+    for _ in 0..count {
+        if pos + 17 > bytes.len() {
+            return (BTreeMap::new(), BTreeMap::new());
+        }
+        let idx = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap()) as usize;
+        let complete = bytes[pos + 8] != 0;
+        let len = u64::from_le_bytes(bytes[pos + 9..pos + 17].try_into().unwrap()) as usize;
+        pos += 17;
+        if pos + len > bytes.len() {
+            return (BTreeMap::new(), BTreeMap::new());
+        }
+        if idx >= min_idx && idx < max_idx {
+            let chunk = bytes[pos..pos + len].to_vec();
+            if complete {
+                pending.insert(idx, chunk);
+            } else if !chunk.is_empty() {
+                partials.insert(idx, chunk);
+            }
+        }
+        pos += len;
+    }
+    (pending, partials)
+}
+
+/// Inspect saved HLS partial progress on disk (`hls.json` + `hls.pending`) for startup restore.
+pub fn saved_progress(track_path: &Path) -> Option<(u64, u64)> {
+    let meta = with_suffix(track_path, ".hls.json");
+    let st: HlsState = serde_json::from_slice(&std::fs::read(&meta).ok()?).ok()?;
+    let (pending, partials) = load_hls_pending(&with_suffix(track_path, ".hls.pending"), st.next_seg, st.total_segs);
+    let extra: u64 = pending.values().chain(partials.values()).map(|v| v.len() as u64).sum();
+    let done = st.written + extra;
+    let est = if st.media_done > 0 {
+        ((st.media_bytes / st.media_done) * (st.total_segs.saturating_sub(usize::from(st.init_bytes > 0)) as u64) + st.init_bytes)
+            .max(done)
+    } else {
+        done
+    };
+    Some((done, est))
+}
+
+async fn download_hls_track(
+    client: &Client,
+    m3u8_url: &str,
+    resume_key: Option<&str>,
+    track_path: PathBuf,
+    conns: usize,
+    headers: engine::HeaderMap,
+    limiter: Arc<RateLimiter>,
+    stats: Arc<Stats>,
+    cancel: CancellationToken,
+) -> engine::Result<Outcome> {
+    let resp = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Ok(Outcome::Paused),
+        r = tokio::time::timeout(Duration::from_secs(10), client.get(m3u8_url).headers(headers.clone()).send()) => {
+            r.map_err(|_| Error::Stalled)?.map_err(Error::Network)?
+        }
+    };
+    if !resp.status().is_success() {
+        return Err(Error::Http(resp.status()));
+    }
+    let body = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Ok(Outcome::Paused),
+        b = resp.text() => b.map_err(Error::Network)?,
+    };
+    let manifest = parse_hls_manifest(m3u8_url, &body)
+        .ok_or_else(|| Error::External("unsupported hls manifest".into()))?;
+    let source_len = manifest.segments.first().and_then(|s| youtube_clen(&s.url));
+
+    let has_init = manifest.init_map.is_some();
+    let media_count = manifest.segments.len() as u64;
+    let total_media_secs = manifest.total_secs;
+    let mut items: Vec<(String, f64)> = Vec::with_capacity(manifest.segments.len() + usize::from(has_init));
+    if let Some(m) = manifest.init_map {
+        items.push((m, 0.0));
+    }
+    for s in manifest.segments {
+        items.push((s.url, s.secs));
+    }
+
+    let part_path = with_suffix(&track_path, ".part");
+    let hls_meta_path = with_suffix(&track_path, ".hls.json");
+    let hls_pending_path = with_suffix(&track_path, ".hls.pending");
+    let key = resume_key.unwrap_or(m3u8_url).to_string();
+    let total_items = items.len();
+
+    let saved = resume_key
+        .and_then(|_| std::fs::read(&hls_meta_path).ok().and_then(|b| serde_json::from_slice::<HlsState>(&b).ok()))
+        .filter(|s| s.key == key && s.total_segs == total_items && s.next_seg <= total_items)
+        .filter(|s| std::fs::metadata(&part_path).is_ok_and(|m| m.len() >= s.written));
+
+    let (file, mut next_write, mut written_bytes, mut init_bytes, mut media_segs_done, mut media_bytes_done, mut media_secs_done, mut pending, mut partials) =
+        if let Some(s) = saved {
+            let mut f = OpenOptions::new().write(true).open(&part_path)?;
+            f.set_len(s.written)?;
+            f.seek(SeekFrom::Start(s.written))?;
+            let (pend, part) = load_hls_pending(&hls_pending_path, s.next_seg, total_items);
+            (f, s.next_seg, s.written, s.init_bytes, s.media_done, s.media_bytes, s.media_secs, pend, part)
+        } else {
+            let _ = std::fs::remove_file(&hls_pending_path);
+            (File::create(&part_path)?, 0usize, 0u64, 0u64, 0u64, 0u64, 0.0f64, BTreeMap::new(), BTreeMap::new())
+        };
+
+    let mut writer = BufWriter::with_capacity(512 * 1024, file);
+    while let Some(chunk) = pending.remove(&next_write) {
+        writer.write_all(&chunk)?;
+        let len = chunk.len() as u64;
+        written_bytes += len;
+        if has_init && next_write == 0 {
+            init_bytes = len;
+        } else {
+            media_segs_done += 1;
+            media_bytes_done += len;
+            media_secs_done += items[next_write].1;
+        }
+        next_write += 1;
+    }
+
+    let map_bytes = |p: &BTreeMap<usize, Vec<u8>>| -> u64 { p.values().map(|v| v.len() as u64).sum() };
+    let initial_done = written_bytes + map_bytes(&pending) + map_bytes(&partials);
+
+    let estimate_total = |m_bytes: u64, m_done: u64, m_secs: f64, init_b: u64, live_done: u64| -> u64 {
+        if let Some(len) = source_len {
+            return len.max(live_done);
+        }
+        let est = if total_media_secs > 0.0 && m_secs > 0.0 {
+            ((m_bytes as f64 / m_secs) * total_media_secs) as u64 + init_b
+        } else {
+            (m_bytes / m_done.max(1)) * media_count + init_b
+        };
+        est.max(live_done)
+    };
+    if source_len.is_some() || media_segs_done > 0 {
+        stats.set_total_approx(estimate_total(media_bytes_done, media_segs_done, media_secs_done, init_bytes, initial_done), true);
+    }
+    stats.set_downloaded(initial_done);
+
+    let workers = conns.clamp(1, 32).min(total_items.max(1));
+    let mut set = JoinSet::new();
+    let mut next_enqueue = next_write;
+    let mut in_flight = 0usize;
+    let mut segs_since_save = 0usize;
+
+    let persist = |next_seg: usize, written: u64, init_b: u64, m_done: u64, m_bytes: u64, m_secs: f64| {
+        save_hls_state(&hls_meta_path, &HlsState {
+            key: key.clone(),
+            total_segs: total_items,
+            next_seg,
+            written,
+            init_bytes: init_b,
+            media_done: m_done,
+            media_bytes: m_bytes,
+            media_secs: m_secs,
+        });
+    };
+
+    loop {
+        while in_flight < workers && next_enqueue < total_items && next_enqueue.saturating_sub(next_write) < workers * 2 && !cancel.is_cancelled() {
+            let idx = next_enqueue;
+            next_enqueue += 1;
+            if pending.contains_key(&idx) {
+                continue;
+            }
+            let prefix = partials.remove(&idx).unwrap_or_default();
+            in_flight += 1;
+            stats.set_connections(in_flight);
+            set.spawn(fetch_hls_segment(
+                client.clone(),
+                idx,
+                items[idx].0.clone(),
+                prefix,
+                headers.clone(),
+                limiter.clone(),
+                stats.clone(),
+                cancel.clone(),
+            ));
+        }
+        if next_write >= total_items {
+            break;
+        }
+        let res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                // Every worker exits on `cancel.cancelled()` right away and returns its partial buffer.
+                while let Some(joined) = set.join_next().await {
+                    if let Ok(Ok((idx, buf, complete))) = joined {
+                        if complete {
+                            pending.insert(idx, buf);
+                        } else if !buf.is_empty() {
+                            partials.insert(idx, buf);
+                        }
+                    }
+                }
+                while let Some(chunk) = pending.remove(&next_write) {
+                    writer.write_all(&chunk)?;
+                    let len = chunk.len() as u64;
+                    written_bytes += len;
+                    if has_init && next_write == 0 {
+                        init_bytes = len;
+                    } else {
+                        media_segs_done += 1;
+                        media_bytes_done += len;
+                        media_secs_done += items[next_write].1;
+                    }
+                    next_write += 1;
+                }
+                stats.set_downloaded(written_bytes + map_bytes(&pending) + map_bytes(&partials));
+                stats.set_connections(0);
+                if writer.flush().is_ok()
+                    && let Ok(f) = writer.into_inner()
+                {
+                    let _ = tokio::task::spawn_blocking(move || f.sync_data()).await;
+                    persist(next_write, written_bytes, init_bytes, media_segs_done, media_bytes_done, media_secs_done);
+                    save_hls_pending(&hls_pending_path, &pending, &partials);
+                }
+                return Ok(Outcome::Paused);
+            }
+            next = set.join_next() => next,
+        };
+        let Some(joined) = res else { break };
+        in_flight = in_flight.saturating_sub(1);
+        stats.set_connections(in_flight);
+        match joined.map_err(|e| Error::External(e.to_string()))? {
+            Ok((idx, buf, true)) => {
+                pending.insert(idx, buf);
+                while let Some(chunk) = pending.remove(&next_write) {
+                    writer.write_all(&chunk)?;
+                    let len = chunk.len() as u64;
+                    written_bytes += len;
+                    if has_init && next_write == 0 {
+                        init_bytes = len;
+                    } else {
+                        media_segs_done += 1;
+                        media_bytes_done += len;
+                        media_secs_done += items[next_write].1;
+                        stats.set_total_approx(
+                            estimate_total(media_bytes_done, media_segs_done, media_secs_done, init_bytes, stats.downloaded()),
+                            true,
+                        );
+                    }
+                    next_write += 1;
+                    segs_since_save += 1;
+                    if segs_since_save >= 8 && writer.flush().is_ok() {
+                        persist(next_write, written_bytes, init_bytes, media_segs_done, media_bytes_done, media_secs_done);
+                        segs_since_save = 0;
+                    }
+                }
+            }
+            Ok((idx, buf, false)) => {
+                if !buf.is_empty() {
+                    partials.insert(idx, buf);
+                }
+            }
+            Err(e) => {
+                cancel.cancel();
+                while let Some(joined) = set.join_next().await {
+                    if let Ok(Ok((idx, buf, complete))) = joined {
+                        if complete {
+                            pending.insert(idx, buf);
+                        } else if !buf.is_empty() {
+                            partials.insert(idx, buf);
+                        }
+                    }
+                }
+                stats.set_downloaded(written_bytes + map_bytes(&pending) + map_bytes(&partials));
+                stats.set_connections(0);
+                if writer.flush().is_ok() {
+                    persist(next_write, written_bytes, init_bytes, media_segs_done, media_bytes_done, media_secs_done);
+                    save_hls_pending(&hls_pending_path, &pending, &partials);
+                }
+                return Err(e);
+            }
+        }
+    }
+
+    writer.flush()?;
+    let file = writer.into_inner().map_err(|e| e.into_error())?;
+    let _ = tokio::task::spawn_blocking(move || file.sync_data()).await;
+    let _ = std::fs::remove_file(&hls_meta_path);
+    let _ = std::fs::remove_file(&hls_pending_path);
+    std::fs::rename(&part_path, &track_path)?;
+    stats.set_total(written_bytes);
+    stats.set_downloaded(written_bytes);
+    stats.set_connections(0);
+    Ok(Outcome::Done(track_path))
+}
+
+async fn download_track(
+    client: &Client,
+    url: &str,
+    protocol: Option<&str>,
+    resume_key: Option<String>,
+    track_path: PathBuf,
+    conns: usize,
+    headers: engine::HeaderMap,
+    limiter: Arc<RateLimiter>,
+    stats: Arc<Stats>,
+    cancel: CancellationToken,
+) -> engine::Result<Outcome> {
+    if track_path.exists() && !with_suffix(&track_path, ".part").exists() {
+        let len = std::fs::metadata(&track_path)?.len();
+        stats.set_total(len);
+        stats.set_progress(len, 0, 0);
+        return Ok(Outcome::Done(track_path));
+    }
+    if matches!(protocol, Some("m3u8" | "m3u8_native")) {
+        return download_hls_track(client, url, resume_key.as_deref(), track_path, conns, headers, limiter, stats, cancel).await;
+    }
+    let req = engine::Request {
+        filename: None,
+        connections: conns,
+        headers,
+        limiter: Some(limiter),
+        key: resume_key,
+        ..engine::Request::new(url, Target::File(track_path))
+    };
+    engine::download(client, &req, &stats, &cancel).await
+}
+
+fn parse_num(s: &str) -> Option<u64> {
+    let t = s.trim();
+    t.parse::<u64>().ok().or_else(|| t.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0).map(|v| v as u64))
+}
+
+fn parse_progress_line(line: &str) -> Option<(&str, u64, u64, bool)> {
+    let rest = line.strip_prefix("SDM_PROG:")?;
+    let mut parts = rest.split(':');
+    let fmt = parts.next()?.trim();
+    let done = parse_num(parts.next()?)?;
+    let total = parts.next().and_then(parse_num).unwrap_or(0);
+    let est = parts.next().and_then(parse_num).unwrap_or(0);
+    Some((fmt, done, total.max(est), total == 0 && est > 0))
+}
+
+async fn run_subprocess(
+    ytdlp: &Path,
+    ffmpeg: Option<&Path>,
+    url: &str,
+    raw_json: &[u8],
+    known_track_sizes: HashMap<String, u64>,
+    conns: usize,
+    format_expr: &str,
+    headers: &[(String, String)],
+    cookies: &str,
+    dest: &Path,
+    ext: &str,
+    limiter: Arc<RateLimiter>,
+    stats: Arc<Stats>,
+    phase: Arc<AtomicU8>,
+    base_received: u64,
+    cancel: &CancellationToken,
+) -> engine::Result<Outcome> {
+    set_backend(&phase, phase::BACKEND_YTDLP);
+    // `yt-dlp -o` treats `%` as template syntax unless doubled.
+    let out_tmpl: OsString = dest.to_string_lossy().replace('%', "%%").into();
+    let info_path = with_suffix(dest, ".sdm-info.json");
+    let has_info_file = std::fs::write(&info_path, raw_json).is_ok();
+    let _info_guard = has_info_file.then(|| TempFileGuard(info_path.clone()));
+
+    let active_conns = conns.clamp(1, 32);
+    let mut cmd = Command::new(ytdlp);
+    cmd.args([
+        "--newline",
+        "--no-playlist",
+        "--no-warnings",
+        "--no-mtime",
+        "-N",
+        &active_conns.to_string(),
+        "-f",
+        format_expr,
+        "--progress-template",
+        "download:SDM_PROG:%(info.format_id|?)s:%(progress.downloaded_bytes|0)s:%(progress.total_bytes|0)s:%(progress.total_bytes_estimate|0)s",
+    ]);
+    if let Some(ff) = ffmpeg {
+        cmd.arg("--ffmpeg-location").arg(ff);
+    }
+    let rate = limiter.rate();
+    if rate > 0 {
+        cmd.args(["--limit-rate", &rate.to_string()]);
+    }
+    let _cookie_guard = apply_ytdlp_common(&mut cmd, url, headers, cookies);
+    cmd.arg("-o").arg(out_tmpl);
+    if has_info_file {
+        cmd.arg("--load-info-json").arg(&info_path);
+    } else {
+        cmd.arg(url);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn().map_err(|e| Error::External(format!("failed to run yt-dlp: {e}")))?;
+    let mut group_guard = ProcessGroupGuard(child.id());
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+
+    let err_task = tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        let mut last = String::new();
+        while let Ok(Some(l)) = lines.next_line().await {
+            if !l.trim().is_empty() {
+                last = l;
+            }
+        }
+        last
+    });
+
+    let mut lines = BufReader::new(stdout).lines();
+    let mut remaining_sizes = known_track_sizes;
+    let mut current_fmt = String::new();
+    let mut finished_bytes = 0u64;
+    let mut cur_done = 0u64;
+    let mut cum_received = base_received;
+    loop {
+        let line = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                err_task.abort();
+                return Ok(Outcome::Paused);
+            }
+            l = lines.next_line() => l,
+        };
+        match line {
+            Ok(Some(l)) => {
+                if l.starts_with("[Merger]") || l.starts_with("[Fixup") || l.starts_with("[ExtractAudio]") {
+                    set_stage(&phase, phase::MERGING);
+                    stats.set_progress(finished_bytes + cur_done, cum_received, 0);
+                } else if let Some((fmt, done, cur_total, cur_approx)) = parse_progress_line(&l) {
+                    if !current_fmt.is_empty() && fmt != current_fmt {
+                        finished_bytes += cur_done;
+                        cur_done = 0;
+                    }
+                    if fmt != current_fmt {
+                        current_fmt = fmt.to_string();
+                        remaining_sizes.remove(&current_fmt);
+                    }
+                    if done > cur_done {
+                        cum_received += done - cur_done;
+                        cur_done = done;
+                    }
+                    let total_done = finished_bytes + cur_done;
+                    if cur_total > 0 {
+                        let rem: u64 = remaining_sizes.values().sum();
+                        stats.set_total_approx((finished_bytes + cur_total.max(cur_done) + rem).max(total_done), cur_approx);
+                    }
+                    stats.set_progress(total_done, cum_received, active_conns);
+                }
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+
+    let status = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            err_task.abort();
+            return Ok(Outcome::Paused);
+        }
+        s = child.wait() => {
+            group_guard.0 = None;
+            s.map_err(|e| Error::External(format!("yt-dlp wait failed: {e}")))?
+        }
+    };
+    set_stage(&phase, phase::IDLE);
+    let last_err = err_task.await.unwrap_or_default();
+    if !status.success() {
+        let clean = last_err.trim().strip_prefix("ERROR:").unwrap_or(last_err.trim()).trim();
+        return Err(Error::External(if clean.is_empty() { "yt-dlp failed".into() } else { clean.to_string() }));
+    }
+
+    let final_path = if dest.exists() {
+        dest.to_path_buf()
+    } else {
+        // Fallback if ffmpeg/yt-dlp switched container (e.g. mkv for incompatible codecs).
+        ["mkv", "mp4", "webm", "m4a", ext]
+            .into_iter()
+            .map(|e| dest.with_extension(e))
+            .find(|p| p.exists())
+            .unwrap_or_else(|| dest.to_path_buf())
+    };
+    let _ = std::fs::remove_file(with_suffix(dest, ".sdm-lock"));
+    if let Ok(m) = std::fs::metadata(&final_path) {
+        let len = m.len();
+        stats.set_total(len);
+        stats.set_progress(len, cum_received, 0);
+    }
+    Ok(Outcome::Done(final_path))
+}
+
+fn seed_track_stats(path: &Path, stats: &Stats) {
+    if path.exists() && !with_suffix(path, ".part").exists() {
+        if let Ok(m) = std::fs::metadata(path) {
+            stats.set_total(m.len());
+            stats.set_downloaded(m.len());
+        }
+    } else if let Some((done, est)) = engine::saved_progress(path).or_else(|| saved_progress(path)) {
+        if est > 0 && stats.total().is_none() {
+            stats.set_total_approx(est, true);
+        }
+        stats.set_downloaded(done);
+    }
+}
+
+struct ProgressPoller {
+    stop: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ProgressPoller {
+    fn start(target: Arc<Stats>, sources: Vec<Arc<Stats>>) -> Self {
+        let stop = CancellationToken::new();
+        let tok = stop.clone();
+        let initial_floor = target.downloaded();
+        let task = tokio::spawn(async move {
+            let mut iv = tokio::time::interval(Duration::from_millis(100));
+            let mut activated = false;
+            let mut floor = initial_floor;
+            loop {
+                tokio::select! {
+                    _ = tok.cancelled() => break,
+                    _ = iv.tick() => {
+                        let done: u64 = sources.iter().map(|s| s.downloaded()).sum();
+                        let recv: u64 = sources.iter().map(|s| s.received()).sum();
+                        let conns: usize = sources.iter().map(|s| s.connections()).sum();
+                        if done > 0 || recv > 0 {
+                            activated = true;
+                        }
+                        if done >= floor {
+                            floor = 0;
+                        }
+                        // Hold `floor` while sibling tracks are still probing saved `.part` progress
+                        // (`recv == 0`), so a fast completed track cannot briefly drop combined MB.
+                        let shown_done = if done < floor && recv == 0 { floor } else { done };
+                        if sources.iter().all(|s| s.total().is_some()) {
+                            let total: u64 = sources.iter().filter_map(|s| s.total()).sum();
+                            let approx = sources.iter().any(|s| s.is_total_approx());
+                            target.set_total_approx(total.max(shown_done), approx);
+                        }
+                        if activated {
+                            target.set_progress(shown_done, recv, conns);
+                        }
+                    }
+                }
+            }
+        });
+        Self { stop, task }
+    }
+
+    async fn finish(self) {
+        self.stop.cancel();
+        let _ = self.task.await;
+    }
+}
+
+/// Download a video/audio page URL via the hybrid `yt-dlp` + `engine` + `ffmpeg` pipeline.
+pub async fn download(
+    client: &Client,
+    url: &str,
+    target: Target,
+    conns: usize,
+    opts: VideoDownloadOpts,
+    headers: Vec<(String, String)>,
+    limiter: Arc<RateLimiter>,
+    stats: Arc<Stats>,
+    phase: Arc<AtomicU8>,
+    cancel: CancellationToken,
+) -> engine::Result<Outcome> {
+    let (ytdlp, ffmpeg) = match ensure_tools(true, &phase, &cancel).await {
+        Ok(t) => t,
+        Err(Error::External(m)) if m == "Paused" && cancel.is_cancelled() => return Ok(Outcome::Paused),
+        Err(e) => return Err(e),
+    };
+    download_with_tools(client, &ytdlp, ffmpeg.as_deref(), url, target, conns, opts, headers, limiter, stats, phase, cancel).await
+}
+
+fn is_native_unsupported(e: &Error) -> bool {
+    matches!(e, Error::External(m) if m == "unsupported hls manifest")
+}
+
+fn is_url_expiry(e: &Error) -> bool {
+    matches!(e, Error::Http(s) if matches!(s.as_u16(), 403 | 404 | 410))
+}
+
+async fn download_with_tools(
+    client: &Client,
+    ytdlp: &Path,
+    mut ffmpeg: Option<&Path>,
+    url: &str,
+    target: Target,
+    conns: usize,
+    opts: VideoDownloadOpts,
+    headers: Vec<(String, String)>,
+    limiter: Arc<RateLimiter>,
+    stats: Arc<Stats>,
+    phase: Arc<AtomicU8>,
+    cancel: CancellationToken,
+) -> engine::Result<Outcome> {
+    let mut ytdlp_bin = ytdlp.to_path_buf();
+    let prefs = &opts.prefs;
+    let cookies = prefs.cookies.as_deref().unwrap_or("").trim().to_string();
+    let fmt_expr = opts.format_expr.as_deref().unwrap_or(opts.quality.format_expr());
+    let mut pre = opts.pre_extract.clone();
+    let mut reserved_dest: Option<PathBuf> = match target {
+        Target::File(ref p) => {
+            if let Some(dir) = p.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            Some(p.clone())
+        }
+        Target::Dir(ref d) => {
+            std::fs::create_dir_all(d)?;
+            None
+        }
+    };
+
+    // Fetch subtitles & thumbnail once in parallel while media downloads so post-processing adds 0ms wait.
+    let sub_task = (!prefs.subtitles.is_empty()).then(|| {
+        let c = client.clone();
+        let h = headers.clone();
+        let subs = prefs.subtitles.clone();
+        let tok = cancel.clone();
+        tokio::spawn(async move { fetch_subtitles_parallel(&c, &h, &subs, &tok).await })
+    });
+    let thumb_task = (prefs.embed_thumbnail && opts.thumbnail.is_none())
+        .then(|| prefs.thumbnail_url.clone())
+        .flatten()
+        .map(|u| {
+            let c = client.clone();
+            tokio::spawn(async move { fetch_thumbnail(&c, &u).await.map(Arc::new) })
+        });
+
+    let resolve_extras = |sub_task: Option<tokio::task::JoinHandle<Vec<(String, String, Vec<u8>)>>>,
+                          thumb_task: Option<tokio::task::JoinHandle<Option<Arc<ThumbData>>>>,
+                          cached_thumb: Option<Arc<ThumbData>>| async move {
+        let sub_files = match sub_task {
+            Some(t) => t.await.unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let thumb_data = match (cached_thumb, thumb_task) {
+            (Some(t), _) => Some(t),
+            (None, Some(t)) => t.await.ok().flatten(),
+            (None, None) => None,
+        };
+        (sub_files, thumb_data)
+    };
+
+    let chapters_arg: &[(f64, f64, String)] = if prefs.embed_chapters { &prefs.chapters } else { &[] };
+    let meta_arg = prefs.embed_metadata.as_ref();
+    let mut prior_received = 0u64;
+
+    let (extract_id, ext, dest, raw_json, known_track_sizes, base_received) = loop {
+        let had_pre = pre.is_some();
+        let (extract_id, title, ext, tracks, single_opt, raw_json) = if let Some(cached) = pre.take() {
+            (cached.id.clone(), cached.title.clone(), cached.ext.clone(), cached.tracks.clone(), cached.single.clone(), cached.raw_json.clone())
+        } else {
+            set_stage(&phase, phase::EXTRACTING);
+            let Some((extract, raw_json)) = extract_json(client, &mut ytdlp_bin, url, fmt_expr, &headers, &cookies, &cancel).await? else {
+                set_stage(&phase, phase::IDLE);
+                return Ok(Outcome::Paused);
+            };
+            let ext = extract.ext.clone().unwrap_or_else(|| if opts.quality == Quality::Audio { "m4a".into() } else { "mp4".into() });
+            let title = extract.title.clone().unwrap_or_else(|| engine::name_from_url(url));
+            let tracks = extract.requested_formats.clone().unwrap_or_default();
+            let single = (tracks.is_empty()).then(|| FormatInfo {
+                format_id: None,
+                url: extract.url.clone(),
+                ext: Some(ext.clone()),
+                protocol: extract.protocol.clone(),
+                filesize: extract.filesize,
+                filesize_approx: extract.filesize_approx,
+                vcodec: None,
+                acodec: None,
+                width: None,
+                height: None,
+                fps: None,
+                tbr: None,
+                abr: None,
+                format_note: None,
+                http_headers: extract.http_headers.clone(),
+            });
+            (extract.id, title, ext, tracks, single, raw_json)
+        };
+
+        let needs_mkv = ext == "webm"
+            && (prefs.embed_thumbnail || (prefs.embed_subtitles && prefs.subtitles.iter().any(|s| s.ext != "vtt")));
+        let ext = if needs_mkv { "mkv".to_string() } else { ext };
+
+        let dest = match &reserved_dest {
+            Some(p) => p.clone(),
+            None => {
+                let Target::Dir(ref d) = target else { unreachable!() };
+                let picked = reserve_unique_dest(d, &title, &ext)?;
+                reserved_dest = Some(picked.clone());
+                picked
+            }
+        };
+
+        let (est_total, est_approx) = if tracks.len() == 2 {
+            match (tracks[0].size_hint(), tracks[1].size_hint()) {
+                (Some((a, ap_a)), Some((b, ap_b))) => (Some(a + b), ap_a || ap_b),
+                _ => (None, false),
+            }
+        } else if let Some(s) = &single_opt {
+            s.size_hint().map(|(sz, ap)| (Some(sz), ap)).unwrap_or((None, false))
+        } else {
+            (None, false)
+        };
+        let mut known_track_sizes = HashMap::new();
+        for t in &tracks {
+            if let (Some(id), Some((sz, _))) = (&t.format_id, t.size_hint()) {
+                known_track_sizes.insert(id.clone(), sz);
+            }
+        }
+
+        let filename = dest.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "video.mp4".into());
+        stats.set_info(Info { path: dest.clone(), filename, total: est_total });
+        if let Some(t) = est_total {
+            stats.set_total_approx(t, est_approx);
+        }
+        set_stage(&phase, phase::IDLE);
+
+        let make_key = |fmt: &FormatInfo, tag: &str| {
+            extract_id
+                .as_deref()
+                .zip(fmt.format_id.as_deref())
+                .map(|(vid, fid)| format!("ytdlp:{vid}:{fid}:{tag}"))
+        };
+
+        // Tier 1 / Tier 2: direct HTTP/HTTPS and unencrypted VOD HLS track(s) run natively in Rust.
+        if tracks.len() == 2 && tracks[0].is_http_or_hls() && tracks[1].is_http_or_hls() {
+            let v_fmt = &tracks[0];
+            let a_fmt = &tracks[1];
+            let is_hls = matches!(v_fmt.protocol.as_deref(), Some("m3u8" | "m3u8_native"))
+                || matches!(a_fmt.protocol.as_deref(), Some("m3u8" | "m3u8_native"));
+            set_backend(&phase, if is_hls { phase::BACKEND_SDM_HLS } else { phase::BACKEND_SDM });
+            let v_path = with_suffix(&dest, &format!(".sdm-v.{}", v_fmt.ext.as_deref().unwrap_or("mp4")));
+            let a_path = with_suffix(&dest, &format!(".sdm-a.{}", a_fmt.ext.as_deref().unwrap_or("m4a")));
+            let sv = Arc::new(Stats::default());
+            let sa = Arc::new(Stats::default());
+            if let Some((sz, ap)) = v_fmt.size_hint() {
+                sv.set_total_approx(sz, ap);
+            }
+            if let Some((sz, ap)) = a_fmt.size_hint() {
+                sa.set_total_approx(sz, ap);
+            }
+            seed_track_stats(&v_path, &sv);
+            seed_track_stats(&a_path, &sa);
+            let poller = ProgressPoller::start(stats.clone(), vec![sv.clone(), sa.clone()]);
+
+            let a_conns = conns.clamp(1, 32).min(4);
+            let v_conns = conns.clamp(1, 32);
+            let (rv, ra) = tokio::join!(
+                download_track(
+                    client,
+                    v_fmt.url.as_deref().unwrap(),
+                    v_fmt.protocol.as_deref(),
+                    make_key(v_fmt, "v"),
+                    v_path.clone(),
+                    v_conns,
+                    format_headers(&headers, v_fmt.http_headers.as_ref()),
+                    limiter.clone(),
+                    sv.clone(),
+                    cancel.clone(),
+                ),
+                download_track(
+                    client,
+                    a_fmt.url.as_deref().unwrap(),
+                    a_fmt.protocol.as_deref(),
+                    make_key(a_fmt, "a"),
+                    a_path.clone(),
+                    a_conns,
+                    format_headers(&headers, a_fmt.http_headers.as_ref()),
+                    limiter.clone(),
+                    sa.clone(),
+                    cancel.clone(),
+                ),
+            );
+            poller.finish().await;
+            let iter_recv = sv.received() + sa.received();
+            prior_received += iter_recv;
+            let sum_done = sv.downloaded() + sa.downloaded();
+            if sum_done > 0 || prior_received > 0 {
+                stats.set_progress(sum_done, prior_received, 0);
+            } else {
+                stats.set_connections(0);
+            }
+
+            if cancel.is_cancelled() {
+                return Ok(Outcome::Paused);
+            }
+            match (rv, ra) {
+                (Ok(Outcome::Done(_)), Ok(Outcome::Done(_))) => {
+                    let owned_ff;
+                    if ffmpeg.is_none() {
+                        let (_, ff) = ensure_tools(true, &phase, &cancel).await?;
+                        owned_ff = ff;
+                        ffmpeg = owned_ff.as_deref();
+                    }
+                    set_stage(&phase, phase::MERGING);
+                    let ff = ffmpeg.ok_or_else(|| Error::External("ffmpeg not found".into()))?;
+                    let (sub_files, thumb_data) = resolve_extras(sub_task, thumb_task, opts.thumbnail.clone()).await;
+                    let embed_subs: &[(String, String, Vec<u8>)] = if prefs.embed_subtitles { &sub_files } else { &[] };
+                    let thumb_slice = thumb_data.as_deref().filter(|_| prefs.embed_thumbnail).map(|t| (t.encoded.as_slice(), t.mime));
+                    return match mux_and_embed(
+                        ff,
+                        MuxInputs::Two { video: &v_path, audio: &a_path },
+                        &dest,
+                        &ext,
+                        embed_subs,
+                        thumb_slice,
+                        chapters_arg,
+                        meta_arg,
+                        true,
+                        &cancel,
+                    )
+                    .await?
+                    {
+                        Some(final_p) => {
+                            if !prefs.embed_subtitles {
+                                save_subtitles_beside(&final_p, &sub_files);
+                            }
+                            if let Ok(m) = std::fs::metadata(&final_p) {
+                                let len = m.len();
+                                stats.set_total(len);
+                                stats.set_progress(len, prior_received, 0);
+                            }
+                            set_stage(&phase, phase::IDLE);
+                            Ok(Outcome::Done(final_p))
+                        }
+                        None => {
+                            set_stage(&phase, phase::IDLE);
+                            Ok(Outcome::Paused)
+                        }
+                    };
+                }
+                (Err(e), _) | (_, Err(e)) => {
+                    if had_pre && is_url_expiry(&e) {
+                        continue;
+                    }
+                    if is_native_unsupported(&e) {
+                        break (extract_id, ext, dest, raw_json, known_track_sizes, prior_received);
+                    }
+                    return Err(e);
+                }
+                _ => return Ok(Outcome::Paused),
+            }
+        } else if tracks.is_empty() && single_opt.as_ref().is_some_and(FormatInfo::is_http_or_hls) {
+            let s = single_opt.as_ref().unwrap();
+            let is_hls = matches!(s.protocol.as_deref(), Some("m3u8" | "m3u8_native"));
+            set_backend(&phase, if is_hls { phase::BACKEND_SDM_HLS } else { phase::BACKEND_SDM });
+            let sub = Arc::new(Stats::default());
+            if let Some(sz) = est_total {
+                sub.set_total_approx(sz, est_approx);
+            }
+            seed_track_stats(&dest, &sub);
+            let single_key = extract_id
+                .as_deref()
+                .map(|id| format!("ytdlp:{id}:single:{}", s.format_id.as_deref().unwrap_or(fmt_expr)));
+            let poller = ProgressPoller::start(stats.clone(), vec![sub.clone()]);
+            let res = download_track(
+                client,
+                s.url.as_deref().unwrap(),
+                s.protocol.as_deref(),
+                single_key,
+                dest.clone(),
+                conns.clamp(1, 32),
+                format_headers(&headers, s.http_headers.as_ref()),
+                limiter.clone(),
+                sub.clone(),
+                cancel.clone(),
+            )
+            .await;
+            poller.finish().await;
+            prior_received += sub.received();
+            let sub_done = sub.downloaded();
+            if sub_done > 0 || prior_received > 0 {
+                stats.set_progress(sub_done, prior_received, 0);
+            } else {
+                stats.set_connections(0);
+            }
+
+            match res {
+                Ok(Outcome::Done(p)) => {
+                    let _ = std::fs::remove_file(with_suffix(&dest, ".sdm-lock"));
+                    if let Some(t) = sub.total() {
+                        stats.set_total_approx(t, sub.is_total_approx());
+                    }
+                    let (sub_files, thumb_data) = resolve_extras(sub_task, thumb_task, opts.thumbnail.clone()).await;
+                    let has_thumb = prefs.embed_thumbnail && thumb_data.is_some();
+                    let has_sub_embed = prefs.embed_subtitles && !sub_files.is_empty();
+                    let needs_ffmpeg = has_thumb || has_sub_embed || !chapters_arg.is_empty() || meta_arg.is_some();
+                    if needs_ffmpeg {
+                        let owned_ff;
+                        if ffmpeg.is_none() {
+                            let (_, ff) = ensure_tools(true, &phase, &cancel).await?;
+                            owned_ff = ff;
+                            ffmpeg = owned_ff.as_deref();
+                        }
+                        if let Some(ff) = ffmpeg {
+                            set_stage(&phase, phase::MERGING);
+                            let embed_subs: &[(String, String, Vec<u8>)] = if prefs.embed_subtitles { &sub_files } else { &[] };
+                            let thumb_slice = thumb_data.as_deref().filter(|_| prefs.embed_thumbnail).map(|t| (t.encoded.as_slice(), t.mime));
+                            let has_video = s.has_video() || !matches!(ext.as_str(), "m4a" | "mp3" | "opus" | "aac" | "ogg");
+                            match mux_and_embed(
+                                ff,
+                                MuxInputs::One { media: &p },
+                                &p,
+                                &ext,
+                                embed_subs,
+                                thumb_slice,
+                                chapters_arg,
+                                meta_arg,
+                                has_video,
+                                &cancel,
+                            )
+                            .await?
+                            {
+                                Some(final_p) => {
+                                    if !prefs.embed_subtitles {
+                                        save_subtitles_beside(&final_p, &sub_files);
+                                    }
+                                    if let Ok(m) = std::fs::metadata(&final_p) {
+                                        let len = m.len();
+                                        stats.set_total(len);
+                                        stats.set_progress(len, prior_received, 0);
+                                    }
+                                    set_stage(&phase, phase::IDLE);
+                                    return Ok(Outcome::Done(final_p));
+                                }
+                                None => {
+                                    set_stage(&phase, phase::IDLE);
+                                    return Ok(Outcome::Paused);
+                                }
+                            }
+                        }
+                    }
+                    if !prefs.embed_subtitles {
+                        save_subtitles_beside(&p, &sub_files);
+                    }
+                    return Ok(Outcome::Done(p));
+                }
+                Ok(Outcome::Paused) => return Ok(Outcome::Paused),
+                Err(e) => {
+                    if had_pre && is_url_expiry(&e) {
+                        continue;
+                    }
+                    if is_native_unsupported(&e) {
+                        break (extract_id, ext, dest, raw_json, known_track_sizes, prior_received);
+                    }
+                    return Err(e);
+                }
+            }
+        } else {
+            break (extract_id, ext, dest, raw_json, known_track_sizes, prior_received);
+        }
+    };
+    let _ = extract_id;
+
+    // Tier 3: fallback to `yt-dlp` subprocess for protocols the native engine doesn't handle (e.g. encrypted HLS).
+    let out = run_subprocess(
+        &ytdlp_bin,
+        ffmpeg,
+        url,
+        &raw_json,
+        known_track_sizes,
+        conns,
+        fmt_expr,
+        &headers,
+        &cookies,
+        &dest,
+        &ext,
+        limiter,
+        stats,
+        phase,
+        base_received,
+        &cancel,
+    )
+    .await;
+    if let Ok(Outcome::Done(ref final_p)) = out {
+        let (sub_files, _) = resolve_extras(sub_task, None, None).await;
+        if !prefs.embed_subtitles {
+            save_subtitles_beside(final_p, &sub_files);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_video_and_direct_urls() {
+        assert!(is_video_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+        assert!(is_video_url("https://youtu.be/dQw4w9WgXcQ"));
+        assert!(is_video_url("https://music.youtube.com/watch?v=abc"));
+        assert!(is_video_url("https://vimeo.com/123456"));
+        assert!(is_video_url("https://x.com/user/status/123456"));
+        assert!(is_video_url("https://www.reddit.com/r/rust/comments/abc123/post/"));
+        assert!(is_video_url("https://www.tiktok.com/@user/video/123"));
+        assert!(is_video_url("https://www.instagram.com/reel/abc/"));
+
+        assert!(!is_video_url("https://example.com/movie.mp4"));
+        assert!(!is_video_url("https://pub-123.r2.dev/file.mkv"));
+        assert!(!is_video_url("https://x.com/user"));
+        assert!(!is_video_url("not a url"));
+    }
+
+    #[test]
+    fn youtube_id_and_dedupe_normalization() {
+        assert_eq!(youtube_id("https://youtu.be/O7cwFYAQvEU").as_deref(), Some("O7cwFYAQvEU"));
+        assert_eq!(youtube_id("https://www.youtube.com/watch?v=O7cwFYAQvEU&t=30").as_deref(), Some("O7cwFYAQvEU"));
+        assert_eq!(youtube_id("https://www.youtube.com/shorts/abc123").as_deref(), Some("abc123"));
+        assert_eq!(
+            dedupe_key("https://youtu.be/O7cwFYAQvEU?si=xyz"),
+            dedupe_key("https://www.youtube.com/watch?v=O7cwFYAQvEU&t=45")
+        );
+    }
+
+    #[test]
+    fn parses_ytdlp_progress_lines() {
+        assert_eq!(parse_progress_line("SDM_PROG:616:1024:4096:0"), Some(("616", 1024, 4096, false)));
+        assert_eq!(parse_progress_line("SDM_PROG:616:1024:0:8192.75"), Some(("616", 1024, 8192, true)));
+        assert_eq!(parse_progress_line("other output"), None);
+    }
+
+    #[test]
+    fn quality_format_mapping() {
+        assert_eq!(Quality::from_i32(0), Quality::Best);
+        assert_eq!(Quality::from_i32(99), Quality::Best);
+        assert_eq!(Quality::from_i32(1), Quality::P1080);
+        assert_eq!(Quality::from_i32(4), Quality::Audio);
+        assert_eq!(Quality::Audio.format_expr(), "ba/b");
+    }
+
+    #[test]
+    fn parses_hls_vod_manifests() {
+        let m = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:5.0,\nseg0.ts\n#EXTINF:6.5,\nhttps://cdn.example.com/seg1.ts\n#EXT-X-ENDLIST\n";
+        let parsed = parse_hls_manifest("https://example.com/dir/index.m3u8", m).unwrap();
+        assert_eq!(parsed.init_map.as_deref(), Some("https://example.com/dir/init.mp4"));
+        let urls: Vec<&str> = parsed.segments.iter().map(|s| s.url.as_str()).collect();
+        assert_eq!(urls, vec![
+            "https://example.com/dir/seg0.ts",
+            "https://cdn.example.com/seg1.ts"
+        ]);
+        assert!((parsed.total_secs - 11.5).abs() < 1e-6);
+        assert!(parse_hls_manifest("https://example.com/live.m3u8", "#EXTM3U\n#EXTINF:5,\nseg.ts\n").is_none());
+        assert!(parse_hls_manifest("https://example.com/enc.m3u8", "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128\n#EXTINF:5,\nseg.ts\n#EXT-X-ENDLIST\n").is_none());
+    }
+
+    #[cfg(unix)]
+    fn write_exec(path: &Path, script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, script).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hybrid_multi_stream_hls_and_subprocess_fallback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let root = std::env::temp_dir().join(format!("sdm-ytdlp-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let srv = testkit::serve(testkit::Cfg::new(600_000));
+        let json = format!(
+            r#"{{"title":"My Cool: Video?","ext":"mp4","requested_formats":[{{"url":"{}","ext":"mp4","protocol":"https","filesize":600000}},{{"url":"{}","ext":"m4a","protocol":"https","filesize":600000}}]}}"#,
+            srv.url("video"),
+            srv.url("audio"),
+        );
+
+        let fake_yt = root.join("yt-dlp");
+        let fake_ff = root.join("ffmpeg");
+        write_exec(
+            &fake_yt,
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--dump-single-json\" ]; then\n  printf '%s' '{json}'\n  exit 0\nfi\nexit 1\n"
+            ),
+        );
+        write_exec(
+            &fake_ff,
+            "#!/bin/sh\nout=\"\"\nfor a in \"$@\"; do out=\"$a\"; done\ncat \"$5\" \"$7\" > \"$out\"\n",
+        );
+
+        let dl = root.join("dl");
+        let client = engine::client().unwrap();
+        let stats = Arc::new(Stats::default());
+        let phase = Arc::new(AtomicU8::new(phase::IDLE));
+        let out = download_with_tools(
+            &client,
+            &fake_yt,
+            Some(&fake_ff),
+            "https://www.youtube.com/watch?v=test",
+            Target::Dir(dl.clone()),
+            4,
+            VideoDownloadOpts::default(),
+            Vec::new(),
+            RateLimiter::new(0),
+            stats.clone(),
+            phase.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let Outcome::Done(path) = out else { panic!("expected Done") };
+        assert_eq!(phase::stage(phase.load(Relaxed)), phase::IDLE);
+        assert_eq!(phase::backend_label(phase.load(Relaxed)), Some("SDM"));
+        assert_eq!(path.file_name().unwrap(), "My Cool_ Video_.mp4");
+        let got = std::fs::read(&path).unwrap();
+        let part = testkit::expected(600_000);
+        assert_eq!(got.len(), 1_200_000);
+        assert_eq!(&got[..600_000], part.as_slice());
+        assert_eq!(&got[600_000..], part.as_slice());
+        assert!(srv.hits() >= 2, "engine must download both tracks directly");
+        assert_eq!(std::fs::read_dir(&dl).unwrap().count(), 1);
+
+        // Local mock HLS server: `/vod.m3u8` (unencrypted VOD) and `/enc.m3u8` (encrypted -> Tier 3 fallback).
+        let hls_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hls_addr = hls_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = hls_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let Ok(n) = s.read(&mut buf).await else { return };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req.split_whitespace().nth(1).unwrap_or("/");
+                    let body: Vec<u8> = match path {
+                        "/vod.m3u8" => b"#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-MAP:URI=\"/init\"\n#EXTINF:5.0,\n/seg0\n#EXTINF:5.0,\n/seg1\n#EXT-X-ENDLIST\n".to_vec(),
+                        "/enc.m3u8" => b"#EXTM3U\n#EXT-X-KEY:METHOD=AES-128\n#EXTINF:5.0,\n/seg0\n#EXT-X-ENDLIST\n".to_vec(),
+                        "/init" => b"INIT".to_vec(),
+                        "/seg0" => b"SEG0".to_vec(),
+                        "/seg1" => b"SEG1".to_vec(),
+                        _ => b"".to_vec(),
+                    };
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = s.write_all(head.as_bytes()).await;
+                    let _ = s.write_all(&body).await;
+                });
+            }
+        });
+
+        // Native Rust HLS VOD + HTTPS audio merged via ffmpeg (zero subprocess download).
+        let native_hls_json = format!(
+            r#"{{"title":"Native HLS","ext":"webm","requested_formats":[{{"format_id":"616","url":"http://{hls_addr}/vod.m3u8","ext":"mp4","protocol":"m3u8_native"}},{{"format_id":"251","url":"{}","ext":"webm","protocol":"https","filesize":600000}}]}}"#,
+            srv.url("hls_audio"),
+        );
+        let fake_yt_native = root.join("yt-dlp-native");
+        write_exec(
+            &fake_yt_native,
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--dump-single-json\" ]; then\n  printf '%s' '{native_hls_json}'\n  exit 0\nfi\nexit 99\n"
+            ),
+        );
+        let stats_hls = Arc::new(Stats::default());
+        let phase_hls = Arc::new(AtomicU8::new(phase::IDLE));
+        let out_hls = download_with_tools(
+            &client,
+            &fake_yt_native,
+            Some(&fake_ff),
+            "https://www.youtube.com/watch?v=native_hls",
+            Target::Dir(dl.clone()),
+            8,
+            VideoDownloadOpts::default(),
+            Vec::new(),
+            RateLimiter::new(0),
+            stats_hls.clone(),
+            phase_hls.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let Outcome::Done(path_hls) = out_hls else { panic!("expected Done") };
+        assert_eq!(phase::backend_label(phase_hls.load(Relaxed)), Some("SDM HLS"));
+        let got_hls = std::fs::read(&path_hls).unwrap();
+        assert_eq!(&got_hls[..12], b"INITSEG0SEG1");
+        assert_eq!(&got_hls[12..], part.as_slice());
+
+        // Tier 3 fallback test (encrypted HLS -> yt-dlp subprocess with --load-info-json, -N, float estimate & multi-track progress).
+        let enc_json = format!(
+            r#"{{"title":"Stream Clip","ext":"webm","requested_formats":[{{"format_id":"616","url":"http://{hls_addr}/enc.m3u8","protocol":"m3u8_native"}},{{"format_id":"251","url":"http://{hls_addr}/init","protocol":"https","filesize":5}}]}}"#
+        );
+        let fake_yt_hls = root.join("yt-dlp-hls");
+        write_exec(
+            &fake_yt_hls,
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--dump-single-json\" ]; then\n  printf '%s' '{enc_json}'\n  exit 0\nfi\nout=\"\"; info=\"\"; conc=\"\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) out=\"$2\"; shift 2;;\n    --load-info-json) info=\"$2\"; shift 2;;\n    -N) conc=\"$2\"; shift 2;;\n    *) shift;;\n  esac\ndone\n[ -n \"$info\" ] && [ -f \"$info\" ] || exit 2\n[ \"$conc\" = \"16\" ] || exit 3\nprintf 'SDM_PROG:616:4:0:8.5\\n'\nprintf 'SDM_PROG:616:8:8:0\\n'\nprintf 'SDM_PROG:251:5:5:0\\n'\nprintf '[Merger] Merging formats into \"%s\"\\n' \"$out\"\nprintf 'hello-hls!' > \"$out\"\n"
+            ),
+        );
+        let stats2 = Arc::new(Stats::default());
+        let phase2 = Arc::new(AtomicU8::new(phase::IDLE));
+        let out2 = download_with_tools(
+            &client,
+            &fake_yt_hls,
+            Some(&fake_ff),
+            "https://www.youtube.com/watch?v=hls",
+            Target::Dir(dl.clone()),
+            16,
+            VideoDownloadOpts { quality: Quality::P720, ..Default::default() },
+            Vec::new(),
+            RateLimiter::new(0),
+            stats2.clone(),
+            phase2.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let Outcome::Done(path2) = out2 else { panic!("expected Done") };
+        assert_eq!(phase::backend_label(phase2.load(Relaxed)), Some("yt-dlp"));
+        assert_eq!(std::fs::read(&path2).unwrap(), b"hello-hls!");
+        assert_eq!(stats2.downloaded(), 10);
+        assert_eq!(stats2.total(), Some(10));
+        assert!(!path2.with_extension("webm.sdm-info.json").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hls_pause_and_resume_skips_completed_segments() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let root = std::env::temp_dir().join(format!("sdm-hls-resume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let seg0_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seg0_hits_srv = seg0_hits.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let seg0_hits = seg0_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let Ok(n) = s.read(&mut buf).await else { return };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req.split_whitespace().nth(1).unwrap_or("/");
+                    if path == "/seg1_pause" {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        return;
+                    }
+                    let (status, body): (&str, Vec<u8>) = match path {
+                        "/m1.m3u8" => ("200 OK", b"#EXTM3U\n#EXTINF:5.0,\n/seg0\n#EXTINF:5.0,\n/seg1_pause\n#EXT-X-ENDLIST\n".to_vec()),
+                        "/m2.m3u8" => ("200 OK", b"#EXTM3U\n#EXTINF:5.0,\n/seg0\n#EXTINF:5.0,\n/seg1_ok\n#EXT-X-ENDLIST\n".to_vec()),
+                        "/seg0" => {
+                            let h = seg0_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            if h == 0 { ("200 OK", b"FIRST_SEG".to_vec()) } else { ("404 Not Found", Vec::new()) }
+                        }
+                        "/seg1_ok" => ("200 OK", b"_SECOND_SEG".to_vec()),
+                        _ => ("404 Not Found", Vec::new()),
+                    };
+                    let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = s.write_all(head.as_bytes()).await;
+                    let _ = s.write_all(&body).await;
+                });
+            }
+        });
+
+        let client = engine::client().unwrap();
+        let track = root.join("video.mp4");
+        let stats = Arc::new(Stats::default());
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        let st2 = stats.clone();
+        tokio::spawn(async move {
+            // Wait until seg0 finished join_next (in_flight dropped from 2 -> 1) while seg1 is stalled.
+            while st2.downloaded() == 0 || st2.connections() > 1 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            c2.cancel();
+        });
+
+        let paused = download_hls_track(
+            &client,
+            &format!("http://{addr}/m1.m3u8"),
+            Some("ytdlp:vid1:616:v"),
+            track.clone(),
+            1,
+            engine::HeaderMap::new(),
+            RateLimiter::new(0),
+            stats.clone(),
+            cancel,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(paused, Outcome::Paused));
+        assert!(with_suffix(&track, ".part").exists());
+        assert!(with_suffix(&track, ".hls.json").exists());
+
+        // Resume with a rotated manifest URL (`/m2.m3u8`) and same stable key; `/seg0` must NOT be fetched again!
+        let stats_res = Arc::new(Stats::default());
+        let done = download_hls_track(
+            &client,
+            &format!("http://{addr}/m2.m3u8"),
+            Some("ytdlp:vid1:616:v"),
+            track.clone(),
+            1,
+            engine::HeaderMap::new(),
+            RateLimiter::new(0),
+            stats_res,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(done, Outcome::Done(_)));
+        assert_eq!(std::fs::read(&track).unwrap(), b"FIRST_SEG_SECOND_SEG");
+        assert_eq!(seg0_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!with_suffix(&track, ".hls.json").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_youtube_clen_from_hls_urls() {
+        let video_seg = "https://rr1---sn-abc.googlevideo.com/videoplayback/id/123/itag/616/sgovp/clen%3D46144391%3Bdur%3D242.700%3Bgir%3Dyes/rqh/1";
+        assert_eq!(youtube_clen(video_seg), Some(46_144_391));
+
+        let both_params = "https://rr1---sn-abc.googlevideo.com/videoplayback/sgoap/clen%3D12345/sgovp/clen%3D999999%3Bdur%3D10/x";
+        assert_eq!(youtube_clen(both_params), Some(999_999));
+
+        assert_eq!(youtube_clen("https://example.com/sgovp/clen%3D46144391"), None);
+    }
+
+    #[test]
+    fn parses_video_inspection_formats_subtitles_and_chapters() {
+        let json = br#"{
+            "id": "O7cwFYAQvEU",
+            "title": "Sample Video",
+            "channel": "WIRED",
+            "extractor_key": "Youtube",
+            "duration": 243,
+            "upload_date": "20180925",
+            "view_count": 15627453,
+            "like_count": 411000,
+            "description": "Full description text.",
+            "thumbnail": "https://i.ytimg.com/vi/O7cwFYAQvEU/maxresdefault.jpg",
+            "subtitles": {
+                "en": [{"ext": "srt", "name": "English", "url": "https://example.com/en.srt"}, {"ext": "vtt", "name": "English", "url": "https://example.com/en.vtt"}],
+                "ja": [{"ext": "vtt", "name": "Japanese", "url": "https://example.com/ja.vtt"}],
+                "live_chat": [{"ext": "json", "url": "https://example.com/chat"}]
+            },
+            "automatic_captions": {
+                "fr": [{"ext": "srt", "name": "French (auto)", "url": "https://example.com/fr.srt"}]
+            },
+            "chapters": [
+                {"start_time": 0, "title": "Intro"},
+                {"start_time": 75, "title": "Middle"}
+            ],
+            "formats": [
+                {"format_id": "sb0", "protocol": "mhtml", "url": "https://example.com/sb"},
+                {"format_id": "140", "ext": "m4a", "acodec": "mp4a.40.2", "vcodec": "none", "abr": 128, "filesize": 3000000, "protocol": "https", "url": "https://example.com/140"},
+                {"format_id": "251", "ext": "webm", "acodec": "opus", "vcodec": "none", "abr": 160, "filesize": 3200000, "protocol": "https", "url": "https://example.com/251"},
+                {"format_id": "137", "ext": "mp4", "vcodec": "avc1.640028", "acodec": "none", "width": 1920, "height": 1080, "fps": 24, "tbr": 1022, "filesize": 30000000, "protocol": "https", "url": "https://example.com/137"},
+                {"format_id": "616", "ext": "mp4", "vcodec": "vp09.00.40.08", "acodec": "none", "width": 1920, "height": 1080, "fps": 24, "tbr": 3116, "format_note": "Premium", "protocol": "m3u8_native", "url": "https://example.com/616.m3u8"}
+            ]
+        }"#;
+        let info = parse_inspection("https://www.youtube.com/watch?v=O7cwFYAQvEU&list=PL1", json).unwrap();
+        assert_eq!(info.title, "Sample Video");
+        assert_eq!(info.artist.as_deref(), Some("WIRED"));
+        assert_eq!(info.duration, "4:03");
+        assert!(!info.playlist_note.is_empty());
+
+        // Top quality should be 1080p Premium HLS, followed by 1080p H.264 HTTPS, then Audio-only tracks.
+        assert_eq!(info.qualities[0].format_expr, "616+251");
+        assert_eq!(info.qualities[0].proto, "SDM HLS");
+        assert_eq!(info.qualities[1].format_expr, "137+140");
+        assert_eq!(info.qualities[1].proto, "SDM");
+        assert!(info.qualities.iter().any(|q| q.label.starts_with("Audio only")));
+
+        // Only manual subtitles (`en`, `ja`) must appear — never `automatic_captions` (`fr`) or `live_chat`.
+        let sub_langs: Vec<&str> = info.subtitles.iter().map(|s| s.lang.as_str()).collect();
+        assert_eq!(sub_langs, vec!["en", "ja"]);
+        assert_eq!(info.chapters.len(), 2);
+        assert_eq!(info.chapters[1].time, "1:15");
+        assert_eq!(info.chapters_raw[0].1, 75.0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hls_pause_preserves_pending_and_resume_never_drops_progress() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let root = std::env::temp_dir().join(format!("sdm-hls-pending-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let seg1_slow = Arc::new(AtomicBool::new(true));
+        let manifest_delay = Arc::new(AtomicBool::new(false));
+        let seg2_hits = Arc::new(AtomicUsize::new(0));
+        let seg3_hits = Arc::new(AtomicUsize::new(0));
+        let seg1_range_hits = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (s1s, md, s2h, s3h, s1rh) = (
+            seg1_slow.clone(),
+            manifest_delay.clone(),
+            seg2_hits.clone(),
+            seg3_hits.clone(),
+            seg1_range_hits.clone(),
+        );
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let (s1s, md, s2h, s3h, s1rh) = (s1s.clone(), md.clone(), s2h.clone(), s3h.clone(), s1rh.clone());
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let Ok(n) = s.read(&mut buf).await else { return };
+                    let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    let path = req.split_whitespace().nth(1).unwrap_or("/");
+                    if path == "/m.m3u8" && md.load(SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    if path == "/seg1" && s1s.load(SeqCst) {
+                        // Stream first 4 bytes of `/seg1` then stall mid-segment so Pause hits in-flight partial.
+                        let head = "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\n";
+                        let _ = s.write_all(head.as_bytes()).await;
+                        let _ = s.write_all(b"SEG1").await;
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        return;
+                    }
+                    if path == "/seg1"
+                        && let Some(start) = req
+                            .lines()
+                            .find_map(|l| l.strip_prefix("range: bytes="))
+                            .and_then(|r| r.split('-').next()?.trim().parse::<usize>().ok())
+                    {
+                        s1rh.fetch_add(1, SeqCst);
+                        let full = b"SEG1111";
+                        let slice = &full[start.min(full.len())..];
+                        let head = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            start,
+                            full.len() - 1,
+                            full.len(),
+                            slice.len()
+                        );
+                        let _ = s.write_all(head.as_bytes()).await;
+                        let _ = s.write_all(slice).await;
+                        return;
+                    }
+                    let body: Vec<u8> = match path {
+                        "/m.m3u8" => b"#EXTM3U\n#EXT-X-MAP:URI=\"/init\"\n#EXTINF:3.0,\n/seg0\n#EXTINF:3.0,\n/seg1\n#EXTINF:3.0,\n/seg2\n#EXTINF:3.0,\n/seg3\n#EXT-X-ENDLIST\n".to_vec(),
+                        "/init" => b"INIT".to_vec(),
+                        "/seg0" => b"SEG0000".to_vec(),
+                        "/seg1" => b"SEG1111".to_vec(),
+                        "/seg2" => { s2h.fetch_add(1, SeqCst); b"SEG2222".to_vec() }
+                        "/seg3" => { s3h.fetch_add(1, SeqCst); b"SEG3333".to_vec() }
+                        _ => Vec::new(),
+                    };
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = s.write_all(head.as_bytes()).await;
+                    let _ = s.write_all(&body).await;
+                });
+            }
+        });
+
+        let client = engine::client().unwrap();
+        let track = root.join("episode.mp4");
+        let stats = Arc::new(Stats::default());
+        let cancel = CancellationToken::new();
+        let expected_before_pause = (b"INIT".len() + b"SEG0000".len() + b"SEG1".len() + b"SEG2222".len() + b"SEG3333".len()) as u64;
+
+        let c2 = cancel.clone();
+        let st2 = stats.clone();
+        tokio::spawn(async move {
+            while st2.downloaded() < expected_before_pause {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            c2.cancel();
+        });
+
+        let paused = download_hls_track(
+            &client,
+            &format!("http://{addr}/m.m3u8"),
+            Some("ytdlp:xbuupjq:single:hls-1080"),
+            track.clone(),
+            5,
+            engine::HeaderMap::new(),
+            RateLimiter::new(0),
+            stats.clone(),
+            cancel,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(paused, Outcome::Paused));
+        assert_eq!(stats.downloaded(), expected_before_pause, "pause must preserve both pending AND in-flight partial bytes");
+        assert!(with_suffix(&track, ".hls.pending").exists());
+
+        // Simulate Resume: seed target `Stats` with paused total/done and delay `/m.m3u8` like real Dailymotion.
+        seg1_slow.store(false, SeqCst);
+        manifest_delay.store(true, SeqCst);
+        let parent_stats = Arc::new(Stats::default());
+        parent_stats.set_downloaded(expected_before_pause);
+        let sub = Arc::new(Stats::default());
+        let poller = ProgressPoller::start(parent_stats.clone(), vec![sub.clone()]);
+
+        let min_seen = Arc::new(std::sync::atomic::AtomicU64::new(expected_before_pause));
+        let stop_watch = CancellationToken::new();
+        let (ps_w, ms_w, sw_w) = (parent_stats.clone(), min_seen.clone(), stop_watch.clone());
+        let watcher = tokio::spawn(async move {
+            while !sw_w.is_cancelled() {
+                let cur = ps_w.downloaded();
+                let mut m = ms_w.load(SeqCst);
+                while cur < m {
+                    match ms_w.compare_exchange_weak(m, cur, SeqCst, SeqCst) {
+                        Ok(_) => break,
+                        Err(x) => m = x,
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        });
+
+        let done = download_hls_track(
+            &client,
+            &format!("http://{addr}/m.m3u8"),
+            Some("ytdlp:xbuupjq:single:hls-1080"),
+            track.clone(),
+            5,
+            engine::HeaderMap::new(),
+            RateLimiter::new(0),
+            sub.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        stop_watch.cancel();
+        let _ = watcher.await;
+        poller.finish().await;
+
+        assert!(matches!(done, Outcome::Done(_)));
+        assert!(min_seen.load(SeqCst) >= expected_before_pause, "resume dipped to {} (< {expected_before_pause})", min_seen.load(SeqCst));
+        assert_eq!(seg1_range_hits.load(SeqCst), 1, "in-flight /seg1 partial must resume via HTTP Range 206");
+        assert_eq!(seg2_hits.load(SeqCst), 1, "buffered seg2 must not be re-fetched");
+        assert_eq!(seg3_hits.load(SeqCst), 1, "buffered seg3 must not be re-fetched");
+        assert_eq!(std::fs::read(&track).unwrap(), b"INITSEG0000SEG1111SEG2222SEG3333");
+        assert!(!with_suffix(&track, ".hls.pending").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn embeds_chapters_thumbnail_and_subtitles_with_ffmpeg() {
+        let Some(ff) = find_tool("ffmpeg") else { return };
+        let root = std::env::temp_dir().join(format!("sdm-embed-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let src = root.join("src.mp4");
+        let st = std::process::Command::new(&ff)
+            .args([
+                "-y", "-v", "error",
+                "-f", "lavfi", "-i", "color=c=blue:s=64x64:d=2",
+                "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo:d=2",
+                "-c:v", "libx264", "-c:a", "aac",
+            ])
+            .arg(&src)
+            .status()
+            .unwrap();
+        if !st.success() {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+
+        // Minimal 1x1 PNG thumbnail.
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::new_rgba8(8, 8)
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+        let subs = vec![("en".into(), "srt".into(), b"1\n00:00:00,000 --> 00:00:01,500\nHello world\n".to_vec())];
+        let chapters = vec![(0.0, 1.0, "Part 1".into()), (1.0, 2.0, "Part 2".into())];
+        let meta = ("Test Title".into(), Some("Test Artist".into()));
+        let dest = root.join("out.mp4");
+
+        let out = mux_and_embed(
+            &ff,
+            MuxInputs::One { media: &src },
+            &dest,
+            "mp4",
+            &subs,
+            Some((&png_bytes, "image/png")),
+            &chapters,
+            Some(&meta),
+            true,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(out, dest);
+        assert!(dest.exists());
+
+        // Inspect resulting file with ffprobe if present.
+        if let Some(fp) = find_tool("ffprobe") {
+            let probe = std::process::Command::new(fp)
+                .args(["-v", "error", "-show_streams", "-show_chapters", "-show_format", "-of", "json"])
+                .arg(&dest)
+                .output()
+                .unwrap();
+            assert!(probe.status.success());
+            let txt = String::from_utf8_lossy(&probe.stdout);
+            assert!(txt.contains("\"attached_pic\": 1"), "missing embedded thumbnail: {txt}");
+            assert!(txt.contains("\"codec_name\": \"mov_text\""), "missing embedded subtitle: {txt}");
+            assert!(txt.contains("Part 1") && txt.contains("Part 2"), "missing chapters: {txt}");
+            assert!(txt.contains("Test Title") && txt.contains("Test Artist"), "missing metadata tags: {txt}");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[ignore = "live network smoke test against Dailymotion HLS"]
+    #[tokio::test]
+    async fn live_dailymotion_xbuupjq_pause_and_resume_preserves_progress() {
+        let url = "https://www.dailymotion.com/video/xbuupjq";
+        let root = std::env::temp_dir().join(format!("sdm-live-xbuupjq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let client = engine::client().unwrap();
+        let limiter = RateLimiter::new(0);
+
+        // 1. Run until >= 12 MB downloaded across 32 HLS connections, then pause.
+        let stats1 = Arc::new(Stats::default());
+        let phase1 = Arc::new(AtomicU8::new(phase::IDLE));
+        let cancel1 = CancellationToken::new();
+        let s1 = stats1.clone();
+        let p1 = phase1.clone();
+        let c1 = cancel1.clone();
+        let cl1 = client.clone();
+        let l1 = limiter.clone();
+        let r1 = root.clone();
+        let h1 = tokio::spawn(async move {
+            download(&cl1, url, Target::Dir(r1), 32, VideoDownloadOpts::default(), Vec::new(), l1, s1, p1, c1).await
+        });
+
+        let mut peak_before_pause = 0u64;
+        for _ in 0..600 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let d = stats1.downloaded();
+            peak_before_pause = peak_before_pause.max(d);
+            if d >= 25 * 1024 * 1024 && stats1.total().is_some() {
+                break;
+            }
+        }
+        assert!(
+            peak_before_pause >= 25 * 1024 * 1024 && stats1.total().is_some(),
+            "did not reach 25 MB + total estimate in time (peak={peak_before_pause}, total={:?})",
+            stats1.total()
+        );
+        cancel1.cancel();
+        let res1 = h1.await.unwrap().unwrap();
+        assert!(matches!(res1, Outcome::Paused), "expected Paused, got {res1:?}");
+
+        let paused_done = stats1.downloaded();
+        let paused_total = stats1.total().unwrap_or(0);
+        let target_path = stats1.info().expect("info should be set").path.clone();
+        println!("LIVE RUN 1: peak_before_pause={peak_before_pause}, paused_done={paused_done}, paused_total={paused_total}, path={}", target_path.display());
+        assert!(paused_done >= peak_before_pause, "PAUSE DROPPED PROGRESS: peak={peak_before_pause}, paused_done={paused_done}");
+        assert!(paused_total > paused_done);
+
+        // Also check saved_progress matches paused_done closely (no missing in-flight partials).
+        let (disk_done, _disk_est) = saved_progress(&target_path).expect("saved_progress must exist");
+        println!("DISK SAVED: disk_done={disk_done}");
+        assert!(disk_done >= peak_before_pause, "disk saved_progress dropped: disk_done={disk_done} < peak={peak_before_pause}");
+
+        // 2. Resume with same Target::File and fresh Stats pre-seeded like Ctl::start.
+        let stats2 = Arc::new(Stats::default());
+        stats2.set_info(Info {
+            path: target_path.clone(),
+            filename: target_path.file_name().unwrap().to_string_lossy().into_owned(),
+            total: Some(paused_total),
+        });
+        stats2.set_total_approx(paused_total, true);
+        stats2.set_downloaded(paused_done);
+
+        let phase2 = Arc::new(AtomicU8::new(phase::IDLE));
+        let cancel2 = CancellationToken::new();
+        let min_seen = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+        let stop_watch = CancellationToken::new();
+        let w = tokio::spawn({
+            let s = stats2.clone();
+            let m = min_seen.clone();
+            let sw = stop_watch.clone();
+            async move {
+                loop {
+                    m.fetch_min(s.downloaded(), std::sync::atomic::Ordering::SeqCst);
+                    tokio::select! {
+                        _ = sw.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                    }
+                }
+            }
+        });
+
+        let s2 = stats2.clone();
+        let p2 = phase2.clone();
+        let c2 = cancel2.clone();
+        let cl2 = client.clone();
+        let l2 = limiter.clone();
+        let tp2 = target_path.clone();
+        let h2 = tokio::spawn(async move {
+            download(&cl2, url, Target::File(tp2), 32, VideoDownloadOpts::default(), Vec::new(), l2, s2, p2, c2).await
+        });
+
+        let mut resumed_peak = paused_done;
+        for _ in 0..300 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let d = stats2.downloaded();
+            resumed_peak = resumed_peak.max(d);
+            if d >= paused_done + 6 * 1024 * 1024 {
+                break;
+            }
+        }
+        cancel2.cancel();
+        let res2 = h2.await.unwrap().unwrap();
+        stop_watch.cancel();
+        let _ = w.await;
+        assert!(matches!(res2, Outcome::Paused));
+        let paused2_done = stats2.downloaded();
+        let min_d = min_seen.load(std::sync::atomic::Ordering::SeqCst);
+        println!("LIVE RUN 2: min_seen={min_d}, resumed_peak={resumed_peak}, paused2_done={paused2_done}");
+        assert!(min_d >= paused_done, "RESUME DROPPED BELOW PAUSED: min_seen={min_d} < paused_done={paused_done}");
+        assert!(paused2_done >= resumed_peak, "2ND PAUSE DROPPED: paused2_done={paused2_done} < resumed_peak={resumed_peak}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn auth_error_detection_and_netscape_cookies() {
+        assert!(is_auth_required_error(
+            "[youtube] dB6sowSVcZw: Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies"
+        ));
+        assert!(!is_auth_required_error("HTTP Error 404: Not Found"));
+        let formatted = format_ytdlp_error("ERROR: Sign in to confirm you’re not a bot. See https://github.com/yt-dlp/yt-dlp/wiki/FAQ");
+        assert!(!formatted.contains("https://github.com"), "should hide raw wiki links: {formatted}");
+        assert!(formatted.to_ascii_lowercase().contains("browser"));
+        assert!(is_auth_required_error(&formatted));
+
+        let hdrs = vec![("Cookie".into(), "SID=abc123; HSID=xyz".into())];
+        let guard = temp_netscape_cookies("https://www.youtube.com/watch?v=dQw4w9WgXcQ", &hdrs).unwrap();
+        let txt = std::fs::read_to_string(&guard.0).unwrap();
+        assert!(txt.contains(".www.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc123"));
+        assert!(txt.contains("HSID\txyz"));
+        let p = guard.0.clone();
+        drop(guard);
+        assert!(!p.exists());
+    }
+
+    #[tokio::test]
+    async fn two_track_resume_never_dips_when_one_track_already_done() {
+        let target = Arc::new(Stats::default());
+        target.set_total(1000);
+        target.set_downloaded(700);
+
+        let sv = Arc::new(Stats::default());
+        let sa = Arc::new(Stats::default());
+        sv.set_total(900);
+        sa.set_total(100);
+
+        let poller = ProgressPoller::start(target.clone(), vec![sv.clone(), sa.clone()]);
+        // Audio track finishes immediately while video track is still probing (`sv.downloaded == 0`).
+        sa.set_progress(100, 0, 0);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            target.downloaded() >= 700,
+            "staggered 2-track resume must never dip below floor (got {})",
+            target.downloaded()
+        );
+
+        // Video track restores 600 saved bytes and begins downloading new bytes.
+        sv.set_progress(600, 0, 4);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(target.downloaded(), 700);
+
+        sv.set_progress(650, 50, 4);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(target.downloaded(), 750);
+
+        poller.finish().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn two_track_expiry_and_failure_preserve_partials_and_resume() {
+        let root = std::env::temp_dir().join(format!("sdm-ytdlp-expiry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dl = root.join("dl");
+        std::fs::create_dir_all(&dl).unwrap();
+
+        let v_size = 400_000u64;
+        let a_size = 40_000u64;
+        let srv_v_slow = testkit::serve(testkit::Cfg {
+            bps: 120_000,
+            slow_first_only: true,
+            ..testkit::Cfg::new(v_size)
+        });
+        let srv_v_fast = testkit::serve(testkit::Cfg::new(v_size));
+        let srv_v_403 = testkit::serve(testkit::Cfg {
+            require: Some(("x-fresh".into(), "yes".into())),
+            ..testkit::Cfg::new(v_size)
+        });
+        let srv_a = testkit::serve(testkit::Cfg::new(a_size));
+
+        // Fake ffmpeg that concatenates video + audio bytes so we verify exact reassembly.
+        let fake_ff = root.join("ffmpeg");
+        std::fs::write(
+            &fake_ff,
+            "#!/bin/sh\nin1=\"\"; in2=\"\"\nfor a in \"$@\"; do :; done\nwhile [ $# -gt 1 ]; do\n  if [ \"$1\" = \"-i\" ]; then\n    if [ -z \"$in1\" ]; then in1=\"$2\"; else in2=\"$2\"; fi\n    shift 2\n  else\n    shift\n  fi\ndone\nout=\"$1\"\ncat \"$in1\" \"$in2\" > \"$out\"\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_ff, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let write_yt = |name: &str, v_url: &str| {
+            let p = root.join(name);
+            let json = format!(
+                r#"{{"id":"exp1","title":"Expiry Clip","ext":"mp4","requested_formats":[{{"format_id":"137","url":"{v_url}","ext":"mp4","protocol":"https","filesize":{v_size}}},{{"format_id":"140","url":"{}","ext":"m4a","protocol":"https","filesize":{a_size}}}]}}"#,
+                srv_a.url("audio"),
+            );
+            std::fs::write(
+                &p,
+                format!("#!/bin/sh\nif [ \"$1\" = \"--dump-single-json\" ]; then\n  printf '%s' '{json}'\n  exit 0\nfi\nexit 99\n"),
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            (p, json)
+        };
+
+        let (yt_slow, _) = write_yt("yt-slow", &srv_v_slow.url("video"));
+        let (yt_403, json_403) = write_yt("yt-403", &srv_v_403.url("video"));
+        let (yt_fresh, _) = write_yt("yt-fresh", &srv_v_fast.url("video"));
+
+        let client = engine::client().unwrap();
+        let dest = dl.join("Expiry Clip.mp4");
+        let v_part = with_suffix(&dest, ".sdm-v.mp4.part");
+        let a_done = with_suffix(&dest, ".sdm-a.m4a");
+
+        // 1. Download partial video (~120 KB/s) + completed audio (40 KB), then pause.
+        let cancel = CancellationToken::new();
+        let st1 = Arc::new(Stats::default());
+        let ph1 = Arc::new(AtomicU8::new(phase::IDLE));
+        let fut = tokio::spawn({
+            let cl = client.clone();
+            let ff1 = fake_ff.clone();
+            let d = dest.clone();
+            let s = st1.clone();
+            let p = ph1.clone();
+            let c = cancel.clone();
+            async move {
+                download_with_tools(
+                    &cl,
+                    &yt_slow,
+                    Some(&ff1),
+                    "https://www.youtube.com/watch?v=exp1",
+                    Target::File(d),
+                    1,
+                    VideoDownloadOpts::default(),
+                    Vec::new(),
+                    RateLimiter::new(0),
+                    s,
+                    p,
+                    c,
+                )
+                .await
+            }
+        });
+        for _ in 0..80 {
+            if a_done.exists() && st1.downloaded() > a_size + 32_768 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        cancel.cancel();
+        assert!(matches!(fut.await.unwrap().unwrap(), Outcome::Paused));
+        assert!(a_done.exists(), "audio track should be finished on disk");
+        assert!(v_part.exists(), "video partial should be present on disk");
+        let saved_v = engine::saved_progress(&with_suffix(&dest, ".sdm-v.mp4")).expect("saved video progress").0;
+        assert!(saved_v > 0 && saved_v < v_size);
+
+        // 2. A fresh-extraction failure (403 on video track) must preserve BOTH tracks cleanly (no cleanup wipe!).
+        let err_res = download_with_tools(
+            &client,
+            &yt_403,
+            Some(&fake_ff),
+            "https://www.youtube.com/watch?v=exp1",
+            Target::File(dest.clone()),
+            4,
+            VideoDownloadOpts::default(),
+            Vec::new(),
+            RateLimiter::new(0),
+            Arc::new(Stats::default()),
+            Arc::new(AtomicU8::new(phase::IDLE)),
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(err_res, Err(Error::Http(s)) if s.as_u16() == 403));
+        assert!(a_done.exists(), "finished audio track must NOT be deleted on failure");
+        assert!(v_part.exists(), "partial video track must NOT be deleted on failure");
+        assert_eq!(engine::saved_progress(&with_suffix(&dest, ".sdm-v.mp4")).unwrap().0, saved_v);
+
+        // 3. Stale `pre_extract` returning 403 discards expired URLs, re-extracts fresh ones, skips finished audio, and completes.
+        let extract_stale: Extract = serde_json::from_str(&json_403).unwrap();
+        let stale_pre = Arc::new(PreExtracted {
+            id: extract_stale.id,
+            title: "Expiry Clip".into(),
+            ext: "mp4".into(),
+            tracks: extract_stale.requested_formats.unwrap(),
+            single: None,
+            raw_json: json_403.into_bytes(),
+        });
+        let audio_hits_before = srv_a.hits();
+        let done_res = download_with_tools(
+            &client,
+            &yt_fresh,
+            Some(&fake_ff),
+            "https://www.youtube.com/watch?v=exp1",
+            Target::File(dest.clone()),
+            4,
+            VideoDownloadOpts { pre_extract: Some(stale_pre), ..Default::default() },
+            Vec::new(),
+            RateLimiter::new(0),
+            Arc::new(Stats::default()),
+            Arc::new(AtomicU8::new(phase::IDLE)),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(done_res, Outcome::Done(ref p) if p == &dest));
+        assert_eq!(srv_a.hits(), audio_hits_before, "completed audio track must not be re-fetched");
+        let mut expected_bytes = testkit::expected(v_size);
+        expected_bytes.extend_from_slice(&testkit::expected(a_size));
+        assert_eq!(std::fs::read(&dest).unwrap(), expected_bytes);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[ignore = "live network smoke test for YouTube bot-check recovery & download"]
+    #[tokio::test]
+    async fn live_youtube_bot_recovery_and_download() {
+        let url = "https://youtu.be/dB6sowSVcZw";
+        let root = std::env::temp_dir().join(format!("sdm-live-yt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let client = engine::client().unwrap();
+        let cancel = CancellationToken::new();
+
+        // Start with empty cookies (zero user setup) to verify automatic recovery on Linux.
+        let info = inspect(&client, url, "", &[], &cancel).await.unwrap().expect("inspection completed");
+        println!(
+            "LIVE YT INSPECT: title={:?}, qualities={}, resolved_cookies={:?}",
+            info.title,
+            info.qualities.len(),
+            info.resolved_cookies
+        );
+        assert!(info.qualities.len() >= 3, "expected real resolutions beyond storyboard: {}", info.qualities.len());
+
+        // Pick the smallest non-storyboard option (audio-only) to download end-to-end quickly.
+        let chosen = info
+            .qualities
+            .iter()
+            .rev()
+            .find(|q| q.pre_extract.is_some())
+            .expect("must have pre-extracted format");
+        println!("LIVE YT DOWNLOAD PICK: {} ({}) size={}", chosen.label, chosen.detail, chosen.size);
+
+        let stats = Arc::new(Stats::default());
+        let phase = Arc::new(AtomicU8::new(phase::IDLE));
+        let opts = VideoDownloadOpts {
+            quality: Quality::Audio,
+            format_expr: Some(chosen.format_expr.clone()),
+            pre_extract: chosen.pre_extract.clone(),
+            prefs: VideoPrefs { cookies: info.resolved_cookies.clone(), ..Default::default() },
+            ..Default::default()
+        };
+        let outcome = download(&client, url, Target::Dir(root.clone()), 16, opts, Vec::new(), RateLimiter::new(0), stats.clone(), phase, cancel)
+            .await
+            .unwrap();
+        match outcome {
+            Outcome::Done(path) => {
+                let len = std::fs::metadata(&path).unwrap().len();
+                println!("LIVE YT DONE: path={}, bytes={len}", path.display());
+                assert!(len > 100 * 1024, "downloaded file too small: {len}");
+            }
+            other => panic!("expected Outcome::Done, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

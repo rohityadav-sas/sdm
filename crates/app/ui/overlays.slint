@@ -1,5 +1,6 @@
 import { Theme } from "theme.slint";
-import { IconButton, Button, Entry, ConnSlider, Card } from "components.slint";
+import { IconButton, Button, Entry, ConnSlider, Segmented, Card, Toggle } from "components.slint";
+import { VideoQualityOption, VideoSubtitleItem, VideoChapterItem } from "types.slint";
 
 /// "New download" dialog.
 export component AddDialog inherits Rectangle {
@@ -7,8 +8,12 @@ export component AddDialog inherits Rectangle {
     in-out property <string> url;
     in-out property <string> folder;
     in-out property <int> conns: 16;
-    callback submit(string, string, int);
+    in-out property <int> quality: 0;
+    in-out property <bool> is-video: false;
+    callback submit(string, string, int, int);
+    callback url-edited(string);
     callback browse();
+    callback inspect-video(string);
     callback close();
 
     property <float> p: root.open ? 1.0 : 0.0;
@@ -18,6 +23,9 @@ export component AddDialog inherits Rectangle {
         if (root.open) {
             url-entry.focus-input();
         }
+    }
+    changed url => {
+        root.url-edited(root.url);
     }
 
     Rectangle {
@@ -65,7 +73,7 @@ export component AddDialog inherits Rectangle {
                     text <=> root.url;
                     placeholder: "Link";
                     icon: @image-url("icons/link.svg");
-                    accepted(t) => { root.submit(root.url, root.folder, root.conns); }
+                    accepted(t) => { root.submit(root.url, root.folder, root.conns, root.quality); }
                 }
 
                 Card {
@@ -83,6 +91,22 @@ export component AddDialog inherits Rectangle {
                                     Text { text: root.folder; color: Theme.dim; font-size: 13px; overflow: elide; }
                                 }
                                 VerticalLayout { alignment: center; Button { text: "Choose…"; clicked => { root.browse(); } } }
+                            }
+                        }
+                        if root.is-video : Rectangle { height: 1px; background: Theme.separator; }
+                        if root.is-video : Rectangle {
+                            height: 80px;
+                            VerticalLayout {
+                                padding-left: 16px;
+                                padding-right: 16px;
+                                padding-top: 10px;
+                                padding-bottom: 10px;
+                                spacing: 8px;
+                                Text { text: "Video quality"; color: Theme.fg; font-size: 15px; }
+                                Segmented {
+                                    options: ["Best", "1080p", "720p", "480p", "Audio"];
+                                    current <=> root.quality;
+                                }
                             }
                         }
                         Rectangle { height: 1px; background: Theme.separator; }
@@ -107,8 +131,10 @@ export component AddDialog inherits Rectangle {
                 HorizontalLayout {
                     spacing: 10px;
                     alignment: end;
+                    if root.is-video : Button { text: "All Video Info…"; clicked => { root.inspect-video(root.url); } }
+                    if root.is-video : Rectangle { horizontal-stretch: 1; }
                     Button { text: "Cancel"; clicked => { root.close(); } }
-                    Button { text: "Download"; suggested: true; clicked => { root.submit(root.url, root.folder, root.conns); } }
+                    Button { text: "Download"; suggested: true; clicked => { root.submit(root.url, root.folder, root.conns, root.quality); } }
                 }
             }
         }
@@ -141,5 +167,451 @@ export component Toast inherits Rectangle {
         interval: 2800ms;
         running: root.shown;
         triggered => { root.shown = false; }
+    }
+}
+
+/// Rich yt-dlp inspector dialog opened when pasting a video URL.
+export component VideoDialog inherits Rectangle {
+    in-out property <bool> open: false;
+    in-out property <string> url;
+    in-out property <string> folder;
+    in-out property <int> conns: 16;
+    in property <bool> loading: false;
+    in property <string> error;
+    in property <bool> auth-required: false;
+    in property <[string]> cookie-browsers;
+    in-out property <int> selected-browser: 0;
+    in property <string> title;
+    in property <string> extractor;
+    in property <string> stats-line;
+    in property <string> duration;
+    in property <string> live-badge;
+    in property <string> playlist-note;
+    in property <image> thumbnail;
+    in property <bool> has-thumbnail: false;
+    in property <[VideoQualityOption]> qualities;
+    in-out property <int> selected-quality: 0;
+    in property <[VideoSubtitleItem]> subtitles;
+    in-out property <int> sub-mode: 0; // 0 = Embed, 1 = Save SRT, 2 = Save VTT
+    in property <[VideoChapterItem]> chapters;
+    in-out property <bool> embed-thumbnail: false;
+    in-out property <bool> embed-chapters: false;
+    in-out property <bool> embed-metadata: true;
+    in-out property <int> tab: 0;
+
+    callback close();
+    callback refetch(string);
+    callback retry-with-browser(int);
+    callback pick-cookies-file();
+    callback browse();
+    callback toggle-subtitle(int);
+    callback set-all-subtitles(bool);
+    callback submit();
+
+    property <float> p: root.open ? 1.0 : 0.0;
+    animate p { duration: 200ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+    visible: root.p > 0.001;
+
+    Rectangle {
+        background: #000000;
+        opacity: 0.45 * root.p;
+        TouchArea { enabled: root.open; clicked => { root.close(); } }
+    }
+
+    Rectangle {
+        width: min(760px, root.width - 48px);
+        height: min(630px, root.height - 48px);
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2 + (1 - root.p) * 16px;
+        opacity: root.p;
+        transform-scale: 0.97 + 0.03 * root.p;
+        background: Theme.window;
+        border-radius: 16px;
+        border-width: 1px;
+        border-color: Theme.border;
+        drop-shadow-blur: 40px;
+        drop-shadow-color: #00000070;
+        drop-shadow-offset-y: 12px;
+
+        TouchArea { }
+        FocusScope {
+            key-pressed(event) => {
+                if (event.text == Key.Escape && root.open) {
+                    root.close();
+                    return accept;
+                }
+                return reject;
+            }
+
+            VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    height: 34px;
+                    spacing: 8px;
+                    if root.extractor != "" : Rectangle {
+                        width: ext-lbl.preferred-width + 16px;
+                        height: 24px;
+                        y: 5px;
+                        border-radius: 6px;
+                        background: Theme.accent.with-alpha(0.16);
+                        ext-lbl := Text { text: root.extractor; color: Theme.accent; font-size: 12px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                    }
+                    if root.extractor == "" : Rectangle { width: 34px; }
+                    Text { text: "Video Download Options"; color: Theme.fg; font-size: 16px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; horizontal-stretch: 1; }
+                    IconButton { icon: @image-url("icons/x.svg"); clicked => { root.close(); } }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    Entry {
+                        horizontal-stretch: 1;
+                        text <=> root.url;
+                        placeholder: "Video link";
+                        icon: @image-url("icons/link.svg");
+                        accepted(t) => { root.refetch(t); }
+                    }
+                    Button { height: 40px; text: "Fetch"; clicked => { root.refetch(root.url); } }
+                }
+
+                if root.loading : Card {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 12px;
+                        padding: 24px;
+                        if root.thumbnail.width > 0 : HorizontalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 192px;
+                                height: 108px;
+                                border-radius: 8px;
+                                clip: true;
+                                Image { width: parent.width; height: parent.height; source: root.thumbnail; image-fit: cover; }
+                            }
+                        }
+                        if root.title != "" : Text { text: root.title; color: Theme.fg; font-size: 14px; font-weight: 700; horizontal-alignment: center; wrap: word-wrap; }
+                        Text { text: "Fetching download formats, manual subtitles & chapters…"; color: Theme.dim; font-size: 13px; horizontal-alignment: center; wrap: word-wrap; }
+                    }
+                }
+
+                if !root.loading && root.error != "" : Card {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 12px;
+                        padding: 24px;
+                        Text {
+                            text: root.auth-required ? "Sign-in verification required" : "Couldn't inspect video";
+                            color: root.auth-required ? Theme.fg : Theme.error;
+                            font-size: 15px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                        }
+                        Text { text: root.error; color: Theme.dim; font-size: 13px; horizontal-alignment: center; wrap: word-wrap; }
+                        if root.auth-required && root.cookie-browsers.length > 0 : HorizontalLayout {
+                            alignment: center;
+                            spacing: 8px;
+                            for b[idx] in root.cookie-browsers : Rectangle {
+                                height: 32px;
+                                width: b-lbl.preferred-width + 24px;
+                                border-radius: 16px;
+                                border-width: 1px;
+                                border-color: root.selected-browser == idx ? Theme.accent : Theme.border;
+                                background: root.selected-browser == idx ? Theme.accent.with-alpha(0.16) : b-ta.has-hover ? Theme.control-hover : Theme.control;
+                                b-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.selected-browser = idx; }
+                                }
+                                b-lbl := Text {
+                                    text: b;
+                                    color: root.selected-browser == idx ? Theme.accent-text : Theme.fg;
+                                    font-size: 13px;
+                                    font-weight: root.selected-browser == idx ? 700 : 500;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            alignment: center;
+                            spacing: 10px;
+                            if root.auth-required && root.cookie-browsers.length > 0 : Button {
+                                text: "Use " + root.cookie-browsers[clamp(root.selected-browser, 0, root.cookie-browsers.length - 1)] + " & Retry";
+                                suggested: true;
+                                clicked => { root.retry-with-browser(root.selected-browser); }
+                            }
+                            if root.auth-required : Button {
+                                text: "cookies.txt…";
+                                clicked => { root.pick-cookies-file(); }
+                            }
+                            Button {
+                                text: "Retry";
+                                suggested: !root.auth-required || root.cookie-browsers.length == 0;
+                                clicked => { root.refetch(root.url); }
+                            }
+                        }
+                    }
+                }
+
+                if !root.loading && root.error == "" : VerticalLayout {
+                    vertical-stretch: 1;
+                    spacing: 10px;
+
+                    Card {
+                        HorizontalLayout {
+                            padding: 12px;
+                            spacing: 14px;
+                            Rectangle {
+                                width: 192px;
+                                height: 108px;
+                                border-radius: 8px;
+                                clip: true;
+                                background: Theme.control;
+                                if root.thumbnail.width > 0 : Image {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    source: root.thumbnail;
+                                    image-fit: cover;
+                                }
+                                if root.thumbnail.width == 0 : Image {
+                                    width: 32px;
+                                    height: 32px;
+                                    source: @image-url("icons/video.svg");
+                                    colorize: Theme.dim;
+                                }
+                                if root.duration != "" : Rectangle {
+                                    x: parent.width - dur-lbl.preferred-width - 14px;
+                                    y: parent.height - 24px;
+                                    width: dur-lbl.preferred-width + 10px;
+                                    height: 20px;
+                                    border-radius: 4px;
+                                    background: #000000cc;
+                                    dur-lbl := Text { text: root.duration; color: #ffffff; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                                }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 5px;
+                                alignment: center;
+                                Text { text: root.title; color: Theme.fg; font-size: 15px; font-weight: 700; wrap: word-wrap; max-height: 44px; overflow: elide; }
+                                if root.stats-line != "" : Text { text: root.stats-line; color: Theme.dim; font-size: 12px; overflow: elide; }
+                                if root.live-badge != "" : Text { text: root.live-badge; color: Theme.accent; font-size: 12px; font-weight: 600; overflow: elide; }
+                                if root.playlist-note != "" : Text { text: root.playlist-note; color: Theme.accent; font-size: 12px; overflow: elide; }
+                            }
+                        }
+                    }
+
+                    Segmented {
+                        options: [
+                            "Quality (" + root.qualities.length + ")",
+                            "Subtitles (" + root.subtitles.length + ")",
+                            "Chapters & Embeds (" + root.chapters.length + ")"
+                        ];
+                        current <=> root.tab;
+                    }
+
+                    Card {
+                        vertical-stretch: 1;
+                        clip: true;
+
+                        if root.tab == 0 : VerticalLayout {
+                            Flickable {
+                                vertical-stretch: 1;
+                                content-height: qlist.preferred-height;
+                                qlist := VerticalLayout {
+                                    for q[i] in root.qualities : Rectangle {
+                                        height: 46px;
+                                        background: root.selected-quality == i ? Theme.selected : qta.has-hover ? Theme.hover : transparent;
+                                        if i > 0 : Rectangle { y: 0; height: 1px; background: Theme.separator; }
+                                        HorizontalLayout {
+                                            padding-left: 14px;
+                                            padding-right: 14px;
+                                            spacing: 10px;
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Rectangle {
+                                                    width: 16px;
+                                                    height: 16px;
+                                                    border-radius: 8px;
+                                                    border-width: 2px;
+                                                    border-color: root.selected-quality == i ? Theme.accent : Theme.dim;
+                                                    if root.selected-quality == i : Rectangle { x: 4px; y: 4px; width: 8px; height: 8px; border-radius: 4px; background: Theme.accent; }
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                alignment: center;
+                                                Text { text: q.label; color: Theme.fg; font-size: 13px; font-weight: root.selected-quality == i ? 700 : 500; overflow: elide; }
+                                                Text { text: q.detail; color: Theme.dim; font-size: 12px; overflow: elide; }
+                                            }
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Rectangle {
+                                                    width: ptxt.preferred-width + 12px;
+                                                    height: 20px;
+                                                    border-radius: 5px;
+                                                    background: Theme.control;
+                                                    ptxt := Text { text: q.proto; color: Theme.dim; font-size: 11px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                                                }
+                                            }
+                                            Text { text: q.size; color: Theme.fg; font-size: 13px; font-weight: 600; vertical-alignment: center; min-width: 68px; horizontal-alignment: right; }
+                                        }
+                                        qta := TouchArea { clicked => { root.selected-quality = i; } }
+                                    }
+                                }
+                            }
+                            Rectangle { height: 1px; background: Theme.separator; }
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                padding-top: 8px;
+                                padding-bottom: 8px;
+                                spacing: 12px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    Text { text: "Save to"; color: Theme.fg; font-size: 13px; font-weight: 600; }
+                                    Text { text: root.folder; color: Theme.dim; font-size: 12px; overflow: elide; }
+                                }
+                                VerticalLayout { alignment: center; Button { text: "Choose…"; clicked => { root.browse(); } } }
+                                Rectangle { width: 1px; background: Theme.separator; }
+                                VerticalLayout {
+                                    width: 150px;
+                                    alignment: center;
+                                    HorizontalLayout {
+                                        Text { text: "Connections"; color: Theme.fg; font-size: 12px; horizontal-stretch: 1; }
+                                        Text { text: root.conns + ""; color: Theme.dim; font-size: 12px; }
+                                    }
+                                    ConnSlider { value <=> root.conns; }
+                                }
+                            }
+                        }
+
+                        if root.tab == 1 : VerticalLayout {
+                            if root.subtitles.length == 0 : VerticalLayout {
+                                vertical-stretch: 1;
+                                alignment: center;
+                                padding: 24px;
+                                spacing: 6px;
+                                Text { text: "No manual subtitles available"; color: Theme.fg; font-size: 14px; font-weight: 600; horizontal-alignment: center; }
+                                Text { text: "Auto-generated captions are excluded — only creator-uploaded subtitles are listed here."; color: Theme.dim; font-size: 12px; horizontal-alignment: center; wrap: word-wrap; }
+                            }
+                            if root.subtitles.length > 0 : HorizontalLayout {
+                                padding: 10px;
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                spacing: 8px;
+                                Text { text: "Actual subtitles only"; color: Theme.dim; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; }
+                                Segmented { width: 220px; height: 30px; options: ["Embed", "Save .srt", "Save .vtt"]; current <=> root.sub-mode; }
+                                Button { text: "All"; clicked => { root.set-all-subtitles(true); } }
+                                Button { text: "Clear"; clicked => { root.set-all-subtitles(false); } }
+                            }
+                            if root.subtitles.length > 0 : Rectangle { height: 1px; background: Theme.separator; }
+                            if root.subtitles.length > 0 : Flickable {
+                                vertical-stretch: 1;
+                                content-height: slist.preferred-height;
+                                slist := VerticalLayout {
+                                    for s[i] in root.subtitles : Rectangle {
+                                        height: 40px;
+                                        background: sta.has-hover ? Theme.hover : transparent;
+                                        if i > 0 : Rectangle { y: 0; height: 1px; background: Theme.separator; }
+                                        HorizontalLayout {
+                                            padding-left: 14px;
+                                            padding-right: 14px;
+                                            spacing: 10px;
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Rectangle {
+                                                    width: 16px;
+                                                    height: 16px;
+                                                    border-radius: 4px;
+                                                    border-width: 2px;
+                                                    border-color: s.selected ? Theme.accent : Theme.dim;
+                                                    background: s.selected ? Theme.accent : transparent;
+                                                }
+                                            }
+                                            Text { text: s.name + " (" + s.lang + ")"; color: Theme.fg; font-size: 13px; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                                            Text { text: s.exts; color: Theme.dim; font-size: 12px; vertical-alignment: center; }
+                                        }
+                                        sta := TouchArea { clicked => { root.toggle-subtitle(i); } }
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.tab == 2 : VerticalLayout {
+                            HorizontalLayout {
+                                padding: 10px;
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                spacing: 14px;
+                                if root.has-thumbnail : HorizontalLayout {
+                                    spacing: 8px;
+                                    VerticalLayout { alignment: center; Text { text: "Embed thumbnail"; color: Theme.fg; font-size: 13px; } }
+                                    VerticalLayout { alignment: center; Toggle { checked <=> root.embed-thumbnail; } }
+                                }
+                                if root.chapters.length > 0 : HorizontalLayout {
+                                    spacing: 8px;
+                                    VerticalLayout { alignment: center; Text { text: "Embed chapters (" + root.chapters.length + ")"; color: Theme.fg; font-size: 13px; } }
+                                    VerticalLayout { alignment: center; Toggle { checked <=> root.embed-chapters; } }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    VerticalLayout { alignment: center; Text { text: "Embed title & artist"; color: Theme.fg; font-size: 13px; } }
+                                    VerticalLayout { alignment: center; Toggle { checked <=> root.embed-metadata; } }
+                                }
+                            }
+                            Rectangle { height: 1px; background: Theme.separator; }
+                            if root.chapters.length == 0 : VerticalLayout {
+                                vertical-stretch: 1;
+                                alignment: center;
+                                padding: 20px;
+                                Text { text: "No chapters in this video"; color: Theme.dim; font-size: 13px; horizontal-alignment: center; }
+                            }
+                            if root.chapters.length > 0 : Flickable {
+                                vertical-stretch: 1;
+                                content-height: clist.preferred-height;
+                                clist := VerticalLayout {
+                                    for c[i] in root.chapters : Rectangle {
+                                        min-height: 34px;
+                                        if i > 0 : Rectangle { y: 0; height: 1px; background: Theme.separator; }
+                                        HorizontalLayout {
+                                            padding-left: 14px;
+                                            padding-right: 14px;
+                                            padding-top: 7px;
+                                            padding-bottom: 7px;
+                                            spacing: 12px;
+                                            Text { text: c.time; color: Theme.accent; font-size: 12px; font-weight: 700; min-width: 52px; vertical-alignment: center; }
+                                            Text { text: c.title; color: Theme.fg; font-size: 13px; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: end;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.loading ? "Inspecting…"
+                            : root.error != "" ? ""
+                            : root.qualities.length > 0
+                                ? root.qualities[clamp(root.selected-quality, 0, root.qualities.length - 1)].label + " · " + root.qualities[clamp(root.selected-quality, 0, root.qualities.length - 1)].size
+                                : "";
+                        color: Theme.dim;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Button { text: "Cancel"; clicked => { root.close(); } }
+                    if !root.loading && root.error == "" : Button { text: "Download"; suggested: true; clicked => { root.submit(); } }
+                }
+            }
+        }
     }
 }

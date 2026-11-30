@@ -104,7 +104,7 @@ fn is_bidi_or_format(c: char) -> bool {
 }
 
 /// A server-supplied name must never escape the download folder or break on any OS.
-pub(crate) fn sanitize(name: &str) -> String {
+pub fn sanitize(name: &str) -> String {
     let cleaned: String = name
         .chars()
         .filter(|&c| !is_bidi_or_format(c))

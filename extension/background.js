@@ -75,7 +75,8 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
   if (api.contextMenus && api.contextMenus.onClicked) {
     api.contextMenus.onClicked.addListener((info) => {
       if (info.menuItemId !== 'sdm-download') return;
-      V.captureLink(info.linkUrl || info.srcUrl, info.pageUrl).catch(() => {});
+      const target = [info.linkUrl, info.srcUrl, info.pageUrl].find(V.isCapturableUrl);
+      if (target) V.captureLink(target, info.pageUrl).catch(() => {});
     });
   }
 })();

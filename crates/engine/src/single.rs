@@ -18,7 +18,7 @@ pub(crate) async fn run(
     cancel: &CancellationToken,
 ) -> Result<Outcome> {
     // Written so the next attempt finds the same file name again.
-    save_meta(&paths.meta, &Meta::new(&req.url, &p, None)).await?;
+    save_meta(&paths.meta, &Meta::new(req.resume_key(), &p, None)).await?;
     if let Some(t) = p.total
         && let Some(dir) = paths.dest.parent()
     {

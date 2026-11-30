@@ -111,6 +111,29 @@ pub fn uninstall_native_host() -> Vec<String> {
     browsers().into_iter().filter(|b| std::fs::remove_file(manifest_file(b)).is_ok()).map(|b| b.name.to_string()).collect()
 }
 
+/// Map a detected browser to `yt-dlp`'s `--cookies-from-browser` identifier.
+pub fn ytdlp_browser_key(b: &Browser) -> &'static str {
+    match b.name {
+        "Google Chrome" => "chrome",
+        "Chromium" => "chromium",
+        "Brave" => "brave",
+        "Microsoft Edge" => "edge",
+        "Vivaldi" => "vivaldi",
+        "Opera" => "opera",
+        "Firefox" => "firefox",
+        _ => "chrome",
+    }
+}
+
+/// Browsers detected on this machine as `(display_name, yt-dlp browser key)`.
+pub fn cookie_browsers() -> Vec<(&'static str, &'static str)> {
+    browsers()
+        .into_iter()
+        .filter(|b| cfg!(windows) || b.detect.exists())
+        .map(|b| (b.name, ytdlp_browser_key(&b)))
+        .collect()
+}
+
 /// Is the host registered with at least one installed browser?
 pub fn is_installed() -> bool {
     browsers().iter().any(|b| manifest_file(b).exists())

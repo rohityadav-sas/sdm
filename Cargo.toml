@@ -12,6 +12,7 @@ rust-version = "1.95"
 anyhow = "1"
 dirs = "7"
 fs4 = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 interprocess = "2"
 percent-encoding = "2"
 png = "0.17"
