@@ -115,13 +115,10 @@ export component MainWindow inherits Window {
     in-out property <bool> video-dialog-embed-chapters: false;
     in-out property <bool> video-dialog-embed-metadata: true;
     in-out property <int> video-dialog-tab: 0;
-    in-out property <int> default-video-quality: 0;
-    in property <string> video-cookie-status: "Off";
-    in property <int> video-cookie-browser-idx: 0;
-    in property <string> video-tools-status: "";
-    in property <bool> video-tools-ready: true;
-    in property <bool> video-tools-installing: false;
-    in property <bool> ytdlp-upgrading: false;
+    in property <bool> ytdlp-ready: true;
+    in property <bool> ytdlp-installing: false;
+    in property <bool> ffmpeg-ready: true;
+    in property <bool> ffmpeg-installing: false;
     in-out property <string> link-text;
     // 0 all, 1 active, 2 completed, 3 stopped, 4 preferences, 5 browser extension
     in-out property <int> page: 0;
@@ -137,15 +134,14 @@ export component MainWindow inherits Window {
     callback link-edited(string);
     callback inspect-video(string);
     callback retry-video-with-browser(int);
-    callback pick-video-cookies-file(bool);
-    callback select-cookie-browser(int);
-    callback upgrade-ytdlp();
+    callback pick-video-cookies-file();
     callback toggle-video-subtitle(int);
     callback set-all-video-subtitles(bool);
     callback submit-video-dialog();
     callback cancel-video-dialog();
     callback browse-video-folder();
-    callback install-video-tools();
+    callback setup-ytdlp();
+    callback setup-ffmpeg();
     callback paste-requested();
     callback toggle(int);
     callback open-folder(int);
@@ -174,7 +170,6 @@ export component MainWindow inherits Window {
 
     changed download-folder => { root.settings-changed(); }
     changed default-conns => { root.settings-changed(); }
-    changed default-video-quality => { root.settings-changed(); }
     changed clipboard-capture => { root.settings-changed(); }
     changed notifications => { root.settings-changed(); }
     changed background-mode => { root.settings-changed(); }
@@ -212,7 +207,7 @@ export component MainWindow inherits Window {
         root.dialog-url = root.link-text;
         root.dialog-folder = root.download-folder;
         root.dialog-conns = root.default-conns;
-        root.dialog-quality = root.default-video-quality;
+        root.dialog-quality = 0;
         root.dialog-is-video = root.check-video-url(root.dialog-url);
         root.dialog-open = true;
     }
@@ -406,23 +401,17 @@ export component MainWindow inherits Window {
                             notify <=> root.notifications;
                             keep-running <=> root.background-mode;
                             theme-mode <=> Theme.mode;
-                            video-quality <=> root.default-video-quality;
-                            cookie-status: root.video-cookie-status;
-                            cookie-browsers: root.cookie-browsers;
-                            cookie-browser-idx: root.video-cookie-browser-idx;
-                            video-tools-status: root.video-tools-status;
-                            video-tools-ready: root.video-tools-ready;
-                            video-tools-installing: root.video-tools-installing;
-                            ytdlp-upgrading: root.ytdlp-upgrading;
+                            ytdlp-ready: root.ytdlp-ready;
+                            ytdlp-installing: root.ytdlp-installing;
+                            ffmpeg-ready: root.ffmpeg-ready;
+                            ffmpeg-installing: root.ffmpeg-installing;
                             version: root.version;
                             update-status: root.update-status;
                             update-state: root.update-state;
                             browse => { root.browse-folder(false); }
                             theme-changed(i) => { root.settings-changed(); }
-                            select-cookie-browser(i) => { root.select-cookie-browser(i); }
-                            pick-cookie-file => { root.pick-video-cookies-file(false); }
-                            upgrade-ytdlp => { root.upgrade-ytdlp(); }
-                            install-video-tools => { root.install-video-tools(); }
+                            setup-ytdlp => { root.setup-ytdlp(); }
+                            setup-ffmpeg => { root.setup-ffmpeg(); }
                             check-update => { root.check-update(); }
                             apply-update => { root.apply-update(); }
                             restart-app => { root.restart-app(); }
@@ -506,7 +495,7 @@ export component MainWindow inherits Window {
         close => { root.cancel-video-dialog(); }
         refetch(u) => { root.inspect-video(u); }
         retry-with-browser(i) => { root.retry-video-with-browser(i); }
-        pick-cookies-file => { root.pick-video-cookies-file(true); }
+        pick-cookies-file => { root.pick-video-cookies-file(); }
         browse => { root.browse-video-folder(); }
         toggle-subtitle(i) => { root.toggle-video-subtitle(i); }
         set-all-subtitles(v) => { root.set-all-video-subtitles(v); }

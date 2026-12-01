@@ -22,7 +22,6 @@ use std::fmt::Write;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub struct Config {
@@ -53,7 +52,7 @@ fn now_secs() -> u64 {
 struct Job {
     stats: Arc<Stats>,
     cancel: CancellationToken,
-    phase: Option<Arc<AtomicU8>>,
+    phase: Option<Arc<ytdlp::phase::Phase>>,
     /// Resolves to "finished the download".
     handle: tokio::task::JoinHandle<bool>,
     /// Pause requested; the task is still winding down.
@@ -184,7 +183,7 @@ impl Item {
     fn refresh_backend(&mut self) {
         if let Some(job) = self.job()
             && let Some(p) = &job.phase
-            && let Some(label) = ytdlp::phase::backend_label(p.load(Relaxed))
+            && let Some(label) = p.backend_label()
         {
             self.backend = Some(label);
         }
@@ -200,12 +199,15 @@ impl Item {
         };
         let (speed, detail) = match (&self.state, status) {
             (State::Running(job), Status::Downloading) => {
-                match job.phase.as_ref().map(|p| ytdlp::phase::stage(p.load(Relaxed))) {
+                match job.phase.as_ref().map(|p| p.stage()) {
                     Some(ytdlp::phase::INSTALLING) => (String::new(), "Installing yt-dlp & ffmpeg…".into()),
-                    Some(ytdlp::phase::EXTRACTING) => (String::new(), "Fetching video info…".into()),
+                    Some(ytdlp::phase::EXTRACTING) => (
+                        String::new(),
+                        job.phase.as_ref().and_then(|p| p.status_text()).unwrap_or_else(|| "Fetching video info…".into()),
+                    ),
                     Some(ytdlp::phase::MERGING) => (String::new(), with_backend("Merging video & audio…".into())),
                     _ => {
-                        let detail = if self.done == 0 && self.speed < 1.0 {
+                        let detail = if job.stats.connections() == 0 && self.speed < 1.0 {
                             with_backend("Connecting…".to_string())
                         } else {
                             let n = job.stats.connections().max(1);
@@ -423,6 +425,12 @@ fn dispatch_ipc(msg: ipc::Message, rt: &tokio::runtime::Handle, client: &engine:
         .unwrap_or_else(|| ipc::Reply::err("SDM is shutting down"))
 }
 
+fn sync_tools_ui(ui: &MainWindow) {
+    let (yt, ff) = ytdlp::tools_ready();
+    ui.set_ytdlp_ready(yt);
+    ui.set_ffmpeg_ready(ff);
+}
+
 impl Ctl {
     fn toast(&self, msg: &str) {
         if let Some(ui) = self.ui.upgrade() {
@@ -514,7 +522,7 @@ impl Ctl {
             keep_running: ui.get_background_mode(),
             window_width: self.win_size.0,
             window_height: self.win_size.1,
-            video_quality: ui.get_default_video_quality(),
+            video_quality: 0,
             video_cookies: self.video_cookies.clone(),
         }
     }
@@ -553,14 +561,18 @@ impl Ctl {
         }
         let (s, t, client, id) = (stats.clone(), cancel.clone(), self.client.clone(), it.id);
         let conns = it.conns.clamp(1, 32) as usize;
-        let phase = it.video_quality.map(|_| Arc::new(AtomicU8::new(ytdlp::phase::EXTRACTING)));
+        let phase = it.video_quality.map(|_| Arc::new(ytdlp::phase::Phase::new(ytdlp::phase::EXTRACTING)));
         let handle = if let Some(q) = it.video_quality {
             let url = it.url.clone();
             let headers = it.headers.clone();
             let limiter = self.limiter.clone();
             let phase = phase.clone().unwrap();
             let mut prefs = it.video_prefs.clone().unwrap_or_default();
-            prefs.cookies = (!self.video_cookies.trim().is_empty()).then(|| self.video_cookies.trim().to_string());
+            prefs.cookies = prefs
+                .cookies
+                .filter(|c| !c.trim().is_empty())
+                .or_else(|| ytdlp::cached_cookie_for_url(&it.url))
+                .or_else(|| self.video_cookies.trim().starts_with("file:").then(|| self.video_cookies.trim().to_string()));
             let opts = ytdlp::VideoDownloadOpts {
                 quality: ytdlp::Quality::from_i32(q),
                 format_expr: it.video_format.clone(),
@@ -572,11 +584,7 @@ impl Ctl {
             self.rt.spawn(async move {
                 let res = ytdlp::download(&client, &url, target, conns, opts, headers, limiter, s.clone(), phase, t).await;
                 let finished = matches!(res, Ok(Outcome::Done(_)));
-                let _ = w.upgrade_in_event_loop(|ui| {
-                    let (yt, ff) = ytdlp::tools_ready();
-                    ui.set_video_tools_ready(yt && ff);
-                    ui.set_video_tools_status(ytdlp::tools_status_text().into());
-                });
+                let _ = w.upgrade_in_event_loop(|ui| sync_tools_ui(&ui));
                 let _ = slint::invoke_from_event_loop(move || with_ctl(move |c| c.on_end(id, &s, res)));
                 finished
             })
@@ -749,7 +757,7 @@ impl Ctl {
             self.toast(if url.is_empty() { "Nothing to download yet" } else { "That doesn't look like a web link" });
             return Added::Invalid;
         }
-        let video_quality = ytdlp::is_video_url(url).then(|| quality.unwrap_or_else(|| ui.get_default_video_quality()).clamp(0, 4));
+        let video_quality = ytdlp::is_video_url(url).then(|| quality.unwrap_or(0).clamp(0, 4));
         let want_key = video_quality.map(|_| ytdlp::dedupe_key(url));
         if let Some(i) = self.items.iter().position(|i| {
             !matches!(i.state, State::Done { .. }) && Self::same_target(i, url, want_key.as_deref())
@@ -938,7 +946,9 @@ impl Ctl {
 
         let u = url.to_string();
         let client = self.client.clone();
-        let cookies = self.video_cookies.clone();
+        let cookies = ytdlp::cached_cookie_for_url(url)
+            .or_else(|| self.video_cookies.trim().starts_with("file:").then(|| self.video_cookies.trim().to_string()))
+            .unwrap_or_default();
         self.rt.spawn(async move {
             let res = ytdlp::inspect(&client, &u, &cookies, &[], &cancel).await;
             let _ = slint::invoke_from_event_loop(move || with_ctl(move |c| c.on_video_inspected(seq, res)));
@@ -951,9 +961,7 @@ impl Ctl {
         }
         let Some(ui) = self.ui.upgrade() else { return };
         ui.set_video_dialog_loading(false);
-        let (yt, ff) = ytdlp::tools_ready();
-        ui.set_video_tools_ready(yt && ff);
-        ui.set_video_tools_status(ytdlp::tools_status_text().into());
+        sync_tools_ui(&ui);
         let info = match res {
             Ok(Some(info)) => info,
             Ok(None) => return,
@@ -964,12 +972,8 @@ impl Ctl {
                 return;
             }
         };
-        if let Some(ref resolved) = info.resolved_cookies
-            && resolved != &self.video_cookies
-        {
-            self.video_cookies = resolved.clone();
-            self.sync_cookies_ui(&ui);
-            self.save_settings();
+        if let Some(ref resolved) = info.resolved_cookies {
+            ytdlp::cache_cookie_for_url(&info.url, resolved);
         }
         let Some(state) = self.video_inspect.as_mut().filter(|s| s.seq == seq) else { return };
 
@@ -1146,7 +1150,10 @@ impl Ctl {
             embed_chapters,
             chapters: if embed_chapters { info.chapters_raw } else { Vec::new() },
             embed_metadata: embed_meta.then(|| (info.title.clone(), info.artist.clone())),
-            cookies: info.resolved_cookies.or_else(|| (!self.video_cookies.is_empty()).then(|| self.video_cookies.clone())),
+            cookies: info
+                .resolved_cookies
+                .or_else(|| ytdlp::cached_cookie_for_url(&info.url))
+                .or_else(|| self.video_cookies.trim().starts_with("file:").then(|| self.video_cookies.trim().to_string())),
         };
         ui.set_video_dialog_open(false);
 
@@ -1336,7 +1343,7 @@ impl Ctl {
     fn open_file(&self, id: i32) {
         match self.idx(id).and_then(|i| self.items[i].path.as_ref()) {
             Some(p) if p.exists() => sys::open(p),
-            _ => self.toast("The file is no longer there"),
+            _ => self.toast("File doesn't exist"),
         }
     }
 
@@ -1671,91 +1678,56 @@ impl Ctl {
         });
     }
 
-    fn install_video_tools(&mut self) {
+    fn setup_ytdlp(&mut self) {
         if let Some(ui) = self.ui.upgrade() {
-            ui.set_video_tools_installing(true);
+            ui.set_ytdlp_installing(true);
         }
+        let client = self.client.clone();
         let w = self.ui.clone();
         self.rt.spawn(async move {
-            let res = tokio::task::spawn_blocking(ytdlp::install_missing_tools)
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|r| r);
+            let cancel = CancellationToken::new();
+            let res = ytdlp::setup_ytdlp(&client, &cancel).await;
             let _ = w.upgrade_in_event_loop(move |ui| {
-                ui.set_video_tools_installing(false);
-                let (yt, ff) = ytdlp::tools_ready();
-                ui.set_video_tools_ready(yt && ff);
-                ui.set_video_tools_status(ytdlp::tools_status_text().into());
+                ui.set_ytdlp_installing(false);
+                sync_tools_ui(&ui);
                 match res {
-                    Ok(()) => ui.invoke_show_toast("yt-dlp & ffmpeg are ready".into()),
-                    Err(e) => ui.invoke_show_toast(format!("Install failed: {e}").into()),
+                    Ok(_) => ui.invoke_show_toast("yt-dlp is ready".into()),
+                    Err(e) => ui.invoke_show_toast(format!("yt-dlp setup failed: {e}").into()),
                 }
             });
         });
     }
 
-    fn sync_cookies_ui(&self, ui: &MainWindow) {
-        let c = self.video_cookies.trim();
-        let (status, idx) = if c.is_empty() {
-            ("Off".to_string(), 0)
-        } else if let Some(path) = c.strip_prefix("file:") {
-            let name = std::path::Path::new(path.trim()).file_name().and_then(|s| s.to_str()).unwrap_or(path.trim());
-            (format!("Using cookies file: {name}"), -1)
-        } else if let Some(pos) = self.cookie_browsers.iter().position(|&(_, key)| key == c) {
-            (format!("Using {} session cookies", self.cookie_browsers[pos].0), (pos + 1) as i32)
-        } else {
-            (format!("Using {c} cookies"), 0)
-        };
-        ui.set_video_cookie_status(status.into());
-        ui.set_video_cookie_browser_idx(idx);
-    }
-
-    fn sync_item_cookies(&mut self) {
-        let next = (!self.video_cookies.trim().is_empty()).then(|| self.video_cookies.trim().to_string());
-        let mut changed = false;
-        for it in &mut self.items {
-            if matches!(it.state, State::Done { .. }) {
-                continue;
-            }
-            if let Some(prefs) = it.video_prefs.as_mut()
-                && prefs.cookies != next
-            {
-                prefs.cookies = next.clone();
-                changed = true;
-            }
-        }
-        if changed {
-            self.save_now();
-        }
-    }
-
-    fn select_cookie_browser(&mut self, ui_idx: i32) {
-        if ui_idx <= 0 {
-            self.video_cookies.clear();
-        } else if let Some(&(_, key)) = self.cookie_browsers.get((ui_idx - 1) as usize) {
-            self.video_cookies = key.to_string();
-        } else {
-            return;
-        }
-        self.sync_item_cookies();
+    fn setup_ffmpeg(&mut self) {
         if let Some(ui) = self.ui.upgrade() {
-            self.sync_cookies_ui(&ui);
+            ui.set_ffmpeg_installing(true);
         }
-        self.save_settings();
+        let w = self.ui.clone();
+        self.rt.spawn(async move {
+            let res = tokio::task::spawn_blocking(ytdlp::setup_ffmpeg)
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r);
+            let _ = w.upgrade_in_event_loop(move |ui| {
+                ui.set_ffmpeg_installing(false);
+                sync_tools_ui(&ui);
+                match res {
+                    Ok(()) => ui.invoke_show_toast("ffmpeg is ready".into()),
+                    Err(e) => ui.invoke_show_toast(format!("ffmpeg setup failed: {e}").into()),
+                }
+            });
+        });
     }
 
     fn retry_video_with_browser(&mut self, idx: i32) {
         let Some(&(_, key)) = self.cookie_browsers.get(idx.max(0) as usize) else { return };
-        self.video_cookies = key.to_string();
-        self.sync_item_cookies();
         let Some(ui) = self.ui.upgrade() else { return };
-        self.sync_cookies_ui(&ui);
-        self.save_settings();
         let u = ui.get_video_dialog_url().to_string();
+        ytdlp::cache_cookie_for_url(&u, key);
         self.open_video_dialog(&u);
     }
 
-    fn pick_video_cookies_file(&mut self, refetch_dialog: bool) {
+    fn pick_video_cookies_file(&mut self) {
         let w = self.ui.clone();
         self.rt.spawn(async move {
             let pick = rfd::AsyncFileDialog::new()
@@ -1767,41 +1739,16 @@ impl Ctl {
             let path_str = format!("file:{}", file.path().to_string_lossy());
             let _ = slint::invoke_from_event_loop(move || {
                 with_ctl(move |c| {
-                    c.video_cookies = path_str;
-                    c.sync_item_cookies();
+                    c.video_cookies = path_str.clone();
+                    c.save_settings();
                     if let Some(ui) = c.ui.upgrade() {
-                        c.sync_cookies_ui(&ui);
-                        c.save_settings();
-                        if refetch_dialog {
-                            let u = ui.get_video_dialog_url().to_string();
-                            c.open_video_dialog(&u);
-                        }
+                        let u = ui.get_video_dialog_url().to_string();
+                        ytdlp::cache_cookie_for_url(&u, &path_str);
+                        c.open_video_dialog(&u);
                     }
                 });
             });
             let _ = w;
-        });
-    }
-
-    fn upgrade_ytdlp(&mut self) {
-        if let Some(ui) = self.ui.upgrade() {
-            ui.set_ytdlp_upgrading(true);
-        }
-        let client = self.client.clone();
-        let w = self.ui.clone();
-        self.rt.spawn(async move {
-            let cancel = CancellationToken::new();
-            let res = ytdlp::upgrade_ytdlp(&client, &cancel).await;
-            let _ = w.upgrade_in_event_loop(move |ui| {
-                ui.set_ytdlp_upgrading(false);
-                let (yt, ff) = ytdlp::tools_ready();
-                ui.set_video_tools_ready(yt && ff);
-                ui.set_video_tools_status(ytdlp::tools_status_text().into());
-                match res {
-                    Ok(_) => ui.invoke_show_toast("Updated yt-dlp to latest release".into()),
-                    Err(e) => ui.invoke_show_toast(format!("yt-dlp update failed: {e}").into()),
-                }
-            });
         });
     }
 }
@@ -1856,10 +1803,7 @@ impl App {
             ui.window().set_size(slint::LogicalSize::new(s.window_width as f32, s.window_height as f32));
         }
         ui.global::<Theme>().set_mode(s.theme.clamp(0, 2));
-        ui.set_default_video_quality(s.video_quality.clamp(0, 4));
-        let (yt, ff) = ytdlp::tools_ready();
-        ui.set_video_tools_ready(yt && ff);
-        ui.set_video_tools_status(ytdlp::tools_status_text().into());
+        sync_tools_ui(ui);
         ui.set_ext_state(if install::is_installed() { ExtState::Ready } else { ExtState::NotSetUp });
 
         // ---- history: one model, the sidebar pages are filtered views of it ---------
@@ -1911,7 +1855,6 @@ impl App {
             video_cookies: s.video_cookies,
         }));
         CTL.with(|c| *c.borrow_mut() = Rc::downgrade(&ctl));
-        ctl.borrow().sync_cookies_ui(ui);
         ctl.borrow().refresh_stats();
         if check_updates {
             ctl.borrow().update_timer.start(TimerMode::SingleShot, Duration::from_secs(4), || with_ctl(|c| c.check_update(true)));
@@ -1932,9 +1875,7 @@ impl App {
             on_link_edited => |c, text| c.on_link_edited(&text);
             on_inspect_video => |c, url| c.open_video_dialog(&url);
             on_retry_video_with_browser => |c, idx| c.retry_video_with_browser(idx);
-            on_pick_video_cookies_file => |c, refetch| c.pick_video_cookies_file(refetch);
-            on_select_cookie_browser => |c, idx| c.select_cookie_browser(idx);
-            on_upgrade_ytdlp => |c| c.upgrade_ytdlp();
+            on_pick_video_cookies_file => |c| c.pick_video_cookies_file();
             on_toggle_video_subtitle => |c, idx| c.toggle_video_subtitle(idx);
             on_set_all_video_subtitles => |c, v| c.set_all_video_subtitles(v);
             on_submit_video_dialog => |c| c.submit_video_dialog();
@@ -1954,7 +1895,8 @@ impl App {
             on_clear_done => |c| c.clear_done();
             on_open_download_folder => |c| c.open_download_folder();
             on_quit_requested => |c| c.quit();
-            on_install_video_tools => |c| c.install_video_tools();
+            on_setup_ytdlp => |c| c.setup_ytdlp();
+            on_setup_ffmpeg => |c| c.setup_ffmpeg();
             on_check_update => |c| c.check_update(false);
             on_apply_update => |c| c.apply_update();
             on_restart_app => |c| c.restart();

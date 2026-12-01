@@ -23,6 +23,10 @@ use tokio::process::Command;
 use tokio::task::JoinSet;
 
 pub mod phase {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    use std::time::Instant;
+
     pub const IDLE: u8 = 0;
     pub const INSTALLING: u8 = 1;
     pub const EXTRACTING: u8 = 2;
@@ -34,6 +38,65 @@ pub mod phase {
     pub const BACKEND_SDM: u8 = 0x10;
     pub const BACKEND_SDM_HLS: u8 = 0x20;
     pub const BACKEND_YTDLP: u8 = 0x30;
+
+    /// Live phase + current extraction/cooldown step shown in the UI row.
+    pub struct Phase {
+        packed: AtomicU8,
+        detail: Mutex<(String, Instant)>,
+    }
+
+    impl Phase {
+        pub fn new(stage: u8) -> Self {
+            Self {
+                packed: AtomicU8::new(stage & PHASE_MASK),
+                detail: Mutex::new((String::new(), Instant::now())),
+            }
+        }
+
+        pub fn idle() -> Self {
+            Self::new(IDLE)
+        }
+
+        pub fn stage(&self) -> u8 {
+            self.packed.load(Relaxed) & PHASE_MASK
+        }
+
+        pub fn backend_label(&self) -> Option<&'static str> {
+            backend_label(self.packed.load(Relaxed))
+        }
+
+        pub fn set_stage(&self, stage: u8) {
+            super::update_packed(&self.packed, PHASE_MASK, stage);
+            if let Ok(mut g) = self.detail.lock() {
+                g.0.clear();
+                g.1 = Instant::now();
+            }
+        }
+
+        pub fn set_backend(&self, backend: u8) {
+            super::update_packed(&self.packed, BACKEND_MASK, backend);
+        }
+
+        pub fn set_detail(&self, msg: impl Into<String>) {
+            let next = msg.into();
+            if let Ok(mut g) = self.detail.lock()
+                && g.0 != next
+            {
+                g.0 = next;
+                g.1 = Instant::now();
+            }
+        }
+
+        pub fn status_text(&self) -> Option<String> {
+            let g = self.detail.lock().ok()?;
+            let msg = g.0.trim();
+            if msg.is_empty() {
+                return None;
+            }
+            let secs = g.1.elapsed().as_secs();
+            Some(if secs >= 2 { format!("{msg} ({secs}s)…") } else { format!("{msg}…") })
+        }
+    }
 
     pub fn stage(v: u8) -> u8 {
         v & PHASE_MASK
@@ -56,12 +119,18 @@ fn update_packed(phase: &AtomicU8, mask: u8, bits: u8) {
     }
 }
 
-fn set_stage(phase: &AtomicU8, stage: u8) {
-    update_packed(phase, 0x0F, stage);
+fn set_stage(phase: &phase::Phase, stage: u8) {
+    phase.set_stage(stage);
 }
 
-fn set_backend(phase: &AtomicU8, backend: u8) {
-    update_packed(phase, 0xF0, backend);
+fn set_backend(phase: &phase::Phase, backend: u8) {
+    phase.set_backend(backend);
+}
+
+fn set_detail(phase: Option<&phase::Phase>, msg: &str) {
+    if let Some(p) = phase {
+        p.set_detail(msg);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -360,18 +429,18 @@ pub fn tools_ready() -> (bool, bool) {
     (find_tool("yt-dlp").is_some(), find_tool("ffmpeg").is_some())
 }
 
-pub fn tools_status_text() -> String {
-    let managed = is_executable(&managed_tools_dir().join(if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" }));
-    let has_js = detect_js_runtime().is_some();
-    match (tools_ready(), managed, has_js) {
-        ((true, true), true, true) => "Ready (SDM-managed yt-dlp, ffmpeg & JS runtime)".into(),
-        ((true, true), true, false) => "Ready (SDM-managed yt-dlp & ffmpeg)".into(),
-        ((true, true), false, true) => "Installed globally (yt-dlp, ffmpeg & JS runtime)".into(),
-        ((true, true), false, false) => "yt-dlp & ffmpeg ready (install Node or Deno for full YouTube formats)".into(),
-        ((true, false), _, _) => "yt-dlp installed; ffmpeg missing".into(),
-        ((false, true), _, _) => "ffmpeg installed; yt-dlp missing".into(),
-        ((false, false), _, _) => "yt-dlp & ffmpeg not installed".into(),
+/// Download standalone `yt-dlp` into `managed_tools_dir()` without elevated privileges.
+pub async fn setup_ytdlp(client: &Client, cancel: &CancellationToken) -> std::result::Result<PathBuf, String> {
+    upgrade_ytdlp(client, cancel).await
+}
+
+/// Install `ffmpeg` via the system package manager.
+pub fn setup_ffmpeg() -> std::result::Result<(), String> {
+    let (_, has_ff) = tools_ready();
+    if has_ff {
+        return Ok(());
     }
+    install_packages(false, true)
 }
 
 fn run_privileged(program: &str, args: &[&str]) -> std::result::Result<(), String> {
@@ -416,11 +485,20 @@ pub fn install_missing_tools() -> std::result::Result<(), String> {
     if has_yt && has_ff {
         return Ok(());
     }
+    install_packages(!has_yt, !has_ff)
+}
+
+fn install_packages(want_yt: bool, want_ff: bool) -> std::result::Result<(), String> {
+    if !want_yt && !want_ff {
+        return Ok(());
+    }
+    let has_yt = !want_yt;
+    let has_ff = !want_ff;
     let mut pkgs = Vec::new();
-    if !has_yt {
+    if want_yt {
         pkgs.push("yt-dlp");
     }
-    if !has_ff {
+    if want_ff {
         pkgs.push("ffmpeg");
     }
 
@@ -493,14 +571,17 @@ pub fn install_missing_tools() -> std::result::Result<(), String> {
         }
     }
 
-    match tools_ready() {
-        (true, true) => Ok(()),
-        (false, _) => Err("yt-dlp is still missing after installation".into()),
-        (_, false) => Err("ffmpeg is still missing after installation".into()),
+    let (now_yt, now_ff) = tools_ready();
+    if want_yt && !now_yt {
+        return Err("yt-dlp is still missing after installation".into());
     }
+    if want_ff && !now_ff {
+        return Err("ffmpeg is still missing after installation".into());
+    }
+    Ok(())
 }
 
-async fn ensure_tools(need_ffmpeg: bool, phase: &AtomicU8, cancel: &CancellationToken) -> engine::Result<(PathBuf, Option<PathBuf>)> {
+async fn ensure_tools(need_ffmpeg: bool, phase: &phase::Phase, cancel: &CancellationToken) -> engine::Result<(PathBuf, Option<PathBuf>)> {
     let (yt, ff) = tools_ready();
     if yt && (!need_ffmpeg || ff) {
         return Ok((find_tool("yt-dlp").unwrap(), find_tool("ffmpeg")));
@@ -1094,7 +1175,20 @@ fn stale_ytdlp_signal(msg: &str) -> bool {
         || low.contains("only images are available")
         || low.contains("requested format is not available")
         || low.contains("no such option")
-        || low.contains("supported javascript runtime")
+}
+
+fn can_auto_upgrade_ytdlp(ytdlp: &Path) -> bool {
+    if !ytdlp.starts_with(managed_tools_dir()) {
+        return true;
+    }
+    static LAST_CHECK: std::sync::OnceLock<std::sync::Mutex<Option<std::time::Instant>>> = std::sync::OnceLock::new();
+    let lock = LAST_CHECK.get_or_init(|| std::sync::Mutex::new(None));
+    let Ok(mut guard) = lock.lock() else { return false };
+    let due = guard.is_none_or(|t| t.elapsed() >= Duration::from_secs(6 * 3600));
+    if due {
+        *guard = Some(std::time::Instant::now());
+    }
+    due
 }
 
 fn extract_has_playable_media(e: &Extract) -> bool {
@@ -1124,7 +1218,7 @@ pub fn is_keyring_locked_error(msg: &str) -> bool {
 pub fn format_ytdlp_error(raw: &str) -> String {
     let clean = raw.trim().strip_prefix("ERROR:").unwrap_or(raw).trim();
     if is_keyring_locked_error(clean) {
-        return "Your Linux keyring is locked, so SDM couldn't read browser cookies. Unlock your Login keyring (or open your browser), or set Site cookies to Off or cookies.txt in Preferences.".into();
+        return "Your Linux keyring is locked, so SDM couldn't read browser cookies. Unlock your Login keyring (or open your browser), or choose a cookies.txt file.".into();
     }
     if is_auth_required_error(clean) {
         return "YouTube / this site asked to verify you're signed in. Pick a browser you're signed into below (or choose a cookies.txt file) and retry.".into();
@@ -1132,9 +1226,78 @@ pub fn format_ytdlp_error(raw: &str) -> String {
     clean.to_string()
 }
 
+fn cookie_host_key(url: &str) -> Option<String> {
+    let parsed = engine::Url::parse(url.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host == "youtu.be" || host.ends_with(".youtube.com") || host == "youtube.com" {
+        return Some("youtube.com".into());
+    }
+    Some(host.strip_prefix("www.").unwrap_or(&host).to_string())
+}
+
+fn host_cookie_cache() -> &'static std::sync::Mutex<HashMap<String, (String, std::time::Instant)>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (String, std::time::Instant)>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn locked_browser_cache() -> &'static std::sync::Mutex<HashMap<String, std::time::Instant>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+pub fn cached_cookie_for_url(url: &str) -> Option<String> {
+    let key = cookie_host_key(url)?;
+    let mut g = host_cookie_cache().lock().ok()?;
+    let (cookie, at) = g.get(&key)?.clone();
+    if at.elapsed() >= Duration::from_secs(30 * 60) {
+        g.remove(&key);
+        return None;
+    }
+    if !cookie.starts_with("file:") && is_browser_locked(&cookie) {
+        g.remove(&key);
+        return None;
+    }
+    Some(cookie)
+}
+
+pub fn cache_cookie_for_url(url: &str, cookie: &str) {
+    let c = cookie.trim();
+    if c.is_empty() {
+        return;
+    }
+    if let Some(key) = cookie_host_key(url)
+        && let Ok(mut g) = host_cookie_cache().lock()
+    {
+        g.insert(key, (c.to_string(), std::time::Instant::now()));
+    }
+}
+
+fn evict_cached_cookie(cookie: &str) {
+    if let Ok(mut g) = host_cookie_cache().lock() {
+        g.retain(|_, (v, _)| v != cookie);
+    }
+}
+
+fn mark_browser_locked(browser: &str) {
+    if let Ok(mut g) = locked_browser_cache().lock() {
+        g.insert(browser.to_string(), std::time::Instant::now());
+    }
+}
+
+fn is_browser_locked(browser: &str) -> bool {
+    let Ok(mut g) = locked_browser_cache().lock() else { return false };
+    let Some(at) = g.get(browser).copied() else { return false };
+    if at.elapsed() < Duration::from_secs(5 * 60) {
+        true
+    } else {
+        g.remove(browser);
+        false
+    }
+}
+
 /// Inspect full video metadata (`yt-dlp -J`) without starting a download yet.
-/// When `cookies` is empty and the site requests browser authentication on Linux,
-/// automatically retries with detected installed browsers before surfacing an error.
+/// Uses cookie-less extraction first for speed and automatically falls back to
+/// unlocked browser cookies when a site asks for sign-in verification.
 pub async fn inspect(
     client: &Client,
     url: &str,
@@ -1142,42 +1305,21 @@ pub async fn inspect(
     headers: &[(String, String)],
     cancel: &CancellationToken,
 ) -> engine::Result<Option<VideoInspection>> {
-    let phase = AtomicU8::new(phase::EXTRACTING);
+    let phase = phase::Phase::new(phase::EXTRACTING);
     let (mut ytdlp, _) = match ensure_tools(false, &phase, cancel).await {
         Ok(t) => t,
         Err(Error::External(m)) if m == "Paused" && cancel.is_cancelled() => return Ok(None),
         Err(e) => return Err(e),
     };
 
-    let mut used_cookies = cookies.trim().to_string();
-    let res = run_ytdlp_json(client, &mut ytdlp, url, None, headers, &used_cookies, cancel).await;
-    let raw = match res {
-        Ok(Some((_extract, raw))) => raw,
-        Ok(None) => return Ok(None),
-        Err(Error::External(msg)) if used_cookies.is_empty() && cfg!(target_os = "linux") && is_auth_required_error(&msg) => {
-            let mut found = None;
-            for (_name, key) in crate::install::cookie_browsers() {
-                if cancel.is_cancelled() {
-                    return Ok(None);
-                }
-                if let Ok(Some((_e, raw_b))) = run_ytdlp_json(client, &mut ytdlp, url, None, headers, key, cancel).await {
-                    used_cookies = key.to_string();
-                    found = Some(raw_b);
-                    break;
-                }
-            }
-            match found {
-                Some(r) => r,
-                None => return Err(Error::External(msg)),
-            }
-        }
-        Err(e) => return Err(e),
+    let Some((_extract, raw, resolved)) =
+        run_ytdlp_json(client, &mut ytdlp, url, None, headers, cookies.trim(), Some(&phase), cancel).await?
+    else {
+        return Ok(None);
     };
 
     let mut info = parse_inspection(url, &raw)?;
-    if !used_cookies.is_empty() {
-        info.resolved_cookies = Some(used_cookies);
-    }
+    info.resolved_cookies = resolved;
     Ok(Some(info))
 }
 
@@ -1315,8 +1457,71 @@ fn temp_netscape_cookies(url: &str, headers: &[(String, String)]) -> Option<Temp
     Some(TempFileGuard(path))
 }
 
-fn apply_ytdlp_common(cmd: &mut Command, url: &str, headers: &[(String, String)], cookies: &str) -> Option<TempFileGuard> {
+/// Detect dual-stack networks with blackholed IPv6 so `yt-dlp` (which tries every AAAA record
+/// sequentially before IPv4) does not stall for minutes in "Fetching video info…".
+async fn prefer_ipv4_for_ytdlp(url: &str) -> bool {
+    static CACHE: std::sync::OnceLock<tokio::sync::Mutex<Option<(bool, std::time::Instant)>>> = std::sync::OnceLock::new();
+
+    for k in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+        if std::env::var_os(k).is_some_and(|v| !v.is_empty()) {
+            return false;
+        }
+    }
+    let Ok(parsed) = engine::Url::parse(url.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+
+    let lock = CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
+    {
+        let guard = lock.lock().await;
+        if let Some((cached, at)) = *guard
+            && at.elapsed() < Duration::from_secs(120)
+        {
+            return cached;
+        }
+    }
+
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let Ok(Ok(addrs)) = tokio::time::timeout(Duration::from_millis(800), tokio::net::lookup_host((host, port))).await else {
+        return false;
+    };
+    let mut first_v4 = None;
+    let mut first_v6 = None;
+    for a in addrs {
+        match a {
+            std::net::SocketAddr::V4(_) if first_v4.is_none() => first_v4 = Some(a),
+            std::net::SocketAddr::V6(_) if first_v6.is_none() => first_v6 = Some(a),
+            _ => {}
+        }
+    }
+    let (Some(v4), Some(v6)) = (first_v4, first_v6) else {
+        return false;
+    };
+    let (r6, r4) = tokio::join!(
+        tokio::time::timeout(Duration::from_millis(800), tokio::net::TcpStream::connect(v6)),
+        tokio::time::timeout(Duration::from_millis(1500), tokio::net::TcpStream::connect(v4)),
+    );
+    let v6_ok = matches!(r6, Ok(Ok(_)));
+    let v4_ok = matches!(r4, Ok(Ok(_)));
+    let force_v4 = !v6_ok && v4_ok;
+    if v6_ok || v4_ok {
+        *lock.lock().await = Some((force_v4, std::time::Instant::now()));
+    }
+    force_v4
+}
+
+fn apply_ytdlp_common(cmd: &mut Command, url: &str, headers: &[(String, String)], cookies: &str, force_ipv4: bool) -> Option<TempFileGuard> {
     set_process_group(cmd);
+    cmd.args(["--socket-timeout", "15"]);
+    if force_ipv4 {
+        cmd.arg("-4");
+    }
     if let Some(js) = detect_js_runtime() {
         cmd.args(["--js-runtimes", &js]);
     }
@@ -1361,40 +1566,130 @@ impl Drop for ProcessGroupGuard {
     }
 }
 
+fn extraction_step_from_stderr(line: &str) -> Option<&'static str> {
+    let l = line.trim();
+    if l.is_empty() || l.starts_with("[debug]") || l.starts_with("ERROR:") {
+        return None;
+    }
+    let low = l.to_ascii_lowercase();
+    if low.contains("retrying (") {
+        return Some("Retrying connection");
+    }
+    if low.contains("extracting url:") {
+        return Some("Resolving video link");
+    }
+    if low.contains("downloading webpage") {
+        return Some("Downloading video page");
+    }
+    if low.contains("player api json") || low.contains("api json") {
+        return Some("Fetching player API");
+    }
+    if low.contains("downloading player ") {
+        return Some("Fetching player script");
+    }
+    if low.contains("solving js challenges") || low.contains("[jsc:") {
+        return Some("Solving stream signature");
+    }
+    if low.contains("downloading m3u8 information") {
+        return Some("Reading stream manifest");
+    }
+    if low.contains("downloading subtitle") || low.contains("subtitles") {
+        return Some("Fetching subtitles");
+    }
+    if low.contains("downloading 1 format") || low.contains("downloading format") {
+        return Some("Preparing download streams");
+    }
+    None
+}
+
 async fn run_ytdlp_json_once(
     ytdlp: &Path,
     url: &str,
     format_expr: Option<&str>,
     headers: &[(String, String)],
     cookies: &str,
+    phase: Option<&phase::Phase>,
     cancel: &CancellationToken,
 ) -> std::result::Result<Option<(Extract, Vec<u8>, String)>, String> {
+    set_detail(phase, "Checking network");
+    let force_ipv4 = prefer_ipv4_for_ytdlp(url).await;
+    run_ytdlp_json_once_with_timeout(ytdlp, url, format_expr, headers, cookies, force_ipv4, Duration::from_secs(45), phase, cancel).await
+}
+
+async fn run_ytdlp_json_once_with_timeout(
+    ytdlp: &Path,
+    url: &str,
+    format_expr: Option<&str>,
+    headers: &[(String, String)],
+    cookies: &str,
+    force_ipv4: bool,
+    timeout: Duration,
+    phase: Option<&phase::Phase>,
+    cancel: &CancellationToken,
+) -> std::result::Result<Option<(Extract, Vec<u8>, String)>, String> {
+    set_detail(phase, "Starting video extractor");
     let mut cmd = Command::new(ytdlp);
-    cmd.args(["--dump-single-json", "--no-playlist", "--no-progress"]);
+    cmd.args(["--dump-single-json", "--no-playlist", "--no-progress", "-v"]);
     if let Some(fmt) = format_expr {
         cmd.args(["-f", fmt]);
     }
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-    let _cookie_guard = apply_ytdlp_common(&mut cmd, url, headers, cookies);
+    let _cookie_guard = apply_ytdlp_common(&mut cmd, url, headers, cookies, force_ipv4);
     cmd.arg(url);
 
-    let child = cmd.spawn().map_err(|e| format!("failed to run yt-dlp: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| format!("failed to run yt-dlp: {e}"))?;
     let mut group_guard = ProcessGroupGuard(child.id());
-    let out = tokio::select! {
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let (stdout_bytes, stderr_lines, status) = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Ok(None),
-        res = child.wait_with_output() => {
-            group_guard.0 = None;
-            res.map_err(|e| format!("yt-dlp failed: {e}"))?
+        res = tokio::time::timeout(timeout, async {
+            let out_fut = async {
+                let mut buf = Vec::new();
+                if let Some(mut s) = stdout {
+                    tokio::io::AsyncReadExt::read_to_end(&mut s, &mut buf).await?;
+                }
+                Ok::<_, std::io::Error>(buf)
+            };
+            let err_fut = async {
+                let mut lines = Vec::new();
+                if let Some(s) = stderr {
+                    let mut lr = BufReader::new(s).lines();
+                    while let Ok(Some(line)) = lr.next_line().await {
+                        if let Some(step) = extraction_step_from_stderr(&line) {
+                            set_detail(phase, step);
+                        }
+                        lines.push(line);
+                    }
+                }
+                lines
+            };
+            let (out_res, err_lines, wait_res) = tokio::join!(out_fut, err_fut, child.wait());
+            let bytes = out_res.map_err(|e| format!("yt-dlp failed: {e}"))?;
+            let status = wait_res.map_err(|e| format!("yt-dlp failed: {e}"))?;
+            Ok::<_, String>((bytes, err_lines, status))
+        }) => match res {
+            Ok(inner) => {
+                group_guard.0 = None;
+                inner?
+            }
+            Err(_) => return Err("yt-dlp timed out while fetching video info".into()),
         }
     };
-    let stderr_str = String::from_utf8_lossy(&out.stderr).into_owned();
-    if !out.status.success() {
-        let line = stderr_str.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("yt-dlp failed").trim();
+    let stderr_str = stderr_lines.join("\n");
+    if !status.success() {
+        let line = stderr_lines
+            .iter()
+            .rfind(|l| l.trim_start().starts_with("ERROR:"))
+            .or_else(|| stderr_lines.iter().rfind(|l| !l.trim().is_empty() && !l.starts_with("[debug]")))
+            .or_else(|| stderr_lines.iter().rfind(|l| !l.trim().is_empty()))
+            .map(|s| s.trim())
+            .unwrap_or("yt-dlp failed");
         return Err(format!("{line}\n{stderr_str}"));
     }
-    let parsed: Extract = serde_json::from_slice(&out.stdout).map_err(|e| format!("invalid yt-dlp metadata: {e}"))?;
-    Ok(Some((parsed, out.stdout, stderr_str)))
+    let parsed: Extract = serde_json::from_slice(&stdout_bytes).map_err(|e| format!("invalid yt-dlp metadata: {e}"))?;
+    Ok(Some((parsed, stdout_bytes, stderr_str)))
 }
 
 async fn run_ytdlp_json(
@@ -1404,56 +1699,112 @@ async fn run_ytdlp_json(
     format_expr: Option<&str>,
     headers: &[(String, String)],
     cookies: &str,
+    phase: Option<&phase::Phase>,
     cancel: &CancellationToken,
-) -> engine::Result<Option<(Extract, Vec<u8>)>> {
-    let can_upgrade = !ytdlp.starts_with(managed_tools_dir());
-    match run_ytdlp_json_once(ytdlp, url, format_expr, headers, cookies, cancel).await {
+) -> engine::Result<Option<(Extract, Vec<u8>, Option<String>)>> {
+    let can_upgrade = can_auto_upgrade_ytdlp(ytdlp);
+    let requested = cookies.trim();
+    let mut initial = if !requested.is_empty() {
+        requested.to_string()
+    } else {
+        cached_cookie_for_url(url).unwrap_or_default()
+    };
+    if !initial.is_empty() && !initial.starts_with("file:") && is_browser_locked(&initial) {
+        initial.clear();
+    }
+
+    let mut locked_err: Option<String> = None;
+    let first_err = match run_ytdlp_json_once(ytdlp, url, format_expr, headers, &initial, phase, cancel).await {
         Ok(Some((parsed, raw, stderr_str))) => {
-            if can_upgrade && !extract_has_playable_media(&parsed) && stale_ytdlp_signal(&stderr_str)
+            if can_upgrade
+                && !extract_has_playable_media(&parsed)
+                && stale_ytdlp_signal(&stderr_str)
                 && let Ok(new_bin) = upgrade_ytdlp(client, cancel).await
             {
                 *ytdlp = new_bin;
-                if let Some((p2, r2, _)) = run_ytdlp_json_once(ytdlp, url, format_expr, headers, cookies, cancel)
+                if let Some((p2, r2, _)) = run_ytdlp_json_once(ytdlp, url, format_expr, headers, &initial, phase, cancel)
                     .await
                     .map_err(|e| Error::External(format_ytdlp_error(e.lines().next().unwrap_or(&e))))?
                 {
-                    return Ok(Some((p2, r2)));
+                    if !initial.is_empty() {
+                        cache_cookie_for_url(url, &initial);
+                    }
+                    return Ok(Some((p2, r2, (!initial.is_empty()).then_some(initial))));
                 }
                 return Ok(None);
             }
-            Ok(Some((parsed, raw)))
-        }
-        Ok(None) => Ok(None),
-        Err(raw_err) => {
-            if can_upgrade && stale_ytdlp_signal(&raw_err)
-                && let Ok(new_bin) = upgrade_ytdlp(client, cancel).await
-            {
-                *ytdlp = new_bin;
-                return match run_ytdlp_json_once(ytdlp, url, format_expr, headers, cookies, cancel).await {
-                    Ok(Some((p2, r2, _))) => Ok(Some((p2, r2))),
-                    Ok(None) => Ok(None),
-                    Err(e2) => Err(Error::External(format_ytdlp_error(e2.lines().next().unwrap_or(&e2)))),
-                };
+            if !initial.is_empty() {
+                cache_cookie_for_url(url, &initial);
             }
-            // If `--cookies-from-browser` fails because the Linux keyring is locked, retry once
-            // without browser DB decryption (anonymous or extension-provided headers) before failing.
-            if !cookies.is_empty() && !cookies.starts_with("file:") && is_keyring_locked_error(&raw_err) {
-                match run_ytdlp_json_once(ytdlp, url, format_expr, headers, "", cancel).await {
-                    Ok(Some((p2, r2, _))) => return Ok(Some((p2, r2))),
-                    Ok(None) => return Ok(None),
-                    Err(e2) => {
-                        let first2 = e2.lines().next().unwrap_or(&e2);
-                        if is_auth_required_error(first2) {
-                            return Err(Error::External(format_ytdlp_error(raw_err.lines().next().unwrap_or(&raw_err))));
-                        }
-                        return Err(Error::External(format_ytdlp_error(first2)));
+            return Ok(Some((parsed, raw, (!initial.is_empty()).then_some(initial))));
+        }
+        Ok(None) => return Ok(None),
+        Err(raw_err) => raw_err,
+    };
+
+    if can_upgrade
+        && stale_ytdlp_signal(&first_err)
+        && let Ok(new_bin) = upgrade_ytdlp(client, cancel).await
+    {
+        *ytdlp = new_bin;
+        return match run_ytdlp_json_once(ytdlp, url, format_expr, headers, &initial, phase, cancel).await {
+            Ok(Some((p2, r2, _))) => {
+                if !initial.is_empty() {
+                    cache_cookie_for_url(url, &initial);
+                }
+                Ok(Some((p2, r2, (!initial.is_empty()).then_some(initial))))
+            }
+            Ok(None) => Ok(None),
+            Err(e2) => Err(Error::External(format_ytdlp_error(e2.lines().next().unwrap_or(&e2)))),
+        };
+    }
+
+    let mut effective_err = first_err;
+    if !initial.is_empty() && !initial.starts_with("file:") && is_keyring_locked_error(&effective_err) {
+        mark_browser_locked(&initial);
+        evict_cached_cookie(&initial);
+        locked_err = Some(effective_err);
+        set_detail(phase, "Keyring locked · trying without cookies");
+        match run_ytdlp_json_once(ytdlp, url, format_expr, headers, "", phase, cancel).await {
+            Ok(Some((p2, r2, _))) => return Ok(Some((p2, r2, None))),
+            Ok(None) => return Ok(None),
+            Err(e2) => effective_err = e2,
+        }
+    } else if !initial.is_empty() && is_auth_required_error(&effective_err) {
+        evict_cached_cookie(&initial);
+    }
+
+    let err_line = effective_err.lines().next().unwrap_or(&effective_err);
+    if is_auth_required_error(&effective_err) || is_auth_required_error(err_line) {
+        for (name, key) in crate::install::cookie_browsers() {
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+            if key == initial || is_browser_locked(key) {
+                continue;
+            }
+            set_detail(phase, &format!("Trying {name} cookies"));
+            match run_ytdlp_json_once(ytdlp, url, format_expr, headers, key, phase, cancel).await {
+                Ok(Some((p2, r2, _))) => {
+                    cache_cookie_for_url(url, key);
+                    return Ok(Some((p2, r2, Some(key.to_string()))));
+                }
+                Ok(None) => return Ok(None),
+                Err(be) if is_keyring_locked_error(&be) => {
+                    mark_browser_locked(key);
+                    if locked_err.is_none() {
+                        locked_err = Some(be);
                     }
                 }
+                Err(_) => {}
             }
-            let first = raw_err.lines().next().unwrap_or(&raw_err);
-            Err(Error::External(format_ytdlp_error(first)))
+        }
+        if let Some(le) = locked_err {
+            return Err(Error::External(format_ytdlp_error(le.lines().next().unwrap_or(&le))));
         }
     }
+
+    Err(Error::External(format_ytdlp_error(err_line)))
 }
 
 async fn extract_json(
@@ -1463,9 +1814,13 @@ async fn extract_json(
     format_expr: &str,
     headers: &[(String, String)],
     cookies: &str,
+    phase: &phase::Phase,
     cancel: &CancellationToken,
 ) -> engine::Result<Option<(Extract, Vec<u8>)>> {
-    run_ytdlp_json(client, ytdlp, url, Some(format_expr), headers, cookies, cancel).await
+    let Some((extract, raw, _)) = run_ytdlp_json(client, ytdlp, url, Some(format_expr), headers, cookies, Some(phase), cancel).await? else {
+        return Ok(None);
+    };
+    Ok(Some((extract, raw)))
 }
 
 fn with_suffix(p: &Path, suffix: &str) -> PathBuf {
@@ -2392,7 +2747,7 @@ async fn run_subprocess(
     ext: &str,
     limiter: Arc<RateLimiter>,
     stats: Arc<Stats>,
-    phase: Arc<AtomicU8>,
+    phase: Arc<phase::Phase>,
     base_received: u64,
     cancel: &CancellationToken,
 ) -> engine::Result<Outcome> {
@@ -2430,7 +2785,8 @@ async fn run_subprocess(
     if rate > 0 {
         cmd.args(["--limit-rate", &rate.to_string()]);
     }
-    let _cookie_guard = apply_ytdlp_common(&mut cmd, url, headers, cookies);
+    let force_ipv4 = prefer_ipv4_for_ytdlp(url).await;
+    let _cookie_guard = apply_ytdlp_common(&mut cmd, url, headers, cookies, force_ipv4);
     cmd.arg("-o").arg(out_tmpl);
     if has_info_file {
         cmd.arg("--load-info-json").arg(&info_path);
@@ -2627,7 +2983,7 @@ pub async fn download(
     headers: Vec<(String, String)>,
     limiter: Arc<RateLimiter>,
     stats: Arc<Stats>,
-    phase: Arc<AtomicU8>,
+    phase: Arc<phase::Phase>,
     cancel: CancellationToken,
 ) -> engine::Result<Outcome> {
     let (ytdlp, ffmpeg) = match ensure_tools(true, &phase, &cancel).await {
@@ -2690,17 +3046,26 @@ fn cooldown_delay(urls: &[&str], extracted_at: Option<std::time::Instant>) -> Op
     Some(wait)
 }
 
-async fn wait_cooldown(wait: Duration, phase: &AtomicU8, cancel: &CancellationToken) -> bool {
+async fn wait_cooldown(wait: Duration, phase: &phase::Phase, cancel: &CancellationToken) -> bool {
     set_stage(phase, phase::EXTRACTING);
-    let cancelled = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => true,
-        _ = tokio::time::sleep(wait) => false,
-    };
-    if cancelled {
-        set_stage(phase, phase::IDLE);
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        if rem.is_zero() {
+            return true;
+        }
+        let secs = rem.as_secs() + u64::from(rem.subsec_millis() > 0);
+        phase.set_detail(format!("Site cooldown · retrying in {secs}s"));
+        let step = rem.min(Duration::from_millis(500));
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                set_stage(phase, phase::IDLE);
+                return false;
+            }
+            _ = tokio::time::sleep(step) => {}
+        }
     }
-    !cancelled
 }
 
 fn remove_track_sidecars(path: &Path) {
@@ -2785,7 +3150,7 @@ async fn download_with_tools(
     headers: Vec<(String, String)>,
     limiter: Arc<RateLimiter>,
     stats: Arc<Stats>,
-    phase: Arc<AtomicU8>,
+    phase: Arc<phase::Phase>,
     cancel: CancellationToken,
 ) -> engine::Result<Outcome> {
     let mut ytdlp_bin = ytdlp.to_path_buf();
@@ -2850,7 +3215,7 @@ async fn download_with_tools(
         } else {
             cooldown_retried = false;
             set_stage(&phase, phase::EXTRACTING);
-            let Some((extract, raw_json)) = extract_json(client, &mut ytdlp_bin, url, fmt_expr, &headers, &cookies, &cancel).await? else {
+            let Some((extract, raw_json)) = extract_json(client, &mut ytdlp_bin, url, fmt_expr, &headers, &cookies, &phase, &cancel).await? else {
                 set_stage(&phase, phase::IDLE);
                 return Ok(Outcome::Paused);
             };
@@ -3227,7 +3592,7 @@ async fn postprocess_single_media(
     meta_arg: Option<&(String, Option<String>)>,
     received: u64,
     stats: &Stats,
-    phase: &AtomicU8,
+    phase: &phase::Phase,
     cancel: &CancellationToken,
 ) -> engine::Result<Outcome> {
     let has_thumb = prefs.embed_thumbnail && thumb_data.is_some();
@@ -3385,7 +3750,7 @@ mod tests {
         let dl = root.join("dl");
         let client = engine::client().unwrap();
         let stats = Arc::new(Stats::default());
-        let phase = Arc::new(AtomicU8::new(phase::IDLE));
+        let phase = Arc::new(phase::Phase::idle());
         let out = download_with_tools(
             &client,
             &fake_yt,
@@ -3404,8 +3769,8 @@ mod tests {
         .unwrap();
 
         let Outcome::Done(path) = out else { panic!("expected Done") };
-        assert_eq!(phase::stage(phase.load(Relaxed)), phase::IDLE);
-        assert_eq!(phase::backend_label(phase.load(Relaxed)), Some("SDM"));
+        assert_eq!(phase.stage(), phase::IDLE);
+        assert_eq!(phase.backend_label(), Some("SDM"));
         assert_eq!(path.file_name().unwrap(), "My Cool_ Video_.mp4");
         let got = std::fs::read(&path).unwrap();
         let part = testkit::expected(600_000);
@@ -3453,7 +3818,7 @@ mod tests {
             ),
         );
         let stats_hls = Arc::new(Stats::default());
-        let phase_hls = Arc::new(AtomicU8::new(phase::IDLE));
+        let phase_hls = Arc::new(phase::Phase::idle());
         let out_hls = download_with_tools(
             &client,
             &fake_yt_native,
@@ -3471,7 +3836,7 @@ mod tests {
         .await
         .unwrap();
         let Outcome::Done(path_hls) = out_hls else { panic!("expected Done") };
-        assert_eq!(phase::backend_label(phase_hls.load(Relaxed)), Some("SDM HLS"));
+        assert_eq!(phase_hls.backend_label(), Some("SDM HLS"));
         let got_hls = std::fs::read(&path_hls).unwrap();
         assert_eq!(&got_hls[..12], b"INITSEG0SEG1");
         assert_eq!(&got_hls[12..], part.as_slice());
@@ -3488,7 +3853,7 @@ mod tests {
             ),
         );
         let stats2 = Arc::new(Stats::default());
-        let phase2 = Arc::new(AtomicU8::new(phase::IDLE));
+        let phase2 = Arc::new(phase::Phase::idle());
         let out2 = download_with_tools(
             &client,
             &fake_yt_hls,
@@ -3506,7 +3871,7 @@ mod tests {
         .await
         .unwrap();
         let Outcome::Done(path2) = out2 else { panic!("expected Done") };
-        assert_eq!(phase::backend_label(phase2.load(Relaxed)), Some("yt-dlp"));
+        assert_eq!(phase2.backend_label(), Some("yt-dlp"));
         assert_eq!(std::fs::read(&path2).unwrap(), b"hello-hls!");
         assert_eq!(stats2.downloaded(), 10);
         assert_eq!(stats2.total(), Some(10));
@@ -3924,7 +4289,7 @@ mod tests {
 
         // 1. Run until >= 12 MB downloaded across 32 HLS connections, then pause.
         let stats1 = Arc::new(Stats::default());
-        let phase1 = Arc::new(AtomicU8::new(phase::IDLE));
+        let phase1 = Arc::new(phase::Phase::idle());
         let cancel1 = CancellationToken::new();
         let s1 = stats1.clone();
         let p1 = phase1.clone();
@@ -3976,7 +4341,7 @@ mod tests {
         stats2.set_total_approx(paused_total, true);
         stats2.set_downloaded(paused_done);
 
-        let phase2 = Arc::new(AtomicU8::new(phase::IDLE));
+        let phase2 = Arc::new(phase::Phase::idle());
         let cancel2 = CancellationToken::new();
         let min_seen = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
         let stop_watch = CancellationToken::new();
@@ -4053,6 +4418,12 @@ mod tests {
         let msg = format_ytdlp_error(locked);
         assert!(msg.to_ascii_lowercase().contains("keyring"), "should explain locked keyring cleanly: {msg}");
         assert!(!msg.contains("org.freedesktop"), "should hide raw dbus error: {msg}");
+        assert!(!stale_ytdlp_signal("WARNING: No supported javascript runtime found"));
+
+        cache_cookie_for_url("https://youtu.be/dQw4w9WgXcQ", "firefox");
+        assert_eq!(cached_cookie_for_url("https://www.youtube.com/watch?v=abc").as_deref(), Some("firefox"));
+        evict_cached_cookie("firefox");
+        assert_eq!(cached_cookie_for_url("https://www.youtube.com/watch?v=abc"), None);
     }
 
     #[tokio::test]
@@ -4099,19 +4470,60 @@ exit 1
 
         let client = engine::client().unwrap();
         let cancel = CancellationToken::new();
-        let res = run_ytdlp_json(&client, &mut yt_ok, "https://youtu.be/k1", None, &[], "chrome", &cancel)
+        let phase = phase::Phase::new(phase::EXTRACTING);
+        let res = run_ytdlp_json(&client, &mut yt_ok, "https://youtu.be/k1", None, &[], "chrome", Some(&phase), &cancel)
             .await
             .unwrap()
             .expect("should recover anonymously when keyring is locked");
         assert_eq!(res.0.id.as_deref(), Some("k1"));
 
-        let Err(err) = run_ytdlp_json(&client, &mut yt_auth, "https://youtu.be/k1", None, &[], "chrome", &cancel).await else {
+        let Err(err) = run_ytdlp_json(&client, &mut yt_auth, "https://youtu.be/k1", None, &[], "chrome", None, &cancel).await else {
             panic!("expected error when fallback hits auth check");
         };
         assert!(
             matches!(err, Error::External(ref m) if m.to_ascii_lowercase().contains("keyring")),
             "auth failure after locked keyring should explain keyring cleanly: {err:?}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn hung_ytdlp_extraction_times_out_and_cleans_process_group() {
+        let root = std::env::temp_dir().join(format!("sdm-yt-timeout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let yt_hung = root.join("yt-hung");
+        std::fs::write(&yt_hung, "#!/bin/sh\nsleep 30\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&yt_hung, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let cancel = CancellationToken::new();
+        let phase = phase::Phase::new(phase::EXTRACTING);
+        let t0 = std::time::Instant::now();
+        let res = run_ytdlp_json_once_with_timeout(
+            &yt_hung,
+            "http://127.0.0.1/vid",
+            None,
+            &[],
+            "",
+            false,
+            Duration::from_millis(150),
+            Some(&phase),
+            &cancel,
+        )
+        .await;
+        assert!(t0.elapsed() < Duration::from_secs(3), "timed out prompt must return quickly: {:?}", t0.elapsed());
+        let Err(msg) = res else {
+            panic!("expected timeout error from hung script");
+        };
+        assert!(msg.contains("timed out"), "unexpected error: {msg}");
+        assert_eq!(extraction_step_from_stderr("[youtube] rknT9TsPxG4: Downloading webpage"), Some("Downloading video page"));
+        assert_eq!(extraction_step_from_stderr("[youtube] [jsc:node] Solving JS challenges using node"), Some("Solving stream signature"));
+        assert!(phase.status_text().is_some());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -4214,7 +4626,7 @@ exit 1
         // 1. Download partial video (~120 KB/s) + completed audio (40 KB), then pause.
         let cancel = CancellationToken::new();
         let st1 = Arc::new(Stats::default());
-        let ph1 = Arc::new(AtomicU8::new(phase::IDLE));
+        let ph1 = Arc::new(phase::Phase::idle());
         let fut = tokio::spawn({
             let cl = client.clone();
             let ff1 = fake_ff.clone();
@@ -4265,7 +4677,7 @@ exit 1
             Vec::new(),
             RateLimiter::new(0),
             Arc::new(Stats::default()),
-            Arc::new(AtomicU8::new(phase::IDLE)),
+            Arc::new(phase::Phase::idle()),
             CancellationToken::new(),
         )
         .await;
@@ -4296,7 +4708,7 @@ exit 1
             Vec::new(),
             RateLimiter::new(0),
             Arc::new(Stats::default()),
-            Arc::new(AtomicU8::new(phase::IDLE)),
+            Arc::new(phase::Phase::idle()),
             CancellationToken::new(),
         )
         .await
@@ -4465,7 +4877,7 @@ exit 1
             Vec::new(),
             RateLimiter::new(0),
             Arc::new(Stats::default()),
-            Arc::new(AtomicU8::new(phase::IDLE)),
+            Arc::new(phase::Phase::idle()),
             CancellationToken::new(),
         )
         .await
@@ -4493,7 +4905,7 @@ exit 1
         // 1. Fresh Retry (pre_extract: None) must overcome initial 403 cooldown and make progress, then pause cleanly.
         let cancel1 = CancellationToken::new();
         let st1 = Arc::new(Stats::default());
-        let ph1 = Arc::new(AtomicU8::new(phase::IDLE));
+        let ph1 = Arc::new(phase::Phase::idle());
         let h1 = tokio::spawn({
             let cl = client.clone();
             let d = dest.clone();
@@ -4520,7 +4932,7 @@ exit 1
         let prev = st1.downloaded();
         let cancel2 = CancellationToken::new();
         let st2 = Arc::new(Stats::default());
-        let ph2 = Arc::new(AtomicU8::new(phase::IDLE));
+        let ph2 = Arc::new(phase::Phase::idle());
         let h2 = tokio::spawn({
             let cl = client.clone();
             let d = dest.clone();
@@ -4577,7 +4989,7 @@ exit 1
         println!("LIVE YT DOWNLOAD PICK: {} ({}) size={}", chosen.label, chosen.detail, chosen.size);
 
         let stats = Arc::new(Stats::default());
-        let phase = Arc::new(AtomicU8::new(phase::IDLE));
+        let phase = Arc::new(phase::Phase::idle());
         let opts = VideoDownloadOpts {
             quality: Quality::Audio,
             format_expr: Some(chosen.format_expr.clone()),

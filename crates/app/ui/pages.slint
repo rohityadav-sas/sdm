@@ -72,6 +72,53 @@ component ScrollPage inherits Flickable {
     }
 }
 
+component ToolRow inherits Rectangle {
+    in property <string> title;
+    in property <string> ready-note: "Installed";
+    in property <string> missing-note: "";
+    in property <bool> ready;
+    in property <bool> installing;
+    in property <bool> divider: true;
+    callback setup();
+
+    Row {
+        title: root.title;
+        value: root.ready ? root.ready-note : root.missing-note;
+        divider: root.divider;
+        HorizontalLayout {
+            spacing: 10px;
+            if root.ready : HorizontalLayout {
+                spacing: 6px;
+                VerticalLayout {
+                    alignment: center;
+                    Image { source: @image-url("icons/check.svg"); colorize: Theme.success; width: 16px; height: 16px; }
+                }
+                Text { text: "Ready"; color: Theme.success; font-size: 13px; font-weight: 700; vertical-alignment: center; }
+            }
+            if !root.ready : HorizontalLayout {
+                spacing: 8px;
+                VerticalLayout {
+                    alignment: center;
+                    Image { source: @image-url("icons/x.svg"); colorize: Theme.error; width: 16px; height: 16px; }
+                }
+                Text { text: "Not set up"; color: Theme.error; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+                if !root.installing : Button {
+                    text: "Set Up";
+                    suggested: true;
+                    clicked => { root.setup(); }
+                }
+                if root.installing : Text {
+                    text: "Setting up…";
+                    color: Theme.accent-text;
+                    font-size: 13px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}
+
 export component PreferencesPage inherits Rectangle {
     in-out property <string> folder;
     in-out property <int> conns: 16;
@@ -81,23 +128,17 @@ export component PreferencesPage inherits Rectangle {
     in-out property <bool> notify: true;
     in-out property <bool> keep-running: true;
     in-out property <int> theme-mode: 0;
-    in-out property <int> video-quality: 0;
-    in property <string> cookie-status: "Off";
-    in property <[string]> cookie-browsers;
-    in property <int> cookie-browser-idx: 0;
-    in property <string> video-tools-status;
-    in property <bool> video-tools-ready: true;
-    in property <bool> video-tools-installing: false;
-    in property <bool> ytdlp-upgrading: false;
+    in property <bool> ytdlp-ready: true;
+    in property <bool> ytdlp-installing: false;
+    in property <bool> ffmpeg-ready: true;
+    in property <bool> ffmpeg-installing: false;
     in property <string> version;
     in property <string> update-status;
     in property <UpdateState> update-state;
     callback browse();
     callback theme-changed(int);
-    callback select-cookie-browser(int);
-    callback pick-cookie-file();
-    callback upgrade-ytdlp();
-    callback install-video-tools();
+    callback setup-ytdlp();
+    callback setup-ffmpeg();
     callback check-update();
     callback apply-update();
     callback restart-app();
@@ -131,62 +172,27 @@ export component PreferencesPage inherits Rectangle {
                 Toggle { checked <=> root.notify; }
             }
             Row {
-                title: "Keep running in background";
+                title: "Continue downloading when closed";
                 Toggle { checked <=> root.keep-running; }
             }
         }
 
         Group {
-            title: "Video (yt-dlp)";
-            Row {
-                title: "Default quality";
+            title: "Video tools";
+            ToolRow {
+                title: "yt-dlp";
+                ready: root.ytdlp-ready;
+                missing-note: "Required for video sites";
+                installing: root.ytdlp-installing;
                 divider: false;
-                Segmented {
-                    width: 320px;
-                    options: ["Best", "1080p", "720p", "480p", "Audio"];
-                    current <=> root.video-quality;
-                }
+                setup => { root.setup-ytdlp(); }
             }
-            Row {
-                title: "Site cookies (for YouTube / login checks)";
-                value: root.cookie-status;
-                HorizontalLayout {
-                    spacing: 6px;
-                    Button {
-                        text: "Off";
-                        suggested: root.cookie-browser-idx == 0;
-                        clicked => { root.select-cookie-browser(0); }
-                    }
-                    for b[idx] in root.cookie-browsers : Button {
-                        text: b;
-                        suggested: root.cookie-browser-idx == (idx + 1);
-                        clicked => { root.select-cookie-browser(idx + 1); }
-                    }
-                    Button {
-                        text: "cookies.txt…";
-                        suggested: root.cookie-browser-idx < 0;
-                        clicked => { root.pick-cookie-file(); }
-                    }
-                }
-            }
-            Row {
-                title: "yt-dlp & ffmpeg";
-                value: root.video-tools-status;
-                if !root.video-tools-ready && !root.video-tools-installing : Button {
-                    text: "Install";
-                    clicked => { root.install-video-tools(); }
-                }
-                if root.video-tools-ready && !root.video-tools-installing && !root.ytdlp-upgrading : Button {
-                    text: "Update yt-dlp";
-                    clicked => { root.upgrade-ytdlp(); }
-                }
-                if root.video-tools-installing || root.ytdlp-upgrading : Text {
-                    text: root.ytdlp-upgrading ? "Updating yt-dlp…" : "Installing…";
-                    color: Theme.accent-text;
-                    font-size: 13px;
-                    font-weight: 700;
-                    vertical-alignment: center;
-                }
+            ToolRow {
+                title: "ffmpeg";
+                ready: root.ffmpeg-ready;
+                missing-note: "Required to merge video & audio";
+                installing: root.ffmpeg-installing;
+                setup => { root.setup-ffmpeg(); }
             }
         }
 
