@@ -20,7 +20,13 @@ case "$(uname -m)" in
 esac
 
 if have curl; then
-  fetch_once() { curl -fsSL --connect-timeout 15 "$1" -o "$2"; }
+  fetch_once() {
+    if [ "${3:-}" = "1" ] && [ -t 2 ]; then
+      curl -fSL -# --connect-timeout 15 "$1" -o "$2"
+    else
+      curl -fsSL --connect-timeout 15 "$1" -o "$2"
+    fi
+  }
 elif have wget; then
   fetch_once() { wget -q --timeout=15 -O "$2" "$1"; }
 else
@@ -29,9 +35,12 @@ fi
 fetch() {
   attempt=0
   while [ "$attempt" -lt 4 ]; do
-    fetch_once "$1" "$2" && return 0
+    fetch_once "$1" "$2" "${3:-}" && return 0
     attempt=$((attempt + 1))
-    [ "$attempt" -lt 4 ] && sleep 2
+    if [ "$attempt" -lt 4 ]; then
+      echo "sdm: retrying download ($attempt/3)..." >&2
+      sleep 2
+    fi
   done
   return 1
 }
@@ -44,7 +53,8 @@ base="https://github.com/$repo/releases/latest/download"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-if fetch "$base/$asset" "$tmp/$asset"; then
+echo "sdm: downloading $asset..."
+if fetch "$base/$asset" "$tmp/$asset" 1; then
   fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" || die "the release has no SHA256SUMS"
   (cd "$tmp" && grep " $asset\$" SHA256SUMS | check) >/dev/null || die "checksum mismatch"
   mkdir -p "$dir"
