@@ -12,12 +12,25 @@ $exe = Join-Path $dir 'sdm.exe'
 $asset = 'sdm-windows-x86_64.exe'
 $base = "https://github.com/$repo/releases/latest/download"
 
+function Fetch-WithRetry($url, $out) {
+    for ($i = 0; $i -lt 4; $i++) {
+        try {
+            Invoke-WebRequest $url -OutFile $out -UseBasicParsing
+            return
+        }
+        catch {
+            if ($i -eq 3) { throw }
+            Start-Sleep -Seconds 2
+        }
+    }
+}
+
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ('sdm-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
     Write-Host "Downloading $asset..."
-    Invoke-WebRequest "$base/$asset" -OutFile "$tmp\$asset" -UseBasicParsing
-    Invoke-WebRequest "$base/SHA256SUMS" -OutFile "$tmp\SHA256SUMS" -UseBasicParsing
+    Fetch-WithRetry "$base/$asset" "$tmp\$asset"
+    Fetch-WithRetry "$base/SHA256SUMS" "$tmp\SHA256SUMS"
     $line = Get-Content "$tmp\SHA256SUMS" | Where-Object { $_ -match " \*?$([regex]::Escape($asset))$" }
     if (-not $line) { throw "SHA256SUMS has no entry for $asset" }
     if ((Get-FileHash "$tmp\$asset" -Algorithm SHA256).Hash -ne ($line -split '\s+')[0]) { throw 'Checksum mismatch' }

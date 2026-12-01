@@ -19,9 +19,22 @@ case "$(uname -m)" in
   *) die "unsupported architecture: $(uname -m)" ;;
 esac
 
-if have curl; then fetch() { curl -fsSL "$1" -o "$2"; }
-elif have wget; then fetch() { wget -qO "$2" "$1"; }
-else die "curl or wget is required"; fi
+if have curl; then
+  fetch_once() { curl -fsSL --connect-timeout 15 "$1" -o "$2"; }
+elif have wget; then
+  fetch_once() { wget -q --timeout=15 -O "$2" "$1"; }
+else
+  die "curl or wget is required"
+fi
+fetch() {
+  attempt=0
+  while [ "$attempt" -lt 4 ]; do
+    fetch_once "$1" "$2" && return 0
+    attempt=$((attempt + 1))
+    [ "$attempt" -lt 4 ] && sleep 2
+  done
+  return 1
+}
 if have sha256sum; then check() { sha256sum -c -; }
 else check() { shasum -a 256 -c -; }; fi
 
@@ -35,9 +48,10 @@ if fetch "$base/$asset" "$tmp/$asset"; then
   fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" || die "the release has no SHA256SUMS"
   (cd "$tmp" && grep " $asset\$" SHA256SUMS | check) >/dev/null || die "checksum mismatch"
   mkdir -p "$dir"
-  install -m 755 "$tmp/$asset" "$dir/sdm"
+  chmod 755 "$tmp/$asset"
+  mv -f "$tmp/$asset" "$dir/sdm"
 elif have cargo; then
-  echo "sdm: no prebuilt $asset, building from source..."
+  echo "sdm: could not fetch prebuilt $asset, building from source..."
   cargo install --locked --git "https://github.com/$repo" --root "$HOME/.local" sdm-app
 else
   die "no prebuilt $asset and cargo is not installed"
