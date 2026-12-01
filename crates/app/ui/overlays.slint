@@ -615,3 +615,62 @@ export component VideoDialog inherits Rectangle {
         }
     }
 }
+
+export component UninstallDialog inherits Rectangle {
+    in-out property <bool> open: false;
+    callback confirm();
+    callback close();
+
+    property <float> p: root.open ? 1.0 : 0.0;
+    animate p { duration: 180ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+    visible: root.p > 0.001;
+
+    Rectangle {
+        background: #000000;
+        opacity: 0.45 * root.p;
+        TouchArea { enabled: root.open; clicked => { root.close(); } }
+    }
+
+    Rectangle {
+        width: min(440px, root.width - 48px);
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2 + (1 - root.p) * 14px;
+        height: box.preferred-height;
+        opacity: root.p;
+        background: Theme.window;
+        border-radius: 16px;
+        border-width: 1px;
+        border-color: Theme.border;
+        drop-shadow-blur: 40px;
+        drop-shadow-color: #00000070;
+        drop-shadow-offset-y: 12px;
+
+        TouchArea { }
+        FocusScope {
+            key-pressed(event) => {
+                if (event.text == Key.Escape && root.open) {
+                    root.close();
+                    return accept;
+                }
+                return reject;
+            }
+            box := VerticalLayout {
+                padding: 20px;
+                spacing: 14px;
+                Text { text: "Uninstall SDM?"; color: Theme.fg; font-size: 16px; font-weight: 700; }
+                Text {
+                    text: "This removes SDM, its settings, download history, browser integration, and downloaded tools. Your files in Downloads are kept.";
+                    color: Theme.dim;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 10px;
+                    Button { text: "Cancel"; clicked => { root.close(); } }
+                    Button { text: "Uninstall"; destructive: true; clicked => { root.confirm(); } }
+                }
+            }
+        }
+    }
+}

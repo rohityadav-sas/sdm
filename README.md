@@ -149,7 +149,7 @@ cargo build --release
 packaging/install.sh
 ```
 
-- **Uninstall**: `packaging/uninstall.sh`
+- **Uninstall**: Open **Preferences** → **About & Updates** → **Uninstall SDM** (on Windows, also available in **Settings → Apps** / **Control Panel**; RPM installs can use `dnf remove sdm`)
 - **Build Fedora RPM**: `packaging/make-rpm.sh`
 
 ---

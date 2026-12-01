@@ -142,6 +142,7 @@ export component PreferencesPage inherits Rectangle {
     callback check-update();
     callback apply-update();
     callback restart-app();
+    callback uninstall-app();
 
     property <[string]> limit-labels: ["Unlimited", "512 KB/s", "1 MB/s", "2 MB/s", "5 MB/s", "10 MB/s", "20 MB/s", "50 MB/s"];
 
@@ -228,6 +229,11 @@ export component PreferencesPage inherits Rectangle {
                 if root.update-state == UpdateState.updating : Text { text: "Updating…"; color: Theme.accent-text; font-size: 13px; font-weight: 700; vertical-alignment: center; }
                 if root.update-state == UpdateState.updated : Button { text: "Restart Now"; suggested: true; clicked => { root.restart-app(); } }
                 if root.update-state == UpdateState.failed : Button { text: "Retry"; clicked => { root.check-update(); } }
+            }
+            Row {
+                title: "Uninstall SDM";
+                value: "Removes the app, settings, history, and downloaded tools";
+                Button { text: "Uninstall…"; destructive: true; clicked => { root.uninstall-app(); } }
             }
         }
     }

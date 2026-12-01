@@ -3,7 +3,7 @@ import { Theme } from "theme.slint";
 import { DownloadItem, Status, FileKind, UpdateState, ExtState, ResizeDir, VideoQualityOption, VideoSubtitleItem, VideoChapterItem } from "types.slint";
 import { IconButton, Button, Entry, Card, SidebarItem, MenuItem, MenuButton, TipState } from "components.slint";
 import { DownloadRow } from "row.slint";
-import { AddDialog, VideoDialog, Toast } from "overlays.slint";
+import { AddDialog, VideoDialog, UninstallDialog, Toast } from "overlays.slint";
 import { PreferencesPage, ExtensionPage } from "pages.slint";
 
 export { Theme, DownloadItem, Status, FileKind, UpdateState, ExtState, ResizeDir, VideoQualityOption, VideoSubtitleItem, VideoChapterItem }
@@ -84,6 +84,7 @@ export component MainWindow inherits Window {
     in property <string> speed-path;
     in property <string> speed-fill;
     in-out property <bool> dialog-open: false;
+    in-out property <bool> uninstall-dialog-open: false;
     in-out property <string> dialog-url;
     in-out property <string> dialog-folder;
     in-out property <int> dialog-conns;
@@ -167,6 +168,7 @@ export component MainWindow inherits Window {
     callback check-update();
     callback apply-update();
     callback restart-app();
+    callback uninstall-app();
 
     changed download-folder => { root.settings-changed(); }
     changed default-conns => { root.settings-changed(); }
@@ -415,6 +417,7 @@ export component MainWindow inherits Window {
                             check-update => { root.check-update(); }
                             apply-update => { root.apply-update(); }
                             restart-app => { root.restart-app(); }
+                            uninstall-app => { root.uninstall-dialog-open = true; }
                         }
                     }
 
@@ -500,6 +503,16 @@ export component MainWindow inherits Window {
         toggle-subtitle(i) => { root.toggle-video-subtitle(i); }
         set-all-subtitles(v) => { root.set-all-video-subtitles(v); }
         submit => { root.submit-video-dialog(); }
+    }
+
+    UninstallDialog {
+        x: 0; y: 0; width: root.width; height: root.height;
+        open <=> root.uninstall-dialog-open;
+        close => { root.uninstall-dialog-open = false; }
+        confirm => {
+            root.uninstall-dialog-open = false;
+            root.uninstall-app();
+        }
     }
 
     toast := Toast {

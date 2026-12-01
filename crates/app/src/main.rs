@@ -10,7 +10,6 @@ Usage:
 
 Options:
   --install          Add SDM to the app menu and register it with your browsers
-  --uninstall        Undo --install (downloads and settings are kept)
   -U, --update       Update SDM to the latest release
   -V, --version      Print the version
   -h, --help         Print this help";
@@ -31,11 +30,8 @@ fn main() {
             }
         }
         Some("--install") => std::process::exit(install_cli()),
-        Some("--uninstall") => {
-            install::uninstall_desktop();
-            let names = install::uninstall_native_host();
-            println!("Removed SDM from the app menu{}.", if names.is_empty() { String::new() } else { format!(" and from {}", names.join(", ")) });
-        }
+        // Invoked silently by Windows Settings -> Apps / Control Panel.
+        Some("--uninstall") => uninstall_cli(),
         _ => {
             if let Err(e) = run_gui(args.into_iter().find(|a| format::is_http_link(a))) {
                 eprintln!("sdm: {e}");
@@ -70,6 +66,19 @@ fn install_cli() -> i32 {
         names => println!("Installed, registered with {}, and updated the extension files.", names.join(", ")),
     }
     0
+}
+
+fn uninstall_cli() {
+    let dir = ipc::data_dir();
+    if ipc::is_running(&dir) {
+        let _ = ipc::send(&dir, &Message::new(Request::Quit, Some(Source::Cli)), Duration::from_secs(2));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while ipc::is_running(&dir) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let _ = update::exe();
+    install::uninstall_completely(&dir, update::exe().ok());
 }
 
 /// Hand the request to the running instance. Retries for a while when another
@@ -119,17 +128,18 @@ fn run_gui(url: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let token = std::env::var("XDG_ACTIVATION_TOKEN").or_else(|_| std::env::var("DESKTOP_STARTUP_ID")).ok();
-    let selector = slint::BackendSelector::new()
-        .with_winit_window_attributes_hook(move |attrs| match &token {
+    let selector = slint::BackendSelector::new();
+    #[cfg(target_os = "linux")]
+    let selector = {
+        let token = std::env::var("XDG_ACTIVATION_TOKEN").or_else(|_| std::env::var("DESKTOP_STARTUP_ID")).ok();
+        prefer_x11(selector.with_winit_window_attributes_hook(move |attrs| match &token {
             Some(t) => {
                 use slint::winit_030::winit::platform::startup_notify::WindowAttributesExtStartupNotify;
                 attrs.with_activation_token(slint::winit_030::winit::window::ActivationToken::from_raw(t.clone()))
             }
             None => attrs,
-        });
-    #[cfg(target_os = "linux")]
-    let selector = prefer_x11(selector);
+        }))
+    };
     selector.select()?;
     let _ = slint::set_xdg_app_id("sdm");
 
@@ -146,6 +156,7 @@ fn run_gui(url: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
         app.add_url(&u);
     }
     ui.show()?;
+    #[cfg(target_os = "linux")]
     slint::winit_030::winit::platform::startup_notify::reset_activation_token_env();
     // Keeps running while the window is hidden so downloads can continue in the background.
     slint::run_event_loop_until_quit()?;

@@ -31,6 +31,8 @@ pub enum Request {
     Ping,
     /// Bring the window to the front.
     Show,
+    /// Ask the running instance to shut down cleanly (used by Windows ARP uninstall).
+    Quit,
     Add {
         url: String,
         /// Extra HTTP headers for the download (Cookie, Referer, User-Agent, ...).

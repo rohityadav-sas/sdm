@@ -443,6 +443,7 @@ pub fn setup_ffmpeg() -> std::result::Result<(), String> {
     install_packages(false, true)
 }
 
+#[cfg(target_os = "linux")]
 fn run_privileged(program: &str, args: &[&str]) -> std::result::Result<(), String> {
     #[cfg(unix)]
     {
@@ -492,8 +493,6 @@ fn install_packages(want_yt: bool, want_ff: bool) -> std::result::Result<(), Str
     if !want_yt && !want_ff {
         return Ok(());
     }
-    let has_yt = !want_yt;
-    let has_ff = !want_ff;
     let mut pkgs = Vec::new();
     if want_yt {
         pkgs.push("yt-dlp");
@@ -507,10 +506,10 @@ fn install_packages(want_yt: bool, want_ff: bool) -> std::result::Result<(), Str
         if find_tool("dnf").is_some() {
             let mut args = vec!["install", "-y"];
             args.extend_from_slice(&pkgs);
-            if run_privileged("dnf", &args).is_err() && !has_ff {
+            if run_privileged("dnf", &args).is_err() && want_ff {
                 // Stock Fedora without RPM Fusion provides `ffmpeg-free` instead of `ffmpeg`.
                 let mut alt = Vec::new();
-                if !has_yt {
+                if want_yt {
                     alt.push("yt-dlp");
                 }
                 alt.push("ffmpeg-free");
@@ -551,7 +550,7 @@ fn install_packages(want_yt: bool, want_ff: bool) -> std::result::Result<(), Str
     #[cfg(target_os = "windows")]
     {
         let winget = find_tool("winget").ok_or_else(|| "winget not found; install yt-dlp and ffmpeg manually".to_string())?;
-        if !has_yt {
+        if want_yt {
             let st = std::process::Command::new(&winget)
                 .args(["install", "-e", "--id", "yt-dlp.yt-dlp", "--accept-package-agreements", "--accept-source-agreements"])
                 .status()
@@ -560,7 +559,7 @@ fn install_packages(want_yt: bool, want_ff: bool) -> std::result::Result<(), Str
                 return Err(format!("winget yt-dlp install exited with status {st}"));
             }
         }
-        if !has_ff {
+        if want_ff {
             let st = std::process::Command::new(&winget)
                 .args(["install", "-e", "--id", "Gyan.FFmpeg", "--accept-package-agreements", "--accept-source-agreements"])
                 .status()
@@ -1240,8 +1239,8 @@ fn host_cookie_cache() -> &'static std::sync::Mutex<HashMap<String, (String, std
     CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
-fn locked_browser_cache() -> &'static std::sync::Mutex<HashMap<String, std::time::Instant>> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> = std::sync::OnceLock::new();
+fn locked_browser_cache() -> &'static std::sync::Mutex<HashMap<String, (String, std::time::Instant)>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (String, std::time::Instant)>>> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
@@ -1278,21 +1277,25 @@ fn evict_cached_cookie(cookie: &str) {
     }
 }
 
-fn mark_browser_locked(browser: &str) {
+fn mark_browser_locked(browser: &str, err: &str) {
     if let Ok(mut g) = locked_browser_cache().lock() {
-        g.insert(browser.to_string(), std::time::Instant::now());
+        g.insert(browser.to_string(), (err.to_string(), std::time::Instant::now()));
+    }
+}
+
+fn locked_browser_error(browser: &str) -> Option<String> {
+    let mut g = locked_browser_cache().lock().ok()?;
+    let (msg, at) = g.get(browser)?;
+    if at.elapsed() < Duration::from_secs(5 * 60) {
+        Some(msg.clone())
+    } else {
+        g.remove(browser);
+        None
     }
 }
 
 fn is_browser_locked(browser: &str) -> bool {
-    let Ok(mut g) = locked_browser_cache().lock() else { return false };
-    let Some(at) = g.get(browser).copied() else { return false };
-    if at.elapsed() < Duration::from_secs(5 * 60) {
-        true
-    } else {
-        g.remove(browser);
-        false
-    }
+    locked_browser_error(browser).is_some()
 }
 
 /// Inspect full video metadata (`yt-dlp -J`) without starting a download yet.
@@ -1709,11 +1712,14 @@ async fn run_ytdlp_json(
     } else {
         cached_cookie_for_url(url).unwrap_or_default()
     };
-    if !initial.is_empty() && !initial.starts_with("file:") && is_browser_locked(&initial) {
+    let mut locked_err: Option<String> = None;
+    if !initial.is_empty()
+        && !initial.starts_with("file:")
+        && let Some(err) = locked_browser_error(&initial)
+    {
+        locked_err = Some(err);
         initial.clear();
     }
-
-    let mut locked_err: Option<String> = None;
     let first_err = match run_ytdlp_json_once(ytdlp, url, format_expr, headers, &initial, phase, cancel).await {
         Ok(Some((parsed, raw, stderr_str))) => {
             if can_upgrade
@@ -1761,7 +1767,7 @@ async fn run_ytdlp_json(
 
     let mut effective_err = first_err;
     if !initial.is_empty() && !initial.starts_with("file:") && is_keyring_locked_error(&effective_err) {
-        mark_browser_locked(&initial);
+        mark_browser_locked(&initial, &effective_err);
         evict_cached_cookie(&initial);
         locked_err = Some(effective_err);
         set_detail(phase, "Keyring locked · trying without cookies");
@@ -1780,7 +1786,13 @@ async fn run_ytdlp_json(
             if cancel.is_cancelled() {
                 return Ok(None);
             }
-            if key == initial || is_browser_locked(key) {
+            if key == initial {
+                continue;
+            }
+            if let Some(be) = locked_browser_error(key) {
+                if locked_err.is_none() {
+                    locked_err = Some(be);
+                }
                 continue;
             }
             set_detail(phase, &format!("Trying {name} cookies"));
@@ -1791,7 +1803,7 @@ async fn run_ytdlp_json(
                 }
                 Ok(None) => return Ok(None),
                 Err(be) if is_keyring_locked_error(&be) => {
-                    mark_browser_locked(key);
+                    mark_browser_locked(key, &be);
                     if locked_err.is_none() {
                         locked_err = Some(be);
                     }
@@ -4426,6 +4438,7 @@ mod tests {
         assert_eq!(cached_cookie_for_url("https://www.youtube.com/watch?v=abc"), None);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn keyring_locked_fallback_skips_browser_cookies() {
         let root = std::env::temp_dir().join(format!("sdm-keyring-{}", std::process::id()));
@@ -4487,6 +4500,7 @@ exit 1
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn hung_ytdlp_extraction_times_out_and_cleans_process_group() {
         let root = std::env::temp_dir().join(format!("sdm-yt-timeout-{}", std::process::id()));
@@ -4770,6 +4784,7 @@ exit 1
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn adopts_legacy_track_partial_and_retries_after_cooldown() {
         let root = std::env::temp_dir().join(format!("sdm-adopt-cool-{}", std::process::id()));

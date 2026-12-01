@@ -347,6 +347,8 @@ pub(crate) struct Ctl {
     last_link_text: String,
     cookie_browsers: Vec<(&'static str, &'static str)>,
     video_cookies: String,
+    ipc: Option<ipc::Server>,
+    uninstalling: bool,
 }
 
 thread_local! {
@@ -497,10 +499,16 @@ impl Ctl {
     }
 
     fn save_soon(&self) {
+        if self.uninstalling {
+            return;
+        }
         self.save.start(TimerMode::SingleShot, Duration::from_millis(500), || with_ctl(|c| c.save_now()));
     }
 
     fn save_now(&self) {
+        if self.uninstalling {
+            return;
+        }
         store::save_history(&self.cfg.data_dir, &self.items.iter().map(Item::saved).collect::<Vec<_>>());
     }
 
@@ -528,6 +536,9 @@ impl Ctl {
     }
 
     fn save_settings(&mut self) {
+        if self.uninstalling {
+            return;
+        }
         if let Some(ui) = self.ui.upgrade() {
             let s = self.settings_from_ui(&ui);
             store::save_settings(&self.cfg.data_dir, &s);
@@ -1427,6 +1438,10 @@ impl Ctl {
                 self.raise();
                 ipc::Reply::ok()
             }
+            ipc::Request::Quit => {
+                self.quit();
+                ipc::Reply::ok()
+            }
             ipc::Request::Add { url, headers, filename, intercept: _ } => {
                 // A download started in the browser should show SDM, even when
                 // it is already running behind the browser.
@@ -1538,14 +1553,38 @@ impl Ctl {
         self.quit();
     }
 
+    fn uninstall(&mut self) {
+        self.uninstalling = true;
+        self.restart = false;
+        self.tick.stop();
+        self.save.stop();
+        self.settings.stop();
+        self.update_timer.stop();
+        self.shutdown_jobs();
+        // Release IPC socket + sdm.lock handle before deleting data_dir (critical on Windows).
+        drop(self.ipc.take());
+        match install::uninstall_completely(&self.cfg.data_dir, update::exe().ok()) {
+            install::UninstallOutcome::Removed => {
+                let _ = slint::quit_event_loop();
+            }
+            install::UninstallOutcome::NeedsSystemPackageRemoval => {
+                if let Some(ui) = self.ui.upgrade() {
+                    ui.set_ext_state(ExtState::NotSetUp);
+                    sync_tools_ui(&ui);
+                }
+                self.toast("Configs & shortcuts removed — remove system binary via your package manager");
+            }
+        }
+    }
+
     fn quit(&mut self) {
         self.save_settings();
         self.shutdown();
         let _ = slint::quit_event_loop();
     }
 
-    /// Pause everything and wait (briefly) for the engine to persist its state.
-    fn shutdown(&mut self) {
+    /// Pause running downloads and wait briefly for engines to flush state.
+    fn shutdown_jobs(&mut self) {
         let mut jobs = Vec::new();
         for (i, it) in self.items.iter_mut().enumerate() {
             match std::mem::replace(&mut it.state, State::Paused) {
@@ -1575,6 +1614,11 @@ impl Ctl {
                 it.state = State::Done { at: now_secs() };
             }
         }
+    }
+
+    /// Pause everything and wait (briefly) for the engine to persist its state.
+    fn shutdown(&mut self) {
+        self.shutdown_jobs();
         self.save_now();
     }
 
@@ -1629,6 +1673,9 @@ impl Ctl {
     }
 
     fn on_update_checked(&mut self, res: Result<update::UpdateInfo, String>, silent: bool) {
+        if self.uninstalling {
+            return;
+        }
         if res.is_ok() {
             update::touch_update_check(&self.cfg.data_dir);
         }
@@ -1763,7 +1810,6 @@ macro_rules! bind {
 pub struct App {
     ctl: Rc<RefCell<Ctl>>,
     _slow: Timer,
-    _ipc: Option<ipc::Server>,
     _rt: tokio::runtime::Runtime,
 }
 
@@ -1853,6 +1899,8 @@ impl App {
             last_link_text: String::new(),
             cookie_browsers,
             video_cookies: s.video_cookies,
+            ipc: ipc_server,
+            uninstalling: false,
         }));
         CTL.with(|c| *c.borrow_mut() = Rc::downgrade(&ctl));
         ctl.borrow().refresh_stats();
@@ -1900,6 +1948,7 @@ impl App {
             on_check_update => |c| c.check_update(false);
             on_apply_update => |c| c.apply_update();
             on_restart_app => |c| c.restart();
+            on_uninstall_app => |c| c.uninstall();
             // Settings are saved a moment after the last change.
             on_settings_changed => |c| c.settings.start(TimerMode::SingleShot, Duration::from_millis(400), || with_ctl(|c| c.save_settings()));
         );
@@ -1962,7 +2011,7 @@ impl App {
         let slow = Timer::default();
         slow.start(TimerMode::Repeated, Duration::from_secs(30), || with_ctl(|c| c.sync_all()));
 
-        Ok(App { ctl, _slow: slow, _ipc: ipc_server, _rt: rt })
+        Ok(App { ctl, _slow: slow, _rt: rt })
     }
 
     /// Did the user ask for a restart (after an update)?

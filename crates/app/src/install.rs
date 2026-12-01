@@ -104,11 +104,27 @@ pub fn install_native_host(exe: &Path) -> io::Result<Vec<String>> {
         register_windows(&b, &file)?;
         done.push(b.name.to_string());
     }
+    #[cfg(windows)]
+    let _ = register_windows_uninstall(exe);
     Ok(done)
 }
 
 pub fn uninstall_native_host() -> Vec<String> {
-    browsers().into_iter().filter(|b| std::fs::remove_file(manifest_file(b)).is_ok()).map(|b| b.name.to_string()).collect()
+    let removed: Vec<String> = browsers()
+        .into_iter()
+        .filter(|b| {
+            let file_ok = std::fs::remove_file(manifest_file(b)).is_ok();
+            #[cfg(windows)]
+            let reg_ok = unregister_windows(b);
+            #[cfg(not(windows))]
+            let reg_ok = false;
+            file_ok || reg_ok
+        })
+        .map(|b| b.name.to_string())
+        .collect();
+    #[cfg(windows)]
+    unregister_windows_uninstall();
+    removed
 }
 
 /// Map a detected browser to `yt-dlp`'s `--cookies-from-browser` identifier.
@@ -140,15 +156,182 @@ pub fn is_installed() -> bool {
 }
 
 #[cfg(windows)]
-fn register_windows(b: &Browser, manifest: &Path) -> io::Result<()> {
-    let key = match (b.kind, b.name) {
+fn windows_host_reg_key(b: &Browser) -> String {
+    match (b.kind, b.name) {
         (Kind::Firefox, _) => format!("HKCU\\Software\\Mozilla\\NativeMessagingHosts\\{HOST_NAME}"),
         (_, "Microsoft Edge") => format!("HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\{HOST_NAME}"),
         (_, "Brave") => format!("HKCU\\Software\\BraveSoftware\\Brave-Browser\\NativeMessagingHosts\\{HOST_NAME}"),
         _ => format!("HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\{HOST_NAME}"),
-    };
-    let st = std::process::Command::new("reg").args(["add", &key, "/ve", "/t", "REG_SZ", "/d"]).arg(manifest).arg("/f").status()?;
+    }
+}
+
+#[cfg(windows)]
+const WIN_UNINSTALL_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\SDM";
+
+#[cfg(windows)]
+fn reg_add(key: &str, name: Option<&str>, kind: &str, val: &str) -> io::Result<()> {
+    let mut cmd = std::process::Command::new("reg");
+    cmd.args(["add", key]);
+    match name {
+        Some(n) => {
+            cmd.args(["/v", n]);
+        }
+        None => {
+            cmd.arg("/ve");
+        }
+    }
+    let st = cmd.args(["/t", kind, "/d", val, "/f"]).status()?;
     if st.success() { Ok(()) } else { Err(io::Error::other("reg add failed")) }
+}
+
+#[cfg(windows)]
+fn reg_delete(key: &str) -> bool {
+    std::process::Command::new("reg").args(["delete", key, "/f"]).status().is_ok_and(|s| s.success())
+}
+
+#[cfg(windows)]
+fn register_windows(b: &Browser, manifest: &Path) -> io::Result<()> {
+    reg_add(&windows_host_reg_key(b), None, "REG_SZ", &manifest.to_string_lossy())
+}
+
+#[cfg(windows)]
+fn unregister_windows(b: &Browser) -> bool {
+    reg_delete(&windows_host_reg_key(b))
+}
+
+#[cfg(windows)]
+fn register_windows_uninstall(exe: &Path) -> io::Result<()> {
+    let exe_str = exe.to_string_lossy();
+    let dir_str = exe.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    reg_add(WIN_UNINSTALL_KEY, Some("DisplayName"), "REG_SZ", "Smart Download Manager")?;
+    reg_add(WIN_UNINSTALL_KEY, Some("DisplayVersion"), "REG_SZ", crate::ipc::VERSION)?;
+    reg_add(WIN_UNINSTALL_KEY, Some("Publisher"), "REG_SZ", "SDM")?;
+    reg_add(WIN_UNINSTALL_KEY, Some("DisplayIcon"), "REG_SZ", &format!("{exe_str},0"))?;
+    reg_add(WIN_UNINSTALL_KEY, Some("InstallLocation"), "REG_SZ", &dir_str)?;
+    reg_add(WIN_UNINSTALL_KEY, Some("UninstallString"), "REG_SZ", &format!("\"{exe_str}\" --uninstall"))?;
+    reg_add(WIN_UNINSTALL_KEY, Some("NoModify"), "REG_DWORD", "1")?;
+    reg_add(WIN_UNINSTALL_KEY, Some("NoRepair"), "REG_DWORD", "1")?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn unregister_windows_uninstall() {
+    let _ = reg_delete(WIN_UNINSTALL_KEY);
+}
+
+#[cfg(windows)]
+fn remove_from_user_path(dir: &Path) {
+    let target = dir.to_string_lossy().into_owned();
+    let script = format!(
+        "$d = '{}'; $p = [Environment]::GetEnvironmentVariable('Path', 'User'); \
+         if ($p) {{ $n = (($p -split ';') | Where-Object {{ $_ -and $_ -ne $d }}) -join ';'; \
+         [Environment]::SetEnvironmentVariable('Path', $n, 'User') }}",
+        target.replace('\'', "''")
+    );
+    let _ = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .status();
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UninstallOutcome {
+    Removed,
+    NeedsSystemPackageRemoval,
+}
+
+fn is_dev_target_exe(exe: &Path) -> bool {
+    let mut prev = None;
+    for comp in exe.components() {
+        let s = comp.as_os_str().to_string_lossy();
+        if prev == Some("target") && (s == "debug" || s == "release") {
+            return true;
+        }
+        prev = Some(if s == "target" { "target" } else { "" });
+    }
+    false
+}
+
+fn is_packaging_lib_layout(exe: &Path) -> Option<(PathBuf, PathBuf)> {
+    let lib_sdm = exe.parent()?;
+    if lib_sdm.file_name()?.to_str()? != "sdm" {
+        return None;
+    }
+    let lib_dir = lib_sdm.parent()?;
+    if lib_dir.file_name()?.to_str()? != "lib" {
+        return None;
+    }
+    let prefix = lib_dir.parent()?;
+    Some((prefix.join("bin").join("sdm"), lib_sdm.to_path_buf()))
+}
+
+fn remove_installed_exe(exe: &Path, self_delete: bool) -> UninstallOutcome {
+    if is_dev_target_exe(exe) {
+        return UninstallOutcome::Removed;
+    }
+
+    if let Some((bin_link, lib_sdm)) = is_packaging_lib_layout(exe) {
+        if std::fs::symlink_metadata(&bin_link).is_ok_and(|m| m.file_type().is_symlink())
+            && let Err(e) = std::fs::remove_file(&bin_link)
+            && e.kind() == io::ErrorKind::PermissionDenied
+        {
+            return UninstallOutcome::NeedsSystemPackageRemoval;
+        }
+        let res = if self_delete {
+            self_replace::self_delete_outside_path(&lib_sdm)
+        } else {
+            std::fs::remove_file(exe)
+        };
+        if let Err(e) = res {
+            return if e.kind() == io::ErrorKind::PermissionDenied {
+                UninstallOutcome::NeedsSystemPackageRemoval
+            } else {
+                UninstallOutcome::Removed
+            };
+        }
+        let _ = std::fs::remove_dir_all(&lib_sdm);
+        return UninstallOutcome::Removed;
+    }
+
+    #[cfg(windows)]
+    if let Some(dir) = exe.parent()
+        && dir.file_name().and_then(|s| s.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("sdm"))
+    {
+        remove_from_user_path(dir);
+        let res = if self_delete {
+            self_replace::self_delete_outside_path(dir)
+        } else {
+            std::fs::remove_file(exe)
+        };
+        if res.is_ok() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        return UninstallOutcome::Removed;
+    }
+
+    let res = if self_delete {
+        self_replace::self_delete_at(exe)
+    } else {
+        std::fs::remove_file(exe)
+    };
+    if let Err(e) = res
+        && e.kind() == io::ErrorKind::PermissionDenied
+    {
+        return UninstallOutcome::NeedsSystemPackageRemoval;
+    }
+    UninstallOutcome::Removed
+}
+
+/// Remove every SDM component: desktop integration, browser native hosts (and Windows ARP entry),
+/// the entire data/config directory (`settings.json`, `downloads.json`, `tools/`, `extension/`),
+/// and the installed binary. Downloaded user files in Downloads are left untouched.
+pub fn uninstall_completely(data_dir: &Path, exe: Option<&Path>) -> UninstallOutcome {
+    uninstall_desktop();
+    uninstall_native_host();
+    let _ = std::fs::remove_dir_all(data_dir);
+    match exe {
+        Some(p) => remove_installed_exe(p, true),
+        None => UninstallOutcome::Removed,
+    }
 }
 
 // ---- bundled extension -------------------------------------------------------
@@ -262,4 +445,41 @@ pub fn install_desktop(exe: &Path) -> io::Result<()> {
 pub fn uninstall_desktop() {
     #[cfg(target_os = "linux")]
     desktop::uninstall();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uninstall_wipes_data_and_lib_layout() {
+        let root = std::env::temp_dir().join(format!("sdm-uninstall-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = root.join("config");
+        let bin_dir = root.join("prefix/bin");
+        let lib_sdm = root.join("prefix/lib/sdm");
+        std::fs::create_dir_all(data.join("tools")).unwrap();
+        std::fs::create_dir_all(data.join("extension/chromium")).unwrap();
+        std::fs::write(data.join("settings.json"), b"{}").unwrap();
+        std::fs::write(data.join("downloads.json"), b"[]").unwrap();
+        std::fs::write(data.join("tools/yt-dlp"), b"bin").unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&lib_sdm).unwrap();
+        let exe = lib_sdm.join("sdm");
+        std::fs::write(&exe, b"sdm-bin").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&exe, bin_dir.join("sdm")).unwrap();
+
+        assert!(is_dev_target_exe(Path::new("/home/u/sdm/target/release/sdm")));
+        assert!(!is_dev_target_exe(&exe));
+        assert_eq!(remove_installed_exe(&exe, false), UninstallOutcome::Removed);
+        assert!(!exe.exists());
+        assert!(!lib_sdm.exists());
+        #[cfg(unix)]
+        assert!(!bin_dir.join("sdm").exists());
+
+        std::fs::remove_dir_all(&data).unwrap();
+        assert!(!data.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

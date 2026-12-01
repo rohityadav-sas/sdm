@@ -86,16 +86,19 @@ export component IconButton inherits Rectangle {
     }
 }
 
-/// Default / suggested (blue) button.
+/// Default / suggested (blue) / destructive (red) button.
 export component Button inherits Rectangle {
     in property <string> text;
     in property <image> icon;
     in property <bool> suggested: false;
+    in property <bool> destructive: false;
     callback clicked();
 
     height: 34px;
     border-radius: 8px;
-    background: root.suggested
+    background: root.destructive
+        ? (ta.pressed ? Theme.error.darker(0.25) : ta.has-hover ? Theme.error.brighter(0.1) : Theme.error)
+        : root.suggested
         ? (ta.pressed ? Theme.accent.darker(0.25) : ta.has-hover ? Theme.accent.brighter(0.12) : Theme.accent)
         : (ta.pressed || ta.has-hover ? Theme.control-hover : Theme.control);
     animate background { duration: 120ms; }
@@ -107,9 +110,9 @@ export component Button inherits Rectangle {
         alignment: center;
         if root.icon.width > 0 : VerticalLayout {
             alignment: center;
-            Image { source: root.icon; colorize: root.suggested ? Theme.accent-fg : Theme.fg; width: 16px; height: 16px; }
+            Image { source: root.icon; colorize: (root.suggested || root.destructive) ? Theme.accent-fg : Theme.fg; width: 16px; height: 16px; }
         }
-        if root.text != "" : Text { text: root.text; color: root.suggested ? Theme.accent-fg : Theme.fg; font-size: 14px; font-weight: 600; vertical-alignment: center; }
+        if root.text != "" : Text { text: root.text; color: (root.suggested || root.destructive) ? Theme.accent-fg : Theme.fg; font-size: 14px; font-weight: 600; vertical-alignment: center; }
     }
     ta := TouchArea {
         clicked => { root.clicked(); }
