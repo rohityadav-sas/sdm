@@ -373,21 +373,54 @@ fn bring_to_front(ui: &MainWindow) {
     });
 }
 
-/// IPC thread -> UI thread, and wait for the answer.
-fn dispatch_to_ui(msg: ipc::Message) -> ipc::Reply {
+fn is_html_filename(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.ends_with(".html") || lower.ends_with(".htm") || lower.ends_with(".xhtml") || lower.ends_with(".mhtml")
+}
+
+fn invoke_ui<T: Send + 'static>(f: impl FnOnce(&mut Ctl) -> T + Send + 'static, timeout: Duration) -> Option<T> {
     let (tx, rx) = std::sync::mpsc::channel();
-    let queued = slint::invoke_from_event_loop(move || {
-        with_ctl(move |c| {
-            let _ = tx.send(c.handle_ipc(msg));
-        })
-    });
-    if queued.is_err() {
-        return ipc::Reply::err("SDM is shutting down");
+    if slint::invoke_from_event_loop(move || with_ctl(move |c| {
+        let _ = tx.send(f(c));
+    }))
+    .is_err()
+    {
+        return None;
     }
-    rx.recv_timeout(Duration::from_secs(8)).unwrap_or_else(|e| match e {
-        std::sync::mpsc::RecvTimeoutError::Timeout => ipc::Reply::err("SDM did not answer in time"),
-        std::sync::mpsc::RecvTimeoutError::Disconnected => ipc::Reply::err("SDM is shutting down"),
-    })
+    rx.recv_timeout(timeout).ok()
+}
+
+/// IPC thread -> verify intercepted browser HTTP(S) captures via a single probe off the
+/// UI thread before accepting, then commit on the UI thread with the already-open stream.
+fn dispatch_ipc(msg: ipc::Message, rt: &tokio::runtime::Handle, client: &engine::Client) -> ipc::Reply {
+    let pre_probed = if msg.source == Some(ipc::Source::Extension)
+        && let ipc::Request::Add { ref url, ref headers, ref filename, intercept: true } = msg.req
+    {
+        let u = url.clone();
+        match invoke_ui(move |c| c.needs_intercept_probe(&u), Duration::from_secs(4)) {
+            None => return ipc::Reply::err("SDM did not answer in time"),
+            Some(false) => None,
+            Some(true) => {
+                let hdrs = engine::header_map(headers.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+                let probed = match rt.block_on(async {
+                    tokio::time::timeout(Duration::from_millis(4500), engine::probe(client, url.trim(), &hdrs)).await
+                }) {
+                    Ok(Ok(p)) => p,
+                    Ok(Err(e)) => return ipc::Reply::err(format!("Browser must handle download ({})", friendly(&e))),
+                    Err(_) => return ipc::Reply::err("Browser must handle download (probe timed out)"),
+                };
+                let expected = filename.as_deref().filter(|n| !n.is_empty()).unwrap_or_else(|| probed.filename());
+                if probed.is_html() && !is_html_filename(expected) {
+                    return ipc::Reply::err("Browser returned a web page instead of the file");
+                }
+                Some(probed)
+            }
+        }
+    } else {
+        None
+    };
+    invoke_ui(move |c| c.handle_ipc_with_probe(msg, pre_probed), Duration::from_secs(8))
+        .unwrap_or_else(|| ipc::Reply::err("SDM is shutting down"))
 }
 
 impl Ctl {
@@ -502,6 +535,10 @@ impl Ctl {
     // ---- downloads ----------------------------------------------------------
 
     fn start(&mut self, i: usize) {
+        self.start_with_probe(i, None);
+    }
+
+    fn start_with_probe(&mut self, i: usize, probed: Option<engine::Probed>) {
         let it = &mut self.items[i];
         let target = match &it.path {
             Some(p) => Target::File(p.clone()),
@@ -553,7 +590,10 @@ impl Ctl {
                 ..engine::Request::new(&it.url, target)
             };
             self.rt.spawn(async move {
-                let res = engine::download(&client, &req, &s, &t).await;
+                let res = match probed {
+                    Some(p) => engine::download_probed(&client, &req, p, &s, &t).await,
+                    None => engine::download(&client, &req, &s, &t).await,
+                };
                 let finished = matches!(res, Ok(Outcome::Done(_)));
                 let _ = slint::invoke_from_event_loop(move || with_ctl(move |c| c.on_end(id, &s, res)));
                 finished
@@ -678,7 +718,7 @@ impl Ctl {
     }
 
     fn add(&mut self, url: &str, dir: Option<PathBuf>, conns: Option<i32>, headers: Vec<(String, String)>, name: Option<String>) -> Added {
-        self.add_with_quality(url, dir, conns, None, headers, name)
+        self.add_with_options(url, dir, conns, None, headers, name, None)
     }
 
     fn add_with_quality(
@@ -689,6 +729,19 @@ impl Ctl {
         quality: Option<i32>,
         headers: Vec<(String, String)>,
         name: Option<String>,
+    ) -> Added {
+        self.add_with_options(url, dir, conns, quality, headers, name, None)
+    }
+
+    fn add_with_options(
+        &mut self,
+        url: &str,
+        dir: Option<PathBuf>,
+        conns: Option<i32>,
+        quality: Option<i32>,
+        headers: Vec<(String, String)>,
+        name: Option<String>,
+        probed: Option<engine::Probed>,
     ) -> Added {
         let url = url.trim();
         let Some(ui) = self.ui.upgrade() else { return Added::Invalid };
@@ -728,6 +781,7 @@ impl Ctl {
         }
         let initial_name = name
             .filter(|n| !n.is_empty())
+            .or_else(|| probed.as_ref().map(|p| p.filename().to_string()).filter(|n| !n.is_empty()))
             .unwrap_or_else(|| if video_quality.is_some() { "Fetching video info…".into() } else { engine::name_from_url(url) });
         let needs_quick_title = video_quality.is_some() && initial_name == "Fetching video info…";
         let item_id = self.next_id;
@@ -766,7 +820,7 @@ impl Ctl {
             });
         }
         if self.running_count() < self.max_active() {
-            self.start(0);
+            self.start_with_probe(0, probed);
         } else {
             self.toast("Added to the queue");
         }
@@ -1344,7 +1398,18 @@ impl Ctl {
 
     // ---- browser extension / IPC ------------------------------------------------
 
-    fn handle_ipc(&mut self, msg: ipc::Message) -> ipc::Reply {
+    fn needs_intercept_probe(&self, url: &str) -> bool {
+        let trimmed = url.trim();
+        if !is_http_link(trimmed) || ytdlp::is_video_url(trimmed) {
+            return false;
+        }
+        if self.finished_match(trimmed, None, None).is_some() {
+            return false;
+        }
+        !self.items.iter().any(|it| !matches!(it.state, State::Done { .. }) && Self::same_target(it, trimmed, None))
+    }
+
+    fn handle_ipc_with_probe(&mut self, msg: ipc::Message, probed: Option<engine::Probed>) -> ipc::Reply {
         let from_extension = msg.source == Some(ipc::Source::Extension);
         if from_extension && let Some(ui) = self.ui.upgrade() {
             ui.set_ext_state(ExtState::Connected);
@@ -1355,7 +1420,7 @@ impl Ctl {
                 self.raise();
                 ipc::Reply::ok()
             }
-            ipc::Request::Add { url, headers, filename } => {
+            ipc::Request::Add { url, headers, filename, intercept: _ } => {
                 // A download started in the browser should show SDM, even when
                 // it is already running behind the browser.
                 if from_extension {
@@ -1374,8 +1439,8 @@ impl Ctl {
                     self.toast(&format!("Already downloaded {name}"));
                     return ipc::Reply::ok();
                 }
-                let has_name = filename.as_deref().is_some_and(|n| !n.is_empty());
-                match self.add(&url, None, None, headers.into_iter().collect(), filename) {
+                let has_name = filename.as_deref().is_some_and(|n| !n.is_empty()) || probed.is_some();
+                match self.add_with_options(&url, None, None, None, headers.into_iter().collect(), filename, probed) {
                     Added::Invalid => ipc::Reply::err("Not a web link"),
                     Added::Existing => ipc::Reply::ok(),
                     Added::New => {
@@ -1759,8 +1824,12 @@ impl App {
     /// Connect `ui` to a new controller. With `cfg.ipc`, fails with `AddrInUse`
     /// if another SDM instance owns the data directory.
     pub fn install(ui: &MainWindow, cfg: Config) -> std::io::Result<App> {
+        let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(workers).max_blocking_threads(16).enable_all().build()?;
+        let client = engine::client().map_err(std::io::Error::other)?;
         let ipc_server = if cfg.ipc {
-            match ipc::Server::start(&cfg.data_dir, Arc::new(dispatch_to_ui)) {
+            let (rt_h, cl) = (rt.handle().clone(), client.clone());
+            match ipc::Server::start(&cfg.data_dir, Arc::new(move |msg| dispatch_ipc(msg, &rt_h, &cl))) {
                 Ok(s) => Some(s),
                 Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => return Err(e),
                 Err(e) => {
@@ -1771,8 +1840,6 @@ impl App {
         } else {
             None
         };
-        let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
-        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(workers).max_blocking_threads(16).enable_all().build()?;
 
         // ---- settings -> UI ---------------------------------------------------
         let s = store::load_settings(&cfg.data_dir);
@@ -1821,7 +1888,7 @@ impl App {
         let ctl = Rc::new(RefCell::new(Ctl {
             ui: ui.as_weak(),
             rt: rt.handle().clone(),
-            client: engine::client().map_err(std::io::Error::other)?,
+            client,
             limiter: RateLimiter::new(speed_limit(s.speed_limit)),
             next_id: items.iter().map(|i| i.id).max().unwrap_or(0) + 1,
             items,

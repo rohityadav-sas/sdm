@@ -60,8 +60,12 @@
     } catch (_) { /* ignore */ }
   }
 
+  // Browser Service Worker decryption streams exist only inside the tab's SW
+  // (external fetches hit 404 on the origin server and pausing aborts them).
+  const LOCAL_DECRYPT_URL_RE = /^https?:\/\/(?:[^/]+\.)?limewire\.com\/decrypt\//i;
+
   function isCapturableUrl(url) {
-    return /^https?:\/\//i.test(url || '');
+    return /^https?:\/\//i.test(url || '') && !LOCAL_DECRYPT_URL_RE.test(url);
   }
 
   async function cookieHeader(url) {
@@ -86,6 +90,7 @@
     if (typeof navigator !== 'undefined' && navigator.userAgent) headers['User-Agent'] = navigator.userAgent;
     const payload = { type: 'add', url, headers, source: 'extension' };
     if (extra && extra.filename) payload.filename = basename(extra.filename);
+    if (extra && extra.intercept) payload.intercept = true;
     return payload;
   }
 
@@ -129,7 +134,7 @@
     // Incognito downloads stay in the browser: SDM would write them to its history.
     if (!settings.enabled || item.incognito) return false;
     const url = item.url || item.finalUrl || '';
-    if (!isCapturableUrl(url)) return false; // blob:, data:, file: ... stay with the browser
+    if (!isCapturableUrl(url) || (item.finalUrl && !isCapturableUrl(item.finalUrl))) return false; // blob:, SW decrypt streams, etc. stay with the browser
     if (settings.minSizeMB > 0 && item.fileSize > 0 && item.fileSize < settings.minSizeMB * 1048576) return false;
 
     let paused = false;
@@ -150,7 +155,7 @@
     };
 
     const payload = await buildPayload(url, {
-      referrer: item.referrer, filename: item.filename,
+      referrer: item.referrer, filename: item.filename, intercept: true,
     });
     let reply;
     try {

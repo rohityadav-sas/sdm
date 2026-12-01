@@ -58,6 +58,7 @@ test('hands an http download to SDM, cancels, and erases the browser entry', asy
   assert.equal(m.msg.headers.Referer, 'https://example.com/page');
   assert.equal(m.msg.headers['User-Agent'], 'TestAgent/1.0');
   assert.equal(m.msg.filename, 'file.zip');
+  assert.equal(m.msg.intercept, true);
   assert.deepEqual(calls.pause, [7]);
   assert.deepEqual(calls.resume, []);
   assert.deepEqual(calls.cancel, [7]);
@@ -87,11 +88,22 @@ test('never cancels when SDM answers with an error', async () => {
   assert.equal(store.lastStatus.error, 'Not a web link');
 });
 
-test('leaves blob:, data: and file: downloads to the browser', async () => {
+test('leaves blob:, data:, file: and local Service Worker decrypt downloads to the browser', async () => {
   const { V, calls } = load();
-  for (const url of ['blob:https://x/1', 'data:text/plain,hi', 'file:///tmp/a', 'ftp://x/a']) {
+  for (const url of [
+    'blob:https://x/1',
+    'data:text/plain,hi',
+    'file:///tmp/a',
+    'ftp://x/a',
+    'https://limewire.com/decrypt/download?downloadId=9b346972-dc44-4792-9e06-9eac717b1b48',
+  ]) {
     assert.equal(await V.captureDownload({ id: 3, url }), false, url);
   }
+  assert.equal(
+    await V.captureDownload({ id: 4, url: 'https://example.com/redir', finalUrl: 'https://limewire.com/decrypt/download?downloadId=1' }),
+    false
+  );
+  assert.equal(calls.pause.length, 0);
   assert.equal(calls.native.length, 0);
 });
 

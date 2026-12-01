@@ -38,6 +38,9 @@ pub enum Request {
         headers: BTreeMap<String, String>,
         #[serde(default)]
         filename: Option<String>,
+        /// True when intercepted from an active browser download that can be resumed if SDM declines.
+        #[serde(default)]
+        intercept: bool,
     },
 }
 

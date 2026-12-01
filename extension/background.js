@@ -30,10 +30,14 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
 
   // On Chromium, onDeterminingFilename provides the resolved Content-Disposition
   // filename (whereas onCreated often sees an empty filename and a hash URL).
+  const canCapture = (item) =>
+    V.isCapturableUrl(item && (item.url || item.finalUrl))
+    && (!item.finalUrl || V.isCapturableUrl(item.finalUrl));
+
   if (api.downloads.onDeterminingFilename) {
     api.downloads.onCreated.addListener((item) => {
       if (!item || (item.state && item.state !== 'in_progress')) return;
-      if (!V.isCapturableUrl(item.url || item.finalUrl)) return;
+      if (!canCapture(item)) return;
       if (item.filename) {
         launchCapture(item);
         return;
@@ -48,13 +52,13 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
     api.downloads.onDeterminingFilename.addListener((item, suggest) => {
       try { suggest(); } catch (_) { /* ignore */ }
       if (!item || (item.state && item.state !== 'in_progress')) return;
-      if (V.isCapturableUrl(item.url || item.finalUrl)) {
+      if (canCapture(item)) {
         launchCapture(item);
       }
     });
   } else {
     api.downloads.onCreated.addListener((item) => {
-      V.captureDownload(item).catch(() => {});
+      if (canCapture(item)) V.captureDownload(item).catch(() => {});
     });
   }
 

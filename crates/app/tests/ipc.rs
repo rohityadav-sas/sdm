@@ -28,7 +28,7 @@ fn request(data: &Path, msg: Message) -> Reply {
 }
 
 fn add(url: &str, source: Option<Source>) -> Message {
-    Message::new(Request::Add { url: url.into(), headers: BTreeMap::new(), filename: None }, source)
+    Message::new(Request::Add { url: url.into(), headers: BTreeMap::new(), filename: None, intercept: false }, source)
 }
 
 #[test]
@@ -55,12 +55,54 @@ fn browser_extension_and_cli_requests() {
     assert_eq!(r.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
     assert_eq!(ui.get_ext_state(), ExtState::Connected, "UI shows the extension as connected");
 
-    // a captured download with the browser's cookies completes
+    // an intercepted download returning 404/403 or an HTML page for a binary filename is
+    // declined before canceling the browser's copy and adds no failed row to SDM
+    let err_intercept = Message::new(
+        Request::Add {
+            url: site.url("files/nocookie.bin"),
+            headers: BTreeMap::new(),
+            filename: Some("app.apk".into()),
+            intercept: true,
+        },
+        Some(Source::Extension),
+    );
+    let declined = request(&data, err_intercept);
+    assert!(!declined.ok, "unreachable intercepted download must be left with the browser");
+    assert_eq!(ui.get_downloads().row_count(), 0, "declined capture must not leave an error row");
+
+    // a tiny HTTP server serving a 200 text/html page for an .apk filename must also be declined
+    let html_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let html_addr = html_l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        if let Ok((mut s, _)) = html_l.accept() {
+            let mut buf = [0u8; 512];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 11\r\nConnection: close\r\n\r\n<html>404</html>");
+        }
+    });
+    let html_declined = request(
+        &data,
+        Message::new(
+            Request::Add {
+                url: format!("http://{html_addr}/download"),
+                headers: BTreeMap::new(),
+                filename: Some("4 Shots.apk".into()),
+                intercept: true,
+            },
+            Some(Source::Extension),
+        ),
+    );
+    assert!(!html_declined.ok, "HTML response for binary .apk capture must stay in browser");
+    assert_eq!(ui.get_downloads().row_count(), 0);
+
+    // a captured download with the browser's cookies completes (with intercept preflight)
     let msg = Message::new(
         Request::Add {
             url: site.url("files/secret.bin"),
             headers: BTreeMap::from([("Cookie".into(), "sid=42".into()), ("Referer".into(), "https://example.com/".into())]),
             filename: Some("secret.bin".into()),
+            intercept: true,
         },
         Some(Source::Extension),
     );
@@ -71,7 +113,7 @@ fn browser_extension_and_cli_requests() {
     // Chrome restores interrupted downloads after a crash and offers them
     // again. A finished URL must not be downloaded a second time.
     let again = Message::new(
-        Request::Add { url: site.url("files/secret.bin"), headers: BTreeMap::new(), filename: Some("secret.bin".into()) },
+        Request::Add { url: site.url("files/secret.bin"), headers: BTreeMap::new(), filename: Some("secret.bin".into()), intercept: true },
         Some(Source::Extension),
     );
     assert!(request(&data, again).ok);
@@ -79,7 +121,7 @@ fn browser_extension_and_cli_requests() {
     assert_eq!(ui.get_downloads().row_count(), 1, "no duplicate row");
     assert_eq!(std::fs::read(dl.join("secret.bin")).unwrap(), expected(3_000_000));
 
-    // without the cookie the site refuses, and the row says so
+    // without the cookie (non-intercepted Add), the site refuses and the row says so
     assert!(request(&data, add(&site.url("files/nocookie.bin"), Some(Source::Extension))).ok, "accepted; the failure shows in the list");
     pump_until(10, "403 row", || status(&ui, 0) == Some(Status::Error));
     assert!(ui.get_downloads().row_data(0).unwrap().detail.contains("403"));
@@ -95,6 +137,7 @@ fn browser_extension_and_cli_requests() {
             url: slow.url("files/paused.bin"),
             headers: BTreeMap::from([("Cookie".into(), "sid=42".into())]),
             filename: Some("paused.bin".into()),
+            intercept: false,
         },
         Some(Source::Extension),
     );

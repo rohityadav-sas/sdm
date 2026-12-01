@@ -183,19 +183,34 @@ pub enum Outcome {
     Paused,
 }
 
-/// Download `req.url`. Cancel `cancel` to pause (progress is saved and the next
-/// call resumes). Any error leaves the partial data so a retry resumes too.
-pub async fn download(client: &Client, req: &Request, stats: &Arc<Stats>, cancel: &CancellationToken) -> Result<Outcome> {
-    let dir = match &req.target {
-        Target::Dir(d) => d.as_path(),
-        Target::File(f) => f.parent().unwrap_or(Path::new(".")),
-    };
-    tokio::fs::create_dir_all(dir).await?;
-    let p = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Ok(Outcome::Paused),
-        r = probe::probe(client, &req.url, &req.headers) => r?,
-    };
+/// Open server probe holding connection 0's response stream so callers can inspect
+/// status, filename, or `Content-Type` without spending an extra request.
+pub struct Probed(probe::Probe);
+
+impl Probed {
+    pub fn content_type(&self) -> Option<&str> {
+        self.0.content_type.as_deref()
+    }
+
+    pub fn filename(&self) -> &str {
+        &self.0.filename
+    }
+
+    /// True when the response declares HTML instead of a binary asset.
+    pub fn is_html(&self) -> bool {
+        self.content_type().is_some_and(|ct| {
+            let mime = ct.split(';').next().unwrap_or("").trim();
+            mime.eq_ignore_ascii_case("text/html") || mime.eq_ignore_ascii_case("application/xhtml+xml")
+        })
+    }
+}
+
+/// Probe `url` with `Range: bytes=0-` without creating local files yet.
+pub async fn probe(client: &Client, url: &str, headers: &HeaderMap) -> Result<Probed> {
+    Ok(Probed(probe::probe(client, url, headers).await?))
+}
+
+async fn download_with_probe(client: &Client, req: &Request, dir: &Path, p: probe::Probe, stats: &Arc<Stats>, cancel: &CancellationToken) -> Result<Outcome> {
     let name = match &req.target {
         Target::Dir(_) => req.filename.as_deref().map(probe::sanitize).filter(|n| !n.is_empty()).unwrap_or_else(|| p.filename.clone()),
         Target::File(f) => f.file_name().ok_or_else(|| std::io::Error::other("not a file path"))?.to_string_lossy().into_owned(),
@@ -213,4 +228,30 @@ pub async fn download(client: &Client, req: &Request, stats: &Arc<Stats>, cancel
         (true, Some(total)) => multi::run(client, req, p, total, &paths, stats, cancel).await,
         _ => single::run(client, req, p, &paths, stats, cancel).await,
     }
+}
+
+/// Complete a download starting from an already-opened [`Probed`] response (avoids re-probing).
+pub async fn download_probed(client: &Client, req: &Request, probed: Probed, stats: &Arc<Stats>, cancel: &CancellationToken) -> Result<Outcome> {
+    let dir = match &req.target {
+        Target::Dir(d) => d.as_path(),
+        Target::File(f) => f.parent().unwrap_or(Path::new(".")),
+    };
+    tokio::fs::create_dir_all(dir).await?;
+    download_with_probe(client, req, dir, probed.0, stats, cancel).await
+}
+
+/// Download `req.url`. Cancel `cancel` to pause (progress is saved and the next
+/// call resumes). Any error leaves the partial data so a retry resumes too.
+pub async fn download(client: &Client, req: &Request, stats: &Arc<Stats>, cancel: &CancellationToken) -> Result<Outcome> {
+    let dir = match &req.target {
+        Target::Dir(d) => d.as_path(),
+        Target::File(f) => f.parent().unwrap_or(Path::new(".")),
+    };
+    tokio::fs::create_dir_all(dir).await?;
+    let p = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Ok(Outcome::Paused),
+        r = probe::probe(client, &req.url, &req.headers) => r?,
+    };
+    download_with_probe(client, req, dir, p, stats, cancel).await
 }

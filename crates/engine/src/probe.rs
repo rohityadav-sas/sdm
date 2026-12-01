@@ -1,6 +1,6 @@
 use crate::{Error, Result};
 use percent_encoding::percent_decode_str;
-use reqwest::header::{AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_RANGE, COOKIE, ETAG, HeaderMap, LAST_MODIFIED, PROXY_AUTHORIZATION, RANGE};
+use reqwest::header::{AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_RANGE, CONTENT_TYPE, COOKIE, ETAG, HeaderMap, LAST_MODIFIED, PROXY_AUTHORIZATION, RANGE};
 use reqwest::{Client, Response, StatusCode, Url};
 
 pub(crate) struct Probe {
@@ -10,6 +10,7 @@ pub(crate) struct Probe {
     pub total: Option<u64>,
     pub accepts_ranges: bool,
     pub filename: String,
+    pub content_type: Option<String>,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
     /// The probe's own response, still streaming from byte 0. The first worker
@@ -79,6 +80,7 @@ pub(crate) async fn probe(client: &Client, url: &str, headers: &HeaderMap) -> Re
         total,
         accepts_ranges,
         filename,
+        content_type: text(CONTENT_TYPE),
         etag: text(ETAG),
         last_modified: text(LAST_MODIFIED),
         body: keep.then_some(resp),
