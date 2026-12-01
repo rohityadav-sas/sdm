@@ -523,9 +523,7 @@ impl Ctl {
             let limiter = self.limiter.clone();
             let phase = phase.clone().unwrap();
             let mut prefs = it.video_prefs.clone().unwrap_or_default();
-            if prefs.cookies.is_none() && !self.video_cookies.is_empty() {
-                prefs.cookies = Some(self.video_cookies.clone());
-            }
+            prefs.cookies = (!self.video_cookies.trim().is_empty()).then(|| self.video_cookies.trim().to_string());
             let opts = ytdlp::VideoDownloadOpts {
                 quality: ytdlp::Quality::from_i32(q),
                 format_expr: it.video_format.clone(),
@@ -706,8 +704,12 @@ impl Ctl {
             if !headers.is_empty() {
                 self.items[i].headers = headers; // fresher cookies
             }
-            if video_quality.is_some() && quality.is_some() {
+            if video_quality.is_some() && quality.is_some() && self.items[i].video_quality != video_quality {
                 self.items[i].video_quality = video_quality;
+                self.items[i].video_format = None;
+                self.items[i].video_prefs = None;
+                self.items[i].video_pre_extract = None;
+                self.items[i].video_thumb = None;
             }
             if self.items[i].job().is_none() {
                 self.start(i);
@@ -1076,7 +1078,12 @@ impl Ctl {
         let embed_thumb = ui.get_video_dialog_embed_thumbnail();
         let embed_chapters = ui.get_video_dialog_embed_chapters();
         let embed_meta = ui.get_video_dialog_embed_metadata();
-        let thumb = embed_thumb.then(|| state.thumb).flatten();
+        // Prefer fetching full-resolution `thumbnail_url` during download over the 480x360 preview thumbnail.
+        let thumb = if info.thumbnail_url.is_some() {
+            None
+        } else {
+            embed_thumb.then(|| state.thumb).flatten()
+        };
         let prefs = ytdlp::VideoPrefs {
             subtitles: selected_subs,
             embed_subtitles: embed_subs,
@@ -1091,16 +1098,23 @@ impl Ctl {
 
         let want_key = ytdlp::dedupe_key(&info.url);
         if let Some(i) = self.items.iter().position(|it| !matches!(it.state, State::Done { .. }) && Self::same_target(it, &info.url, Some(&want_key))) {
+            if self.items[i].job().is_some() {
+                self.toast("That download is already in your list");
+                return;
+            }
+            if self.items[i].video_format.as_deref() != Some(q.format_expr.as_str()) {
+                if let Some(old_path) = self.items[i].path.take() {
+                    ytdlp::cleanup(&old_path);
+                }
+                self.items[i].done = 0;
+                self.items[i].total = 0;
+            }
             self.items[i].video_format = Some(q.format_expr.clone());
             self.items[i].video_prefs = Some(prefs);
             self.items[i].video_pre_extract = q.pre_extract.clone();
             self.items[i].video_thumb = thumb;
-            if self.items[i].job().is_none() {
-                self.start(i);
-                self.toast("Resuming download");
-            } else {
-                self.toast("That download is already in your list");
-            }
+            self.start(i);
+            self.toast("Resuming download");
             return;
         }
 
@@ -1631,6 +1645,25 @@ impl Ctl {
         ui.set_video_cookie_browser_idx(idx);
     }
 
+    fn sync_item_cookies(&mut self) {
+        let next = (!self.video_cookies.trim().is_empty()).then(|| self.video_cookies.trim().to_string());
+        let mut changed = false;
+        for it in &mut self.items {
+            if matches!(it.state, State::Done { .. }) {
+                continue;
+            }
+            if let Some(prefs) = it.video_prefs.as_mut()
+                && prefs.cookies != next
+            {
+                prefs.cookies = next.clone();
+                changed = true;
+            }
+        }
+        if changed {
+            self.save_now();
+        }
+    }
+
     fn select_cookie_browser(&mut self, ui_idx: i32) {
         if ui_idx <= 0 {
             self.video_cookies.clear();
@@ -1639,6 +1672,7 @@ impl Ctl {
         } else {
             return;
         }
+        self.sync_item_cookies();
         if let Some(ui) = self.ui.upgrade() {
             self.sync_cookies_ui(&ui);
         }
@@ -1648,6 +1682,7 @@ impl Ctl {
     fn retry_video_with_browser(&mut self, idx: i32) {
         let Some(&(_, key)) = self.cookie_browsers.get(idx.max(0) as usize) else { return };
         self.video_cookies = key.to_string();
+        self.sync_item_cookies();
         let Some(ui) = self.ui.upgrade() else { return };
         self.sync_cookies_ui(&ui);
         self.save_settings();
@@ -1668,6 +1703,7 @@ impl Ctl {
             let _ = slint::invoke_from_event_loop(move || {
                 with_ctl(move |c| {
                     c.video_cookies = path_str;
+                    c.sync_item_cookies();
                     if let Some(ui) = c.ui.upgrade() {
                         c.sync_cookies_ui(&ui);
                         c.save_settings();

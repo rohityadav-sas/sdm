@@ -483,3 +483,93 @@ async fn resumes_with_stable_key_across_rotating_urls() {
     assert_eq!(std::fs::read(&done).unwrap(), expected(5_000_000));
     assert!(srv.sent() < 5_000_000 * 2, "must resume from partial rather than restarting; sent={} hits_before={before_hits}", srv.sent());
 }
+
+#[tokio::test]
+async fn finish_numbers_if_dest_appeared_mid_download() {
+    let total = 1_000_000u64;
+    let srv = serve(Cfg { bps: 200_000, ..named(total) });
+    let dir = tmp("finish-no-clobber");
+    let target = dir.join("clash.bin");
+    let stats = Arc::new(Stats::default());
+    let cancel = CancellationToken::new();
+    let r = Request {
+        target: Target::File(target.clone()),
+        ..req(&srv, &dir, 1)
+    };
+    let h = tokio::spawn({
+        let s = stats.clone();
+        let c = cancel.clone();
+        async move { download(&engine::client().unwrap(), &r, &s, &c).await }
+    });
+    let part = dir.join("clash.bin.part");
+    while !part.exists() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Simulate a file appearing at `target` while `.part` is still downloading.
+    std::fs::write(&target, b"existing-user-file").unwrap();
+    let Outcome::Done(out) = h.await.unwrap().unwrap() else { panic!("expected Done") };
+    assert_eq!(std::fs::read(&target).unwrap(), b"existing-user-file", "original file must not be overwritten");
+    assert_ne!(out, target);
+    assert_eq!(out, dir.join("clash (1).bin"));
+    assert_eq!(std::fs::read(&out).unwrap(), expected(total));
+}
+
+#[tokio::test]
+async fn probe_retries_transient_503() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let body = expected(1024);
+    let body_srv = body.clone();
+    tokio::spawn({
+        let hits = hits.clone();
+        async move {
+            loop {
+                let Ok((mut s, _)) = l.accept().await else { break };
+                let n = hits.fetch_add(1, SeqCst);
+                let b = body_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf).await;
+                    if n == 0 {
+                        let _ = s.write_all(b"HTTP/1.1 503 Busy\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    } else {
+                        let head = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1023/1024\r\nContent-Length: 1024\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = s.write_all(head.as_bytes()).await;
+                        let _ = s.write_all(&b).await;
+                    }
+                });
+            }
+        }
+    });
+
+    let dir = tmp("probe-503");
+    let out = fetch_req(&Request::new(format!("http://{addr}/item.bin"), Target::Dir(dir))).await.unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), body);
+    assert!(hits.load(SeqCst) >= 2);
+}
+
+#[tokio::test]
+async fn resume_single_large_segment_uses_multiple_workers() {
+    let srv = serve(named(4_000_000));
+    let dir = tmp("resume-steal");
+    let dest = dir.join("big.bin");
+    // Simulate a 4 MiB download paused with 1 remaining 4 MiB segment on 8 connections.
+    std::fs::File::create(dest.with_extension("bin.part")).unwrap().set_len(4_000_000).unwrap();
+    std::fs::write(
+        dest.with_extension("bin.part.json"),
+        format!(r#"{{"url":"{}","total":4000000,"segments":[[0,4000000]]}}"#, srv.url("big")),
+    )
+    .unwrap();
+    let r = Request {
+        target: Target::File(dest),
+        ..req(&srv, &dir, 8)
+    };
+    let out = fetch_req(&r).await.unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), expected(4_000_000));
+    assert!(srv.hits() >= 2, "single large remaining segment should split across idle workers (hits={})", srv.hits());
+}

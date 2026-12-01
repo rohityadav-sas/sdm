@@ -20,7 +20,30 @@ pub(crate) struct Probe {
 /// Probe with an open-ended `Range: bytes=0-` (many servers reject HEAD). A 206
 /// tells us the size and range support; either way the body is the start of the file.
 pub(crate) async fn probe(client: &Client, url: &str, headers: &HeaderMap) -> Result<Probe> {
-    let resp = client.get(url).headers(headers.clone()).header(RANGE, "bytes=0-").send().await?;
+    let mut attempt = 0u32;
+    let resp = loop {
+        attempt += 1;
+        match client.get(url).headers(headers.clone()).header(RANGE, "bytes=0-").send().await {
+            Ok(r) => {
+                let st = r.status();
+                if matches!(st, StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE) && attempt < 4 {
+                    let wait = r
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
+                        .map(|s| s.min(5))
+                        .unwrap_or_else(|| u64::from(attempt));
+                    tokio::time::sleep(std::time::Duration::from_secs(wait.max(1))).await;
+                    continue;
+                }
+                break r;
+            }
+            Err(e) if attempt < 3 && (e.is_timeout() || e.is_connect()) => {
+                tokio::time::sleep(std::time::Duration::from_millis(250 * u64::from(attempt))).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
     let status = resp.status();
     let h = resp.headers();
     let text = |name| h.get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);

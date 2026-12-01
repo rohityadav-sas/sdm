@@ -232,8 +232,8 @@ async fn connect(ctx: &Ctx, pos: u64, end: u64) -> Result<Option<Response>, Fail
         _ = ctx.stop.cancelled() => Ok(None),
         r = req => match r {
             Ok(Ok(r)) => Ok(Some(r)),
-            Ok(Err(e)) => Err(Fail::Retry(e.into())),
-            Err(_) => Err(Fail::Retry(Error::Stalled)),
+            Ok(Err(e)) => Err(Fail::Busy(None, e.into())),
+            Err(_) => Err(Fail::Busy(None, Error::Stalled)),
         },
     }
 }
@@ -259,6 +259,9 @@ async fn attempt(ctx: &Ctx, i: usize, check_trickle: bool) -> Result<(), Fail> {
         }
         StatusCode::OK => return Err(Fail::Fatal(if ctx.if_range.is_some() { Error::FileChanged } else { Error::RangeIgnored })),
         StatusCode::PRECONDITION_FAILED => return Err(Fail::Fatal(Error::FileChanged)),
+        StatusCode::FORBIDDEN if ctx.stats.received() > 0 && ctx.sched().live > 1 => {
+            return Err(Fail::Busy(Some(Duration::from_millis(100)), Error::Http(status)));
+        }
         s if s.is_client_error() && s != StatusCode::REQUEST_TIMEOUT => return Err(Fail::Fatal(Error::Http(s))),
         s => return Err(Fail::Retry(Error::Http(s))),
     }
@@ -440,7 +443,7 @@ pub(crate) async fn run(
     stats.downloaded.store(total - left, Relaxed);
     // Only useful if some remaining range starts at 0; otherwise close it now.
     let first = p.body.take().filter(|_| segs.iter().any(|s| s.written == 0));
-    let workers = conns.min(segs.len()).max(1);
+    let workers = conns.min(segs.len().max((left / MIN_INIT_SEG) as usize)).max(1);
     let if_range = p
         .etag
         .as_deref()
@@ -492,7 +495,9 @@ pub(crate) async fn run(
 
     if err.is_none() && !cancel.is_cancelled() && ctx.sched().remaining().is_empty() {
         let file = ctx.file.clone();
-        let _ = tokio::task::spawn_blocking(move || file.sync_data()).await;
+        tokio::task::spawn_blocking(move || file.sync_data())
+            .await
+            .expect("disk sync")?;
         drop(ctx); // close the file before renaming (required on Windows)
         return finish(paths).await;
     }

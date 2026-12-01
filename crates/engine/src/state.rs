@@ -97,11 +97,39 @@ pub(crate) async fn save_meta(path: &Path, meta: &Meta) -> Result<(), Error> {
     Ok(())
 }
 
+fn next_free_dest(dest: &Path) -> PathBuf {
+    if !dest.exists() {
+        return dest.to_path_buf();
+    }
+    let dir = dest.parent().unwrap_or_else(|| Path::new("."));
+    let fname = dest.file_name().and_then(|s| s.to_str()).unwrap_or("download");
+    let (stem, ext) = match fname.rfind('.') {
+        Some(i) if i > 0 => (&fname[..i], &fname[i..]),
+        _ => (fname, ""),
+    };
+    for n in 1u32.. {
+        let candidate = dir.join(format!("{stem} ({n}){ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    unreachable!("some numbered path is free")
+}
+
 /// Move the finished `.part` into place and drop its resume file.
+/// Never overwrites an unrelated file that appeared at `paths.dest` mid-download.
 pub(crate) async fn finish(paths: &Paths) -> Result<crate::Outcome, Error> {
-    tokio::fs::rename(&paths.part, &paths.dest).await?;
+    let part = paths.part.clone();
+    let dest = paths.dest.clone();
+    let final_dest = tokio::task::spawn_blocking(move || -> std::io::Result<PathBuf> {
+        let target = next_free_dest(&dest);
+        std::fs::rename(&part, &target)?;
+        Ok(target)
+    })
+    .await
+    .expect("finish rename")?;
     let _ = tokio::fs::remove_file(&paths.meta).await;
-    Ok(crate::Outcome::Done(paths.dest.clone()))
+    Ok(crate::Outcome::Done(final_dest))
 }
 
 /// Delete the leftovers (`.part`, `.part.json`) of an unfinished download of `dest`.

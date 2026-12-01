@@ -276,11 +276,26 @@ fn detect_js_runtime() -> Option<String> {
     None
 }
 
+fn has_python_311() -> bool {
+    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OK.get_or_init(|| {
+        find_tool("python3").is_some_and(|py| {
+            std::process::Command::new(py)
+                .args(["-c", "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+    })
+}
+
 fn ytdlp_release_url() -> &'static str {
     if cfg!(target_os = "windows") {
         "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
-    } else if find_tool("python3").is_some() {
-        // 3 MB zipapp executable (10x smaller & faster than the 41 MB PyInstaller binary).
+    } else if has_python_311() {
+        // 3 MB zipapp executable (10x smaller & faster than the 41 MB PyInstaller binary; requires Python >= 3.11).
         "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
     } else if cfg!(target_os = "macos") {
         "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos"
@@ -1078,6 +1093,7 @@ fn stale_ytdlp_signal(msg: &str) -> bool {
     low.contains("n challenge solving failed")
         || low.contains("only images are available")
         || low.contains("requested format is not available")
+        || low.contains("no such option")
         || low.contains("supported javascript runtime")
 }
 
@@ -1098,8 +1114,18 @@ fn extract_has_playable_media(e: &Extract) -> bool {
     })
 }
 
+pub fn is_keyring_locked_error(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    low.contains("secret.error.islocked")
+        || (low.contains("keyring") && low.contains("locked"))
+        || (low.contains("/org/freedesktop/secrets/") && low.contains("locked"))
+}
+
 pub fn format_ytdlp_error(raw: &str) -> String {
     let clean = raw.trim().strip_prefix("ERROR:").unwrap_or(raw).trim();
+    if is_keyring_locked_error(clean) {
+        return "Your Linux keyring is locked, so SDM couldn't read browser cookies. Unlock your Login keyring (or open your browser), or set Site cookies to Off or cookies.txt in Preferences.".into();
+    }
     if is_auth_required_error(clean) {
         return "YouTube / this site asked to verify you're signed in. Pick a browser you're signed into below (or choose a cookies.txt file) and retry.".into();
     }
@@ -1409,6 +1435,21 @@ async fn run_ytdlp_json(
                     Err(e2) => Err(Error::External(format_ytdlp_error(e2.lines().next().unwrap_or(&e2)))),
                 };
             }
+            // If `--cookies-from-browser` fails because the Linux keyring is locked, retry once
+            // without browser DB decryption (anonymous or extension-provided headers) before failing.
+            if !cookies.is_empty() && !cookies.starts_with("file:") && is_keyring_locked_error(&raw_err) {
+                match run_ytdlp_json_once(ytdlp, url, format_expr, headers, "", cancel).await {
+                    Ok(Some((p2, r2, _))) => return Ok(Some((p2, r2))),
+                    Ok(None) => return Ok(None),
+                    Err(e2) => {
+                        let first2 = e2.lines().next().unwrap_or(&e2);
+                        if is_auth_required_error(first2) {
+                            return Err(Error::External(format_ytdlp_error(raw_err.lines().next().unwrap_or(&raw_err))));
+                        }
+                        return Err(Error::External(format_ytdlp_error(first2)));
+                    }
+                }
+            }
             let first = raw_err.lines().next().unwrap_or(&raw_err);
             Err(Error::External(format_ytdlp_error(first)))
         }
@@ -1678,6 +1719,8 @@ async fn mux_and_embed(
         let line = msg.lines().next().unwrap_or("ffmpeg merge failed").trim();
         return Err(Error::External(if line.is_empty() { "ffmpeg merge failed".into() } else { line.into() }));
     }
+    std::fs::rename(&mux_tmp, dest)?;
+    let _ = std::fs::remove_file(with_suffix(dest, ".sdm-lock"));
     match inputs {
         MuxInputs::Two { video, audio } => {
             let _ = std::fs::remove_file(video);
@@ -1688,8 +1731,6 @@ async fn mux_and_embed(
         }
         MuxInputs::One { .. } => {}
     }
-    let _ = std::fs::remove_file(with_suffix(dest, ".sdm-lock"));
-    std::fs::rename(&mux_tmp, dest)?;
     Ok(Some(dest.to_path_buf()))
 }
 
@@ -2051,6 +2092,8 @@ async fn download_hls_track(
     stats: Arc<Stats>,
     cancel: CancellationToken,
 ) -> engine::Result<Outcome> {
+    // Isolate worker teardown from caller's job token so segment failures don't report Paused.
+    let cancel = cancel.child_token();
     let resp = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Ok(Outcome::Paused),
@@ -2364,13 +2407,19 @@ async fn run_subprocess(
     let mut cmd = Command::new(ytdlp);
     cmd.args([
         "--newline",
+        "--encoding",
+        "utf-8",
         "--no-playlist",
         "--no-warnings",
+        "--no-quiet",
+        "--no-simulate",
         "--no-mtime",
         "-N",
         &active_conns.to_string(),
         "-f",
         format_expr,
+        "--print",
+        "after_move:SDM_FILE:%(filepath)s",
         "--progress-template",
         "download:SDM_PROG:%(info.format_id|?)s:%(progress.downloaded_bytes|0)s:%(progress.total_bytes|0)s:%(progress.total_bytes_estimate|0)s",
     ]);
@@ -2409,27 +2458,38 @@ async fn run_subprocess(
         last
     });
 
-    let mut lines = BufReader::new(stdout).lines();
+    let mut stdout_reader = BufReader::new(stdout);
+    let mut line_buf = Vec::new();
+    let mut printed_path: Option<PathBuf> = None;
     let mut remaining_sizes = known_track_sizes;
     let mut current_fmt = String::new();
     let mut finished_bytes = 0u64;
     let mut cur_done = 0u64;
     let mut cum_received = base_received;
     loop {
-        let line = tokio::select! {
+        line_buf.clear();
+        let read_res = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
                 err_task.abort();
                 return Ok(Outcome::Paused);
             }
-            l = lines.next_line() => l,
+            r = stdout_reader.read_until(b'\n', &mut line_buf) => r,
         };
-        match line {
-            Ok(Some(l)) => {
-                if l.starts_with("[Merger]") || l.starts_with("[Fixup") || l.starts_with("[ExtractAudio]") {
+        match read_res {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let raw = String::from_utf8_lossy(&line_buf);
+                let l = raw.trim_end_matches(['\r', '\n']);
+                if let Some(p) = l.strip_prefix("SDM_FILE:") {
+                    let trimmed = p.trim();
+                    if !trimmed.is_empty() {
+                        printed_path = Some(PathBuf::from(trimmed));
+                    }
+                } else if l.starts_with("[Merger]") || l.starts_with("[Fixup") || l.starts_with("[ExtractAudio]") {
                     set_stage(&phase, phase::MERGING);
                     stats.set_progress(finished_bytes + cur_done, cum_received, 0);
-                } else if let Some((fmt, done, cur_total, cur_approx)) = parse_progress_line(&l) {
+                } else if let Some((fmt, done, cur_total, cur_approx)) = parse_progress_line(l) {
                     if !current_fmt.is_empty() && fmt != current_fmt {
                         finished_bytes += cur_done;
                         cur_done = 0;
@@ -2450,7 +2510,6 @@ async fn run_subprocess(
                     stats.set_progress(total_done, cum_received, active_conns);
                 }
             }
-            Ok(None) | Err(_) => break,
         }
     }
 
@@ -2472,7 +2531,9 @@ async fn run_subprocess(
         return Err(Error::External(if clean.is_empty() { "yt-dlp failed".into() } else { clean.to_string() }));
     }
 
-    let final_path = if dest.exists() {
+    let final_path = if let Some(p) = printed_path.filter(|p| p.exists()) {
+        p
+    } else if dest.exists() {
         dest.to_path_buf()
     } else {
         // Fallback if ffmpeg/yt-dlp switched container (e.g. mkv for incompatible codecs).
@@ -2585,6 +2646,134 @@ fn is_url_expiry(e: &Error) -> bool {
     matches!(e, Error::Http(s) if matches!(s.as_u16(), 403 | 404 | 410))
 }
 
+fn is_http_403(e: &Error) -> bool {
+    matches!(e, Error::Http(s) if s.as_u16() == 403)
+}
+
+fn is_loopback_url(url: &str) -> bool {
+    engine::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|h| h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "[::1]")
+}
+
+fn is_url_past_expiry(url: &str) -> bool {
+    let Ok(parsed) = engine::Url::parse(url) else {
+        return false;
+    };
+    let Some((_, val)) = parsed.query_pairs().find(|(k, _)| k == "expire") else {
+        return false;
+    };
+    let Ok(exp) = val.parse::<u64>() else {
+        return false;
+    };
+    let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+        return false;
+    };
+    now.as_secs() >= exp.saturating_sub(5)
+}
+
+/// Wait out the site's post-extraction cooldown (YouTube TV client rejects googlevideo requests
+/// in the first ~4-5s after extraction with 403) before retrying the same extracted URLs.
+fn cooldown_delay(urls: &[&str], extracted_at: Option<std::time::Instant>) -> Option<Duration> {
+    if urls.iter().any(|u| is_url_past_expiry(u)) {
+        return None;
+    }
+    if urls.iter().any(|u| is_loopback_url(u)) {
+        return Some(Duration::from_millis(25));
+    }
+    let target = Duration::from_millis(5500);
+    let wait = match extracted_at {
+        Some(t) => target.saturating_sub(t.elapsed()).max(Duration::from_millis(500)),
+        None => Duration::from_secs(5),
+    };
+    Some(wait)
+}
+
+async fn wait_cooldown(wait: Duration, phase: &AtomicU8, cancel: &CancellationToken) -> bool {
+    set_stage(phase, phase::EXTRACTING);
+    let cancelled = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => true,
+        _ = tokio::time::sleep(wait) => false,
+    };
+    if cancelled {
+        set_stage(phase, phase::IDLE);
+    }
+    !cancelled
+}
+
+fn remove_track_sidecars(path: &Path) {
+    for ext in [".part", ".part.json", ".hls.json", ".hls.json.tmp", ".hls.pending", ".hls.pending.tmp"] {
+        let _ = std::fs::remove_file(with_suffix(path, ext));
+    }
+}
+
+fn track_meta_url(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(with_suffix(path, ".part.json")).ok()?;
+    serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()?
+        .get("url")?
+        .as_str()
+        .map(str::to_string)
+}
+
+fn hls_meta_key(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(with_suffix(path, ".hls.json")).ok()?;
+    serde_json::from_slice::<HlsState>(&bytes).ok().map(|s| s.key)
+}
+
+/// Migrate pre-Y3 `.sdm-v.{ext}` / `.sdm-a.{ext}` track files to format-scoped paths
+/// when the resume key (or exact byte length for completed tracks) matches and yields more progress.
+fn adopt_legacy_track(new_path: &Path, legacy_path: &Path, expected_key: Option<&str>, exact_size: Option<u64>) {
+    if new_path == legacy_path || (new_path.exists() && !with_suffix(new_path, ".part").exists()) {
+        return;
+    }
+    let new_done = engine::saved_progress(new_path)
+        .or_else(|| saved_progress(new_path))
+        .map(|(d, _)| d)
+        .unwrap_or(0);
+
+    let leg_part = with_suffix(legacy_path, ".part");
+    let leg_meta = with_suffix(legacy_path, ".part.json");
+    if let Some(key) = expected_key {
+        if leg_part.exists() && leg_meta.exists() && track_meta_url(legacy_path).as_deref() == Some(key) {
+            let leg_done = engine::saved_progress(legacy_path).map(|(d, _)| d).unwrap_or(0);
+            if leg_done > new_done {
+                remove_track_sidecars(new_path);
+                if std::fs::rename(&leg_part, with_suffix(new_path, ".part")).is_ok() {
+                    let _ = std::fs::rename(&leg_meta, with_suffix(new_path, ".part.json"));
+                }
+            }
+            return;
+        }
+        let leg_hls = with_suffix(legacy_path, ".hls.json");
+        if leg_part.exists() && leg_hls.exists() && hls_meta_key(legacy_path).as_deref() == Some(key) {
+            let leg_done = saved_progress(legacy_path).map(|(d, _)| d).unwrap_or(0);
+            if leg_done > new_done {
+                remove_track_sidecars(new_path);
+                if std::fs::rename(&leg_part, with_suffix(new_path, ".part")).is_ok() {
+                    let _ = std::fs::rename(&leg_hls, with_suffix(new_path, ".hls.json"));
+                    let leg_pend = with_suffix(legacy_path, ".hls.pending");
+                    if leg_pend.exists() {
+                        let _ = std::fs::rename(leg_pend, with_suffix(new_path, ".hls.pending"));
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    if legacy_path.exists() && !leg_part.exists() && !with_suffix(legacy_path, ".hls.json").exists() {
+        if let Some(expected_sz) = exact_size {
+            if std::fs::metadata(legacy_path).is_ok_and(|m| m.len() == expected_sz) {
+                remove_track_sidecars(new_path);
+                let _ = std::fs::rename(legacy_path, new_path);
+            }
+        }
+    }
+}
+
 async fn download_with_tools(
     client: &Client,
     ytdlp: &Path,
@@ -2651,17 +2840,21 @@ async fn download_with_tools(
     let chapters_arg: &[(f64, f64, String)] = if prefs.embed_chapters { &prefs.chapters } else { &[] };
     let meta_arg = prefs.embed_metadata.as_ref();
     let mut prior_received = 0u64;
+    let mut refreshes_left = 1u8;
+    let mut cooldown_retried = false;
+    let mut extracted_at: Option<std::time::Instant> = None;
 
     let (extract_id, ext, dest, raw_json, known_track_sizes, base_received) = loop {
-        let had_pre = pre.is_some();
-        let (extract_id, title, ext, tracks, single_opt, raw_json) = if let Some(cached) = pre.take() {
+        let (extract_id, title, raw_ext, tracks, single_opt, raw_json) = if let Some(cached) = pre.take() {
             (cached.id.clone(), cached.title.clone(), cached.ext.clone(), cached.tracks.clone(), cached.single.clone(), cached.raw_json.clone())
         } else {
+            cooldown_retried = false;
             set_stage(&phase, phase::EXTRACTING);
             let Some((extract, raw_json)) = extract_json(client, &mut ytdlp_bin, url, fmt_expr, &headers, &cookies, &cancel).await? else {
                 set_stage(&phase, phase::IDLE);
                 return Ok(Outcome::Paused);
             };
+            extracted_at = Some(std::time::Instant::now());
             let ext = extract.ext.clone().unwrap_or_else(|| if opts.quality == Quality::Audio { "m4a".into() } else { "mp4".into() });
             let title = extract.title.clone().unwrap_or_else(|| engine::name_from_url(url));
             let tracks = extract.requested_formats.clone().unwrap_or_default();
@@ -2685,9 +2878,9 @@ async fn download_with_tools(
             (extract.id, title, ext, tracks, single, raw_json)
         };
 
-        let needs_mkv = ext == "webm"
+        let needs_mkv = raw_ext == "webm"
             && (prefs.embed_thumbnail || (prefs.embed_subtitles && prefs.subtitles.iter().any(|s| s.ext != "vtt")));
-        let ext = if needs_mkv { "mkv".to_string() } else { ext };
+        let ext = if needs_mkv { "mkv".to_string() } else { raw_ext.clone() };
 
         let dest = match &reserved_dest {
             Some(p) => p.clone(),
@@ -2737,8 +2930,16 @@ async fn download_with_tools(
             let is_hls = matches!(v_fmt.protocol.as_deref(), Some("m3u8" | "m3u8_native"))
                 || matches!(a_fmt.protocol.as_deref(), Some("m3u8" | "m3u8_native"));
             set_backend(&phase, if is_hls { phase::BACKEND_SDM_HLS } else { phase::BACKEND_SDM });
-            let v_path = with_suffix(&dest, &format!(".sdm-v.{}", v_fmt.ext.as_deref().unwrap_or("mp4")));
-            let a_path = with_suffix(&dest, &format!(".sdm-a.{}", a_fmt.ext.as_deref().unwrap_or("m4a")));
+            let v_fid = engine::sanitize(v_fmt.format_id.as_deref().unwrap_or("v"));
+            let a_fid = engine::sanitize(a_fmt.format_id.as_deref().unwrap_or("a"));
+            let v_ext = v_fmt.ext.as_deref().unwrap_or("mp4");
+            let a_ext = a_fmt.ext.as_deref().unwrap_or("m4a");
+            let v_path = with_suffix(&dest, &format!(".sdm-v.{v_fid}.{v_ext}"));
+            let a_path = with_suffix(&dest, &format!(".sdm-a.{a_fid}.{a_ext}"));
+            let v_key = make_key(v_fmt, "v");
+            let a_key = make_key(a_fmt, "a");
+            adopt_legacy_track(&v_path, &with_suffix(&dest, &format!(".sdm-v.{v_ext}")), v_key.as_deref(), v_fmt.filesize);
+            adopt_legacy_track(&a_path, &with_suffix(&dest, &format!(".sdm-a.{a_ext}")), a_key.as_deref(), a_fmt.filesize);
             let sv = Arc::new(Stats::default());
             let sa = Arc::new(Stats::default());
             if let Some((sz, ap)) = v_fmt.size_hint() {
@@ -2758,7 +2959,7 @@ async fn download_with_tools(
                     client,
                     v_fmt.url.as_deref().unwrap(),
                     v_fmt.protocol.as_deref(),
-                    make_key(v_fmt, "v"),
+                    v_key,
                     v_path.clone(),
                     v_conns,
                     format_headers(&headers, v_fmt.http_headers.as_ref()),
@@ -2770,7 +2971,7 @@ async fn download_with_tools(
                     client,
                     a_fmt.url.as_deref().unwrap(),
                     a_fmt.protocol.as_deref(),
-                    make_key(a_fmt, "a"),
+                    a_key,
                     a_path.clone(),
                     a_conns,
                     format_headers(&headers, a_fmt.http_headers.as_ref()),
@@ -2793,7 +2994,7 @@ async fn download_with_tools(
                 return Ok(Outcome::Paused);
             }
             match (rv, ra) {
-                (Ok(Outcome::Done(_)), Ok(Outcome::Done(_))) => {
+                (Ok(Outcome::Done(vp)), Ok(Outcome::Done(ap))) => {
                     let owned_ff;
                     if ffmpeg.is_none() {
                         let (_, ff) = ensure_tools(true, &phase, &cancel).await?;
@@ -2807,7 +3008,7 @@ async fn download_with_tools(
                     let thumb_slice = thumb_data.as_deref().filter(|_| prefs.embed_thumbnail).map(|t| (t.encoded.as_slice(), t.mime));
                     return match mux_and_embed(
                         ff,
-                        MuxInputs::Two { video: &v_path, audio: &a_path },
+                        MuxInputs::Two { video: &vp, audio: &ap },
                         &dest,
                         &ext,
                         embed_subs,
@@ -2838,7 +3039,26 @@ async fn download_with_tools(
                     };
                 }
                 (Err(e), _) | (_, Err(e)) => {
-                    if had_pre && is_url_expiry(&e) {
+                    let urls = [tracks[0].url.as_deref().unwrap_or(""), tracks[1].url.as_deref().unwrap_or("")];
+                    if is_http_403(&e) && !cooldown_retried {
+                        if let Some(wait) = cooldown_delay(&urls, extracted_at) {
+                            cooldown_retried = true;
+                            if !wait_cooldown(wait, &phase, &cancel).await {
+                                return Ok(Outcome::Paused);
+                            }
+                            pre = Some(Arc::new(PreExtracted {
+                                id: extract_id,
+                                title,
+                                ext: raw_ext,
+                                tracks,
+                                single: single_opt,
+                                raw_json,
+                            }));
+                            continue;
+                        }
+                    }
+                    if is_url_expiry(&e) && refreshes_left > 0 {
+                        refreshes_left -= 1;
                         continue;
                     }
                     if is_native_unsupported(&e) {
@@ -2890,62 +3110,46 @@ async fn download_with_tools(
                         stats.set_total_approx(t, sub.is_total_approx());
                     }
                     let (sub_files, thumb_data) = resolve_extras(sub_task, thumb_task, opts.thumbnail.clone()).await;
-                    let has_thumb = prefs.embed_thumbnail && thumb_data.is_some();
-                    let has_sub_embed = prefs.embed_subtitles && !sub_files.is_empty();
-                    let needs_ffmpeg = has_thumb || has_sub_embed || !chapters_arg.is_empty() || meta_arg.is_some();
-                    if needs_ffmpeg {
-                        let owned_ff;
-                        if ffmpeg.is_none() {
-                            let (_, ff) = ensure_tools(true, &phase, &cancel).await?;
-                            owned_ff = ff;
-                            ffmpeg = owned_ff.as_deref();
-                        }
-                        if let Some(ff) = ffmpeg {
-                            set_stage(&phase, phase::MERGING);
-                            let embed_subs: &[(String, String, Vec<u8>)] = if prefs.embed_subtitles { &sub_files } else { &[] };
-                            let thumb_slice = thumb_data.as_deref().filter(|_| prefs.embed_thumbnail).map(|t| (t.encoded.as_slice(), t.mime));
-                            let has_video = s.has_video() || !matches!(ext.as_str(), "m4a" | "mp3" | "opus" | "aac" | "ogg");
-                            match mux_and_embed(
-                                ff,
-                                MuxInputs::One { media: &p },
-                                &p,
-                                &ext,
-                                embed_subs,
-                                thumb_slice,
-                                chapters_arg,
-                                meta_arg,
-                                has_video,
-                                &cancel,
-                            )
-                            .await?
-                            {
-                                Some(final_p) => {
-                                    if !prefs.embed_subtitles {
-                                        save_subtitles_beside(&final_p, &sub_files);
-                                    }
-                                    if let Ok(m) = std::fs::metadata(&final_p) {
-                                        let len = m.len();
-                                        stats.set_total(len);
-                                        stats.set_progress(len, prior_received, 0);
-                                    }
-                                    set_stage(&phase, phase::IDLE);
-                                    return Ok(Outcome::Done(final_p));
-                                }
-                                None => {
-                                    set_stage(&phase, phase::IDLE);
-                                    return Ok(Outcome::Paused);
-                                }
-                            }
-                        }
-                    }
-                    if !prefs.embed_subtitles {
-                        save_subtitles_beside(&p, &sub_files);
-                    }
-                    return Ok(Outcome::Done(p));
+                    let has_video = s.has_video() || !matches!(ext.as_str(), "m4a" | "mp3" | "opus" | "aac" | "ogg");
+                    return postprocess_single_media(
+                        ffmpeg,
+                        &p,
+                        &ext,
+                        has_video,
+                        &sub_files,
+                        thumb_data,
+                        prefs,
+                        chapters_arg,
+                        meta_arg,
+                        prior_received,
+                        &stats,
+                        &phase,
+                        &cancel,
+                    )
+                    .await;
                 }
                 Ok(Outcome::Paused) => return Ok(Outcome::Paused),
                 Err(e) => {
-                    if had_pre && is_url_expiry(&e) {
+                    let urls = [single_opt.as_ref().and_then(|s| s.url.as_deref()).unwrap_or("")];
+                    if is_http_403(&e) && !cooldown_retried {
+                        if let Some(wait) = cooldown_delay(&urls, extracted_at) {
+                            cooldown_retried = true;
+                            if !wait_cooldown(wait, &phase, &cancel).await {
+                                return Ok(Outcome::Paused);
+                            }
+                            pre = Some(Arc::new(PreExtracted {
+                                id: extract_id,
+                                title,
+                                ext: raw_ext,
+                                tracks,
+                                single: single_opt,
+                                raw_json,
+                            }));
+                            continue;
+                        }
+                    }
+                    if is_url_expiry(&e) && refreshes_left > 0 {
+                        refreshes_left -= 1;
                         continue;
                     }
                     if is_native_unsupported(&e) {
@@ -2974,19 +3178,109 @@ async fn download_with_tools(
         &dest,
         &ext,
         limiter,
-        stats,
-        phase,
+        stats.clone(),
+        phase.clone(),
         base_received,
         &cancel,
     )
     .await;
-    if let Ok(Outcome::Done(ref final_p)) = out {
-        let (sub_files, _) = resolve_extras(sub_task, None, None).await;
-        if !prefs.embed_subtitles {
-            save_subtitles_beside(final_p, &sub_files);
+    match out {
+        Ok(Outcome::Done(final_p)) => {
+            let (sub_files, thumb_data) = resolve_extras(sub_task, thumb_task, opts.thumbnail.clone()).await;
+            let final_ext = final_p
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&ext)
+                .to_string();
+            let has_video = !matches!(final_ext.as_str(), "m4a" | "mp3" | "opus" | "aac" | "ogg");
+            postprocess_single_media(
+                ffmpeg,
+                &final_p,
+                &final_ext,
+                has_video,
+                &sub_files,
+                thumb_data,
+                prefs,
+                chapters_arg,
+                meta_arg,
+                base_received,
+                &stats,
+                &phase,
+                &cancel,
+            )
+            .await
+        }
+        other => other,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn postprocess_single_media(
+    mut ffmpeg: Option<&Path>,
+    media_path: &Path,
+    ext: &str,
+    has_video: bool,
+    sub_files: &[(String, String, Vec<u8>)],
+    thumb_data: Option<Arc<ThumbData>>,
+    prefs: &VideoPrefs,
+    chapters_arg: &[(f64, f64, String)],
+    meta_arg: Option<&(String, Option<String>)>,
+    received: u64,
+    stats: &Stats,
+    phase: &AtomicU8,
+    cancel: &CancellationToken,
+) -> engine::Result<Outcome> {
+    let has_thumb = prefs.embed_thumbnail && thumb_data.is_some();
+    let has_sub_embed = prefs.embed_subtitles && !sub_files.is_empty();
+    let needs_ffmpeg = has_thumb || has_sub_embed || !chapters_arg.is_empty() || meta_arg.is_some();
+    if needs_ffmpeg {
+        let owned_ff;
+        if ffmpeg.is_none() {
+            let (_, ff) = ensure_tools(true, phase, cancel).await?;
+            owned_ff = ff;
+            ffmpeg = owned_ff.as_deref();
+        }
+        if let Some(ff) = ffmpeg {
+            set_stage(phase, phase::MERGING);
+            let embed_subs: &[(String, String, Vec<u8>)] = if prefs.embed_subtitles { sub_files } else { &[] };
+            let thumb_slice = thumb_data.as_deref().filter(|_| prefs.embed_thumbnail).map(|t| (t.encoded.as_slice(), t.mime));
+            return match mux_and_embed(
+                ff,
+                MuxInputs::One { media: media_path },
+                media_path,
+                ext,
+                embed_subs,
+                thumb_slice,
+                chapters_arg,
+                meta_arg,
+                has_video,
+                cancel,
+            )
+            .await?
+            {
+                Some(final_p) => {
+                    if !prefs.embed_subtitles {
+                        save_subtitles_beside(&final_p, sub_files);
+                    }
+                    if let Ok(m) = std::fs::metadata(&final_p) {
+                        let len = m.len();
+                        stats.set_total(len);
+                        stats.set_progress(len, received, 0);
+                    }
+                    set_stage(phase, phase::IDLE);
+                    Ok(Outcome::Done(final_p))
+                }
+                None => {
+                    set_stage(phase, phase::IDLE);
+                    Ok(Outcome::Paused)
+                }
+            };
         }
     }
-    out
+    if !prefs.embed_subtitles {
+        save_subtitles_beside(media_path, sub_files);
+    }
+    Ok(Outcome::Done(media_path.to_path_buf()))
 }
 
 #[cfg(test)]
@@ -3753,6 +4047,72 @@ mod tests {
         let p = guard.0.clone();
         drop(guard);
         assert!(!p.exists());
+
+        let locked = "[org.freedesktop.Secret.Error.IsLocked] ('Object `/org/freedesktop/secrets/collection/login/1` is locked.',)";
+        assert!(is_keyring_locked_error(locked));
+        let msg = format_ytdlp_error(locked);
+        assert!(msg.to_ascii_lowercase().contains("keyring"), "should explain locked keyring cleanly: {msg}");
+        assert!(!msg.contains("org.freedesktop"), "should hide raw dbus error: {msg}");
+    }
+
+    #[tokio::test]
+    async fn keyring_locked_fallback_skips_browser_cookies() {
+        let root = std::env::temp_dir().join(format!("sdm-keyring-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut yt_ok = root.join("yt-ok");
+        std::fs::write(
+            &yt_ok,
+            r#"#!/bin/sh
+case " $* " in
+  *" --cookies-from-browser "*)
+    echo "[org.freedesktop.Secret.Error.IsLocked] ('Object '/org/freedesktop/secrets/collection/login/1' is locked.',)" >&2
+    exit 1
+    ;;
+esac
+printf '{"id":"k1","title":"Recovered","ext":"mp4"}'
+"#,
+        )
+        .unwrap();
+        let mut yt_auth = root.join("yt-auth");
+        std::fs::write(
+            &yt_auth,
+            r#"#!/bin/sh
+case " $* " in
+  *" --cookies-from-browser "*)
+    echo "[org.freedesktop.Secret.Error.IsLocked] ('Object '/org/freedesktop/secrets/collection/login/1' is locked.',)" >&2
+    exit 1
+    ;;
+esac
+echo "ERROR: [youtube] k1: Sign in to confirm you're not a bot." >&2
+exit 1
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&yt_ok, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&yt_auth, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let client = engine::client().unwrap();
+        let cancel = CancellationToken::new();
+        let res = run_ytdlp_json(&client, &mut yt_ok, "https://youtu.be/k1", None, &[], "chrome", &cancel)
+            .await
+            .unwrap()
+            .expect("should recover anonymously when keyring is locked");
+        assert_eq!(res.0.id.as_deref(), Some("k1"));
+
+        let Err(err) = run_ytdlp_json(&client, &mut yt_auth, "https://youtu.be/k1", None, &[], "chrome", &cancel).await else {
+            panic!("expected error when fallback hits auth check");
+        };
+        assert!(
+            matches!(err, Error::External(ref m) if m.to_ascii_lowercase().contains("keyring")),
+            "auth failure after locked keyring should explain keyring cleanly: {err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
@@ -3848,8 +4208,8 @@ mod tests {
 
         let client = engine::client().unwrap();
         let dest = dl.join("Expiry Clip.mp4");
-        let v_part = with_suffix(&dest, ".sdm-v.mp4.part");
-        let a_done = with_suffix(&dest, ".sdm-a.m4a");
+        let v_part = with_suffix(&dest, ".sdm-v.137.mp4.part");
+        let a_done = with_suffix(&dest, ".sdm-a.140.m4a");
 
         // 1. Download partial video (~120 KB/s) + completed audio (40 KB), then pause.
         let cancel = CancellationToken::new();
@@ -3890,7 +4250,7 @@ mod tests {
         assert!(matches!(fut.await.unwrap().unwrap(), Outcome::Paused));
         assert!(a_done.exists(), "audio track should be finished on disk");
         assert!(v_part.exists(), "video partial should be present on disk");
-        let saved_v = engine::saved_progress(&with_suffix(&dest, ".sdm-v.mp4")).expect("saved video progress").0;
+        let saved_v = engine::saved_progress(&with_suffix(&dest, ".sdm-v.137.mp4")).expect("saved video progress").0;
         assert!(saved_v > 0 && saved_v < v_size);
 
         // 2. A fresh-extraction failure (403 on video track) must preserve BOTH tracks cleanly (no cleanup wipe!).
@@ -3912,7 +4272,7 @@ mod tests {
         assert!(matches!(err_res, Err(Error::Http(s)) if s.as_u16() == 403));
         assert!(a_done.exists(), "finished audio track must NOT be deleted on failure");
         assert!(v_part.exists(), "partial video track must NOT be deleted on failure");
-        assert_eq!(engine::saved_progress(&with_suffix(&dest, ".sdm-v.mp4")).unwrap().0, saved_v);
+        assert_eq!(engine::saved_progress(&with_suffix(&dest, ".sdm-v.137.mp4")).unwrap().0, saved_v);
 
         // 3. Stale `pre_extract` returning 403 discards expired URLs, re-extracts fresh ones, skips finished audio, and completes.
         let extract_stale: Extract = serde_json::from_str(&json_403).unwrap();
@@ -3946,6 +4306,242 @@ mod tests {
         let mut expected_bytes = testkit::expected(v_size);
         expected_bytes.extend_from_slice(&testkit::expected(a_size));
         assert_eq!(std::fs::read(&dest).unwrap(), expected_bytes);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn hls_failure_keeps_parent_cancel_uncancelled_and_surfaces_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        assert!(stale_ytdlp_signal("Usage: yt-dlp [OPTIONS]\n\nyt-dlp: error: no such option: --js-runtimes"));
+
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = l.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("GET /vod.m3u8") {
+                        let m3u8 = format!("#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nhttp://{addr}/seg0\n#EXT-X-ENDLIST\n");
+                        let h = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", m3u8.len());
+                        let _ = s.write_all(h.as_bytes()).await;
+                        let _ = s.write_all(m3u8.as_bytes()).await;
+                    } else {
+                        let _ = s.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    }
+                });
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("sdm-hls-y1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let parent_cancel = CancellationToken::new();
+        let res = download_hls_track(
+            &engine::client().unwrap(),
+            &format!("http://{addr}/vod.m3u8"),
+            None,
+            root.join("track.mp4"),
+            4,
+            engine::HeaderMap::new(),
+            RateLimiter::new(0),
+            Arc::new(Stats::default()),
+            parent_cancel.clone(),
+        )
+        .await;
+        assert!(matches!(res, Err(Error::Http(s)) if s.as_u16() == 403));
+        assert!(!parent_cancel.is_cancelled(), "HLS failure must not cancel caller token");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn adopts_legacy_track_partial_and_retries_after_cooldown() {
+        let root = std::env::temp_dir().join(format!("sdm-adopt-cool-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dl = root.join("dl");
+        std::fs::create_dir_all(&dl).unwrap();
+
+        // 1a. Adopt matching legacy partial (.sdm-v.mp4 -> .sdm-v.401.mp4) when it has more progress.
+        let dest = dl.join("Clip.mp4");
+        let leg_v = with_suffix(&dest, ".sdm-v.mp4");
+        let new_v = with_suffix(&dest, ".sdm-v.401.mp4");
+        std::fs::write(with_suffix(&leg_v, ".part"), vec![1u8; 4096]).unwrap();
+        std::fs::write(
+            with_suffix(&leg_v, ".part.json"),
+            r#"{"url":"ytdlp:vid1:401:v","total":4096,"segments":[[2048,4096]]}"#,
+        )
+        .unwrap();
+        std::fs::write(with_suffix(&new_v, ".part"), vec![2u8; 4096]).unwrap();
+        std::fs::write(
+            with_suffix(&new_v, ".part.json"),
+            r#"{"url":"ytdlp:vid1:401:v","total":4096,"segments":[[512,4096]]}"#,
+        )
+        .unwrap();
+        adopt_legacy_track(&new_v, &leg_v, Some("ytdlp:vid1:401:v"), Some(4096));
+        assert!(!with_suffix(&leg_v, ".part").exists());
+        assert_eq!(engine::saved_progress(&new_v).unwrap().0, 2048);
+
+        // 1b. Do not adopt when legacy resume key belongs to a different format id.
+        let oth_v = with_suffix(&dest, ".sdm-v.137.mp4");
+        std::fs::write(with_suffix(&leg_v, ".part"), vec![3u8; 4096]).unwrap();
+        std::fs::write(
+            with_suffix(&leg_v, ".part.json"),
+            r#"{"url":"ytdlp:vid1:401:v","total":4096,"segments":[[2048,4096]]}"#,
+        )
+        .unwrap();
+        adopt_legacy_track(&oth_v, &leg_v, Some("ytdlp:vid1:137:v"), Some(4096));
+        assert!(with_suffix(&leg_v, ".part").exists(), "mismatched format must not be adopted");
+        assert!(!with_suffix(&oth_v, ".part").exists());
+
+        // 1c. Adopt completed legacy audio only on exact filesize match.
+        let leg_a = with_suffix(&dest, ".sdm-a.m4a");
+        let new_a = with_suffix(&dest, ".sdm-a.140.m4a");
+        std::fs::write(&leg_a, vec![7u8; 1234]).unwrap();
+        adopt_legacy_track(&new_a, &leg_a, Some("ytdlp:vid1:140:a"), Some(9999));
+        assert!(leg_a.exists() && !new_a.exists());
+        adopt_legacy_track(&new_a, &leg_a, Some("ytdlp:vid1:140:a"), Some(1234));
+        assert!(!leg_a.exists() && new_a.exists());
+
+        // 2. Cooldown retry turns an initial 403 into 200 on the exact same extracted URLs.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn({
+            let hits = hits.clone();
+            async move {
+                loop {
+                    let Ok((mut s, _)) = listener.accept().await else { break };
+                    let hits = hits.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let n = s.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if req.contains("/video") && hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                            let _ = s.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                        } else {
+                            let body = vec![0x42u8; 8192];
+                            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n", body.len());
+                            let _ = s.write_all(head.as_bytes()).await;
+                            let _ = s.write_all(&body).await;
+                        }
+                    });
+                }
+            }
+        });
+
+        let fake_ff = root.join("ffmpeg");
+        std::fs::write(&fake_ff, "#!/bin/sh\nout=\"\"\nfor a in \"$@\"; do out=\"$a\"; done\nprintf 'muxed' > \"$out\"\n").unwrap();
+        let yt_once = root.join("yt-once");
+        let ext_cnt = root.join("ext-cnt");
+        let json = format!(
+            r#"{{"id":"c1","title":"Cooldown Clip","ext":"mp4","requested_formats":[{{"format_id":"401","url":"http://{addr}/video","ext":"mp4","protocol":"https","filesize":8192}},{{"format_id":"140","url":"http://{addr}/audio","ext":"m4a","protocol":"https","filesize":8192}}]}}"#
+        );
+        std::fs::write(
+            &yt_once,
+            format!("#!/bin/sh\nprintf '1' >> \"{}\"\nif [ \"$1\" = \"--dump-single-json\" ]; then\n  printf '%s' '{json}'\n  exit 0\nfi\nexit 99\n", ext_cnt.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_ff, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&yt_once, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let res = download_with_tools(
+            &engine::client().unwrap(),
+            &yt_once,
+            Some(&fake_ff),
+            "https://www.youtube.com/watch?v=c1",
+            Target::Dir(dl.clone()),
+            1,
+            VideoDownloadOpts { format_expr: Some("401+140".into()), ..Default::default() },
+            Vec::new(),
+            RateLimiter::new(0),
+            Arc::new(Stats::default()),
+            Arc::new(AtomicU8::new(phase::IDLE)),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(res, Outcome::Done(_)), "cooldown retry should succeed without failing");
+        assert_eq!(std::fs::read(&ext_cnt).unwrap().len(), 1, "should reuse same URLs without re-extracting");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[ignore = "live repro for YouTube 403 cooldown on retry + pause/resume"]
+    #[tokio::test]
+    async fn live_youtube_retry_with_format() {
+        let url = "https://youtu.be/rknT9TsPxG4";
+        let root = std::env::temp_dir().join(format!("sdm-live-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let client = engine::client().unwrap();
+        let dest = root.join("Another Indian trash smartphone_.mp4");
+        let opts = VideoDownloadOpts {
+            format_expr: Some("401+140".into()),
+            ..Default::default()
+        };
+
+        // 1. Fresh Retry (pre_extract: None) must overcome initial 403 cooldown and make progress, then pause cleanly.
+        let cancel1 = CancellationToken::new();
+        let st1 = Arc::new(Stats::default());
+        let ph1 = Arc::new(AtomicU8::new(phase::IDLE));
+        let h1 = tokio::spawn({
+            let cl = client.clone();
+            let d = dest.clone();
+            let o = opts.clone();
+            let s = st1.clone();
+            let p = ph1.clone();
+            let c = cancel1.clone();
+            async move {
+                download(&cl, url, Target::File(d), 16, o, Vec::new(), RateLimiter::new(0), s, p, c).await
+            }
+        });
+        for _ in 0..200 {
+            if st1.downloaded() > 2 * 1024 * 1024 || h1.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        cancel1.cancel();
+        let r1 = h1.await.unwrap().expect("attempt 1 should not error with 403");
+        println!("RETRY STEP 1: outcome={r1:?}, downloaded={}", st1.downloaded());
+        assert!(st1.downloaded() > 0, "must download partial bytes without 403 failure");
+
+        // 2. Second Retry/Resume adopts/keeps partial progress and advances without 403 failure.
+        let prev = st1.downloaded();
+        let cancel2 = CancellationToken::new();
+        let st2 = Arc::new(Stats::default());
+        let ph2 = Arc::new(AtomicU8::new(phase::IDLE));
+        let h2 = tokio::spawn({
+            let cl = client.clone();
+            let d = dest.clone();
+            let o = opts.clone();
+            let s = st2.clone();
+            let p = ph2.clone();
+            let c = cancel2.clone();
+            async move {
+                download(&cl, url, Target::File(d), 16, o, Vec::new(), RateLimiter::new(0), s, p, c).await
+            }
+        });
+        for _ in 0..200 {
+            if st2.downloaded() > prev + 1024 * 1024 || h2.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        cancel2.cancel();
+        let r2 = h2.await.unwrap().expect("attempt 2 resume should not error with 403");
+        println!("RETRY STEP 2: outcome={r2:?}, downloaded={} (prev={prev})", st2.downloaded());
+        assert!(st2.downloaded() >= prev, "resume must keep and continue partial progress");
 
         let _ = std::fs::remove_dir_all(&root);
     }
