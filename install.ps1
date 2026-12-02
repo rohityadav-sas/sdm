@@ -42,7 +42,7 @@ finally {
 }
 
 # Browser registration and extension files.
-& $exe --install
+$null = & $exe --install
 
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
 $entries = @($userPath -split ';' | Where-Object { $_ })
@@ -50,4 +50,4 @@ if ($entries -notcontains $dir) {
     [Environment]::SetEnvironmentVariable('Path', (($entries + $dir) -join ';'), 'User')
     Write-Host "Added $dir to your PATH. Restart other terminals to pick it up."
 }
-Write-Host "Installed to $exe. Run: sdm"
+Write-Host "sdm installed. Run with: sdm"

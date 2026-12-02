@@ -53,7 +53,7 @@ base="https://github.com/$repo/releases/latest/download"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-echo "sdm: downloading $asset..."
+echo "Downloading $asset..."
 if fetch "$base/$asset" "$tmp/$asset" 1; then
   fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" || die "the release has no SHA256SUMS"
   (cd "$tmp" && grep " $asset\$" SHA256SUMS | check) >/dev/null || die "checksum mismatch"
@@ -61,16 +61,16 @@ if fetch "$base/$asset" "$tmp/$asset" 1; then
   chmod 755 "$tmp/$asset"
   mv -f "$tmp/$asset" "$dir/sdm"
 elif have cargo; then
-  echo "sdm: could not fetch prebuilt $asset, building from source..."
+  echo "Could not fetch prebuilt $asset, building from source..."
   cargo install --locked --git "https://github.com/$repo" --root "$HOME/.local" sdm-app
 else
   die "no prebuilt $asset and cargo is not installed"
 fi
 
 # App menu entry, browser registration and extension files.
-"$dir/sdm" --install
+"$dir/sdm" --install >/dev/null
 
 case ":$PATH:" in
-  *":$dir:"*) echo "sdm: installed. Run: sdm" ;;
-  *) echo "sdm: installed to $dir/sdm. Add $dir to your PATH." ;;
+  *":$dir:"*) echo "sdm installed. Run with: sdm" ;;
+  *) echo "sdm installed to $dir/sdm. Add $dir to your PATH." ;;
 esac

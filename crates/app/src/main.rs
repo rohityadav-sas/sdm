@@ -47,13 +47,9 @@ fn install_cli() -> i32 {
         eprintln!("Could not add SDM to the app menu: {e}");
         return 1;
     }
-    let names = match install::install_native_host(&exe) {
-        Ok(names) => names,
-        Err(e) => {
-            println!("Installed, but browser registration failed: {e}");
-            Vec::new()
-        }
-    };
+    if let Err(e) = install::install_native_host(&exe) {
+        eprintln!("Warning: browser integration setup failed: {e}");
+    }
     // The extension is compiled into this binary, so writing it here keeps the
     // unpacked copy in sync with the app that was just installed.
     let dir = ipc::data_dir().join("extension");
@@ -61,10 +57,7 @@ fn install_cli() -> i32 {
         eprintln!("Could not write the extension files: {e}");
         return 1;
     }
-    match names.as_slice() {
-        [] => println!("Installed. No browser found yet: use Browser Extension > Set Up in SDM later."),
-        names => println!("Installed, registered with {}, and updated the extension files.", names.join(", ")),
-    }
+    println!("sdm installed.");
     0
 }
 
