@@ -7,9 +7,8 @@ crates/engine    the download engine (no UI, no globals); example `get` runs it 
 crates/app       Slint UI + glue, IPC, native-messaging host mode, installer, self-updater (lib "sdm_app", bin "sdm")
 crates/testkit   shared test support (dev-dependency of engine and app)
 extension/       Chromium (MV3) and Firefox (MV2) WebExtension; embedded into the binary with include_bytes!
-packaging/       .desktop, icons, install.sh / uninstall.sh, RPM spec
-scripts/         bench.sh, pack-extension.sh
-install.sh, install.ps1   end-user installers (download a release; install.sh falls back to cargo)
+packaging/       .desktop, icons, install.sh, RPM spec
+scripts/         install.sh, install.ps1, pack-extension.sh
 .github/workflows/ci.yml  tests on Linux/Windows/macOS; on tags a release (raw binaries + SHA256SUMS) and an RPM
 ```
 

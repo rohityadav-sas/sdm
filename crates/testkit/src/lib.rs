@@ -1,6 +1,6 @@
-//! The one test HTTP server used by the engine tests, the app tests, the
-//! screenshot tool and `bench.sh`. Serves a deterministic byte pattern, so
-//! any size works without holding the body in memory.
+//! The one test HTTP server used by the engine tests, the app tests, and the
+//! screenshot tool. Serves a deterministic byte pattern, so any size works
+//! without holding the body in memory.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};

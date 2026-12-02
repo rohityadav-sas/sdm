@@ -59,13 +59,13 @@
 ### Quick Install (Linux / macOS)
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/rohityadav-sas/sdm/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/rohityadav-sas/sdm/main/scripts/install.sh | sh
 ```
 
 ### Quick Install (Windows PowerShell)
 
 ```powershell
-irm https://raw.githubusercontent.com/rohityadav-sas/sdm/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/rohityadav-sas/sdm/main/scripts/install.ps1 | iex
 ```
 
 | Platform | Default Install Path |
@@ -94,14 +94,6 @@ SDM updates itself in place without losing your download history or settings:
   sdm --update   # or: sdm -U
   ```
 - **In-App**: Open **Preferences** (<kbd>Ctrl</kbd> + <kbd>,</kbd>) → **About & Updates** → **Check for Updates** → **Update Now**.
-
-### Speed Benchmarking
-
-Compare SDM head-to-head against `aria2c` and `curl`:
-
-```sh
-scripts/bench.sh "https://example.com/largefile.iso" 3
-```
 
 ---
 
