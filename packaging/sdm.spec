@@ -3,7 +3,7 @@
 # License: SDM itself is yours to choose; the Slint UI toolkit is available under GPL-3.0
 # or its royalty-free desktop license. "GPL-3.0-only" is a safe default until you decide.
 Name:           sdm
-Version:        1.0.0
+Version:        1.0.1
 Release:        1%{?dist}
 Summary:        Fast, light download manager with browser integration
 License:        GPL-3.0-only
@@ -56,5 +56,11 @@ fi
 %{_datadir}/icons/hicolor/scalable/apps/sdm.svg
 
 %changelog
+* Thu Dec 03 2026 SDM <sdm@example.invalid> - 1.0.1-1
+- Harden connection pool recovery and preserve partial downloads across transient errors
+- Remux disguised MPEG-TS HLS outputs to MP4 with faststart and normalize subtitle ISO 639-2 codes
+- Use secure tempfile cookies, accurate auth error detection, and fix yt-dlp rate limiting
+- Protect incognito right-click links, polish installers under scripts/, and clean repository layout
+
 * Fri Oct 23 2026 SDM <sdm@example.invalid> - 1.0.0-1
 - First release
