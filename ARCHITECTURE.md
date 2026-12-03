@@ -27,7 +27,7 @@ Flow:
    - the file is preallocated; the initial split is `min(connections, total / 1 MiB)` segments (at least one),
    - each worker owns a byte range `Seg` and writes with positional writes from a 512 KiB buffer (flushed at least every 250 ms),
    - dynamic splitting: an idle worker takes half of the largest remaining segment (only if >= 512 KiB remain),
-   - `Busy` (429/503 with `Retry-After` capped at 30 s, connect failures, timeouts) makes the worker give its segment back and exit, so the pool shrinks when a server limits connections; other transient errors are retried up to `MAX_RETRIES`,
+   - `Busy` (429/503 with `Retry-After` capped at 30 s) makes the worker give its segment back and exit, so the pool shrinks when a server limits connections (it grows back after 5 s without pushback; a worker that exhausts its retries also exits while others remain); other transient errors are retried up to `MAX_RETRIES`,
    - a 200 reply to a Range request (`RangeIgnored`) or a wrong `Content-Range` (`WrongRange`) is fatal,
    - state (`.part.json`: URL, size, ETag, Last-Modified, remaining ranges) is saved every 5 s and on pause; if URL, size or validators no longer match, the old partial data is not reused.
 4. Fallback single-connection path (`single.rs`): unknown size or no range support.

@@ -1958,35 +1958,56 @@ fn normalize_subtitle_lang(raw: &str) -> String {
     let base = raw.trim().split(['-', '_']).next().unwrap_or("").to_ascii_lowercase();
     let mapped = match base.as_str() {
         "ar" => "ara",
+        "bg" => "bul",
         "bn" => "ben",
+        "ca" => "cat",
         "cs" | "cz" => "ces",
         "da" => "dan",
         "de" => "deu",
         "el" => "ell",
         "en" => "eng",
         "es" => "spa",
+        "et" => "est",
         "fa" => "fas",
         "fi" => "fin",
+        "fil" => "fil",
         "fr" => "fra",
+        "gl" => "glg",
+        "gu" => "guj",
         "he" | "iw" => "heb",
         "hi" => "hin",
+        "hr" => "hrv",
         "hu" => "hun",
         "id" | "in" => "ind",
+        "is" => "isl",
         "it" => "ita",
         "ja" => "jpn",
+        "kn" => "kan",
         "ko" => "kor",
+        "lt" => "lit",
+        "lv" => "lav",
+        "mk" => "mkd",
+        "ml" => "mal",
+        "mr" => "mar",
         "ms" => "msa",
         "nb" | "nn" | "no" => "nor",
         "ne" => "nep",
         "nl" => "nld",
+        "pa" => "pan",
         "pl" => "pol",
         "pt" => "por",
         "ro" => "ron",
         "ru" => "rus",
+        "sk" => "slk",
+        "sl" => "slv",
+        "sq" => "sqi",
+        "sr" => "srp",
         "sv" => "swe",
+        "sw" => "swa",
         "ta" => "tam",
         "te" => "tel",
         "th" => "tha",
+        "tl" => "tgl",
         "tr" => "tur",
         "uk" => "ukr",
         "ur" => "urd",
@@ -2014,6 +2035,7 @@ fn container_supports_attached_pic(ext: &str) -> bool {
     matches!(ext, "mp4" | "m4a" | "mov" | "mp3" | "mkv" | "mka")
 }
 
+#[derive(Clone, Copy)]
 enum MuxInputs<'a> {
     Two { video: &'a Path, audio: &'a Path },
     One { media: &'a Path },
@@ -2029,6 +2051,7 @@ async fn mux_and_embed(
     chapters: &[(f64, f64, String)],
     metadata: Option<&(String, Option<String>)>,
     has_video: bool,
+    faststart: bool,
     cancel: &CancellationToken,
 ) -> engine::Result<Option<PathBuf>> {
     let mux_tmp = with_suffix(dest, &format!(".sdm-mux.{ext}"));
@@ -2113,7 +2136,7 @@ async fn mux_and_embed(
     }
 
     cmd.args(["-c:v", "copy", "-c:a", "copy"]);
-    if matches!(ext, "mp4" | "m4a" | "mov") {
+    if faststart && matches!(ext, "mp4" | "m4a" | "mov") {
         cmd.args(["-movflags", "+faststart"]);
     }
     if !sub_inputs.is_empty() {
@@ -3451,39 +3474,25 @@ async fn download_with_tools(
                     set_stage(&phase, phase::MERGING);
                     let ff = ffmpeg.ok_or_else(|| Error::External("ffmpeg not found".into()))?;
                     let (sub_files, thumb_data) = resolve_extras(sub_task, thumb_task, opts.thumbnail.clone()).await;
-                    let embed_subs: &[(String, String, Vec<u8>)] = if prefs.embed_subtitles { &sub_files } else { &[] };
-                    let thumb_slice = thumb_data.as_deref().filter(|_| prefs.embed_thumbnail).map(|t| (t.encoded.as_slice(), t.mime));
-                    return match mux_and_embed(
+                    return finish_mux(
                         ff,
                         MuxInputs::Two { video: &vp, audio: &ap },
                         &dest,
                         &ext,
-                        embed_subs,
-                        thumb_slice,
+                        &sub_files,
+                        thumb_data.as_deref(),
+                        prefs,
                         chapters_arg,
                         meta_arg,
                         true,
+                        false,
+                        true,
+                        prior_received,
+                        &stats,
+                        &phase,
                         &cancel,
                     )
-                    .await?
-                    {
-                        Some(final_p) => {
-                            if !prefs.embed_subtitles {
-                                save_subtitles_beside(&final_p, &sub_files);
-                            }
-                            if let Ok(m) = std::fs::metadata(&final_p) {
-                                let len = m.len();
-                                stats.set_total(len);
-                                stats.set_progress(len, prior_received, 0);
-                            }
-                            set_stage(&phase, phase::IDLE);
-                            Ok(Outcome::Done(final_p))
-                        }
-                        None => {
-                            set_stage(&phase, phase::IDLE);
-                            Ok(Outcome::Paused)
-                        }
-                    };
+                    .await;
                 }
                 (Err(e), _) | (_, Err(e)) => {
                     let urls = [tracks[0].url.as_deref().unwrap_or(""), tracks[1].url.as_deref().unwrap_or("")];
@@ -3662,6 +3671,84 @@ async fn download_with_tools(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn finish_mux(
+    ffmpeg: &Path,
+    inputs: MuxInputs<'_>,
+    dest: &Path,
+    ext: &str,
+    sub_files: &[(String, String, Vec<u8>)],
+    thumb_data: Option<&ThumbData>,
+    prefs: &VideoPrefs,
+    chapters_arg: &[(f64, f64, String)],
+    meta_arg: Option<&(String, Option<String>)>,
+    has_video: bool,
+    faststart: bool,
+    require_mux: bool,
+    received: u64,
+    stats: &Stats,
+    phase: &phase::Phase,
+    cancel: &CancellationToken,
+) -> engine::Result<Outcome> {
+    set_stage(phase, phase::MERGING);
+    let has_thumb = prefs.embed_thumbnail && thumb_data.is_some() && container_supports_attached_pic(ext);
+    let has_sub_embed = prefs.embed_subtitles && !sub_files.is_empty();
+    let has_embeds = has_thumb || has_sub_embed || !chapters_arg.is_empty() || meta_arg.is_some();
+    let embed_subs: &[(String, String, Vec<u8>)] = if has_sub_embed { sub_files } else { &[] };
+    let thumb_slice = thumb_data.filter(|_| has_thumb).map(|t| (t.encoded.as_slice(), t.mime));
+
+    let res = mux_and_embed(
+        ffmpeg,
+        inputs,
+        dest,
+        ext,
+        embed_subs,
+        thumb_slice,
+        chapters_arg,
+        meta_arg,
+        has_video,
+        faststart,
+        cancel,
+    )
+    .await;
+
+    let mut subs_embedded = has_sub_embed;
+    let res = match res {
+        Ok(v) => Ok(v),
+        Err(_) if require_mux && has_embeds => {
+            subs_embedded = false;
+            mux_and_embed(ffmpeg, inputs, dest, ext, &[], None, &[], None, has_video, faststart, cancel).await
+        }
+        Err(e) => {
+            if require_mux {
+                return Err(e);
+            }
+            // Optional post-processing failed on an already complete file: keep it and save subtitles alongside.
+            save_subtitles_beside(dest, sub_files);
+            set_stage(phase, phase::IDLE);
+            return Ok(Outcome::Done(dest.to_path_buf()));
+        }
+    };
+    match res? {
+        Some(final_p) => {
+            if !subs_embedded {
+                save_subtitles_beside(&final_p, sub_files);
+            }
+            if let Ok(m) = std::fs::metadata(&final_p) {
+                let len = m.len();
+                stats.set_total(len);
+                stats.set_progress(len, received, 0);
+            }
+            set_stage(phase, phase::IDLE);
+            Ok(Outcome::Done(final_p))
+        }
+        None => {
+            set_stage(phase, phase::IDLE);
+            Ok(Outcome::Paused)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn postprocess_single_media(
     mut ffmpeg: Option<&Path>,
     media_path: &Path,
@@ -3689,65 +3776,34 @@ async fn postprocess_single_media(
                     owned_ff = ff;
                     ffmpeg = owned_ff.as_deref();
                 }
-                Err(e) if remux_ts => return Err(e),
+                Err(e) if cancel.is_cancelled() => return Err(e),
                 Err(_) => {}
             }
         }
         if let Some(ff) = ffmpeg {
-            set_stage(phase, phase::MERGING);
-            let embed_subs: &[(String, String, Vec<u8>)] = if prefs.embed_subtitles { sub_files } else { &[] };
-            let thumb_slice = thumb_data
-                .as_deref()
-                .filter(|_| has_thumb)
-                .map(|t| (t.encoded.as_slice(), t.mime));
-            let res = mux_and_embed(
+            return finish_mux(
                 ff,
                 MuxInputs::One { media: media_path },
                 media_path,
                 ext,
-                embed_subs,
-                thumb_slice,
+                sub_files,
+                thumb_data.as_deref(),
+                prefs,
                 chapters_arg,
                 meta_arg,
                 has_video,
+                remux_ts,
+                remux_ts,
+                received,
+                stats,
+                phase,
                 cancel,
             )
             .await;
-            let res = match res {
-                Ok(v) => Ok(v),
-                Err(_) if remux_ts && has_embeds => {
-                    mux_and_embed(ff, MuxInputs::One { media: media_path }, media_path, ext, &[], None, &[], None, has_video, cancel).await
-                }
-                Err(_) => {
-                    // Optional post-processing failed: keep the complete media file and save subtitles alongside.
-                    save_subtitles_beside(media_path, sub_files);
-                    set_stage(phase, phase::IDLE);
-                    return Ok(Outcome::Done(media_path.to_path_buf()));
-                }
-            };
-            return match res? {
-                Some(final_p) => {
-                    if !prefs.embed_subtitles {
-                        save_subtitles_beside(&final_p, sub_files);
-                    }
-                    if let Ok(m) = std::fs::metadata(&final_p) {
-                        let len = m.len();
-                        stats.set_total(len);
-                        stats.set_progress(len, received, 0);
-                    }
-                    set_stage(phase, phase::IDLE);
-                    Ok(Outcome::Done(final_p))
-                }
-                None => {
-                    set_stage(phase, phase::IDLE);
-                    Ok(Outcome::Paused)
-                }
-            };
         }
     }
-    if !prefs.embed_subtitles {
-        save_subtitles_beside(media_path, sub_files);
-    }
+    // Reaching here means nothing was embedded, so keep the subtitles as files.
+    save_subtitles_beside(media_path, sub_files);
     Ok(Outcome::Done(media_path.to_path_buf()))
 }
 
@@ -4353,6 +4409,7 @@ mod tests {
             &chapters,
             Some(&meta),
             true,
+            true,
             &CancellationToken::new(),
         )
         .await
@@ -4390,16 +4447,17 @@ mod tests {
             .unwrap();
         if st_ts.success() {
             assert!(looks_like_mpeg_ts(&ts_mp4), "fixture must start as MPEG-TS");
-            let plain_prefs = VideoPrefs::default();
+            let fallback_prefs = VideoPrefs { embed_subtitles: true, ..VideoPrefs::default() };
+            let bad_sub = vec![("en".into(), "srt".into(), b"not valid srt".to_vec())];
             let phase = phase::Phase::new(phase::IDLE);
             let res = postprocess_single_media(
                 Some(&ff),
                 &ts_mp4,
                 "mp4",
                 true,
-                &[],
+                &bad_sub,
                 None,
-                &plain_prefs,
+                &fallback_prefs,
                 &[],
                 None,
                 0,
@@ -4411,7 +4469,41 @@ mod tests {
             .unwrap();
             assert!(matches!(res, Outcome::Done(_)));
             assert!(!looks_like_mpeg_ts(&ts_mp4), "output .mp4 must be remuxed out of MPEG-TS");
+            assert!(root.join("ts.en.srt").exists(), "fallback remux must keep sidecar subtitles when embed fails");
         }
+
+        // Verify two-track merge also keeps completed media and sidecar subtitles when an optional embed fails.
+        let two_dest = root.join("two.mp4");
+        let fallback_prefs = VideoPrefs { embed_subtitles: true, ..VideoPrefs::default() };
+        let bad_sub = vec![("en".into(), "srt".into(), b"not valid srt".to_vec())];
+        let phase = phase::Phase::new(phase::IDLE);
+        let v_in = root.join("two_v.mp4");
+        let a_in = root.join("two_a.mp4");
+        std::fs::copy(&dest, &v_in).unwrap();
+        std::fs::copy(&dest, &a_in).unwrap();
+        let two_res = finish_mux(
+            &ff,
+            MuxInputs::Two { video: &v_in, audio: &a_in },
+            &two_dest,
+            "mp4",
+            &bad_sub,
+            None,
+            &fallback_prefs,
+            &[],
+            None,
+            true,
+            false,
+            true,
+            0,
+            &Stats::default(),
+            &phase,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(two_res, Outcome::Done(_)));
+        assert!(two_dest.exists());
+        assert!(root.join("two.en.srt").exists(), "two-track fallback must keep sidecar subtitles");
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -4548,6 +4640,13 @@ mod tests {
         assert_eq!(normalize_subtitle_lang("en-US"), "eng");
         assert_eq!(normalize_subtitle_lang("ne"), "nep");
         assert_eq!(normalize_subtitle_lang("zh-Hans"), "zho");
+        assert_eq!(normalize_subtitle_lang("bg"), "bul");
+        assert_eq!(normalize_subtitle_lang("sk"), "slk");
+        assert_eq!(normalize_subtitle_lang("hr"), "hrv");
+        assert_eq!(normalize_subtitle_lang("mr"), "mar");
+        assert_eq!(normalize_subtitle_lang("ml"), "mal");
+        assert_eq!(normalize_subtitle_lang("tl"), "tgl");
+        assert_eq!(normalize_subtitle_lang("sw"), "swa");
         assert!(!container_supports_attached_pic("opus"));
         assert!(container_supports_attached_pic("mp4"));
 

@@ -358,6 +358,10 @@ async fn attempt(ctx: &Ctx, i: usize, check_trickle: bool) -> Result<(), Fail> {
 }
 
 async fn run_segment(ctx: &Ctx, i: usize) -> Result<Flow> {
+    run_segment_with(ctx, i, MAX_RETRIES, Duration::from_millis(250)).await
+}
+
+async fn run_segment_with(ctx: &Ctx, i: usize, max_retries: u32, backoff_base: Duration) -> Result<Flow> {
     let mut fails = 0u32;
     let mut trickles = 0u32;
     loop {
@@ -383,7 +387,12 @@ async fn run_segment(ctx: &Ctx, i: usize) -> Result<Flow> {
             }
         };
         fails = if ctx.sched().segs[i].written > before { 1 } else { fails + 1 };
-        if fails > MAX_RETRIES {
+        if fails > max_retries {
+            // Other workers may still be fine (e.g. a server that limits connections
+            // by silently dropping extra sockets): drop this worker, not the download.
+            if ctx.release(i) {
+                return Ok(Flow::Released);
+            }
             return Err(err);
         }
         let fast_tail = fails == 1 && matches!(err, Error::Stalled) && ctx.is_tail();
@@ -391,7 +400,8 @@ async fn run_segment(ctx: &Ctx, i: usize) -> Result<Flow> {
             if fast_tail {
                 Duration::from_millis(50)
             } else {
-                Duration::from_millis((250u64 << (fails - 1).min(6)).min(15_000))
+                let mult = 1u32 << (fails - 1).min(6);
+                backoff_base.saturating_mul(mult).min(Duration::from_secs(15))
             }
         });
         tokio::select! {
@@ -539,5 +549,51 @@ pub(crate) async fn run(
         Some(e) => Err(e),
         None if cancel.is_cancelled() => Ok(Outcome::Paused),
         None => Err(Error::Incomplete { got: stats.downloaded(), total }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn worker_releases_on_retry_exhaustion_when_others_live() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = l.accept().await {
+                drop(s);
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!("sdm-multi-release-{}", std::process::id()));
+        let file = Arc::new(File::create(&tmp).unwrap());
+        let ctx = Ctx {
+            client: crate::client().unwrap(),
+            url: format!("http://{addr}/f.bin"),
+            headers: HeaderMap::new(),
+            total: 2_000_000,
+            if_range: None,
+            limiter: None,
+            file,
+            sched: Mutex::new(Sched {
+                segs: vec![Seg { active: true, ..Seg::new(0, 1_000_000) }, Seg { active: true, ..Seg::new(1_000_000, 2_000_000) }],
+                live: 2,
+                target: 2,
+                last_busy: None,
+            }),
+            stop: CancellationToken::new(),
+            stats: Arc::new(Stats::default()),
+            started: Instant::now(),
+            first: Mutex::new(None),
+        };
+
+        let r2 = run_segment_with(&ctx, 1, 2, Duration::from_millis(5)).await.unwrap();
+        assert!(matches!(r2, Flow::Released), "excess worker should yield instead of failing download");
+        assert_eq!(ctx.sched().live, 1);
+
+        let r1 = run_segment_with(&ctx, 0, 2, Duration::from_millis(5)).await;
+        assert!(r1.is_err(), "last remaining worker exhausting retries must fail cleanly");
+        let _ = std::fs::remove_file(&tmp);
     }
 }
