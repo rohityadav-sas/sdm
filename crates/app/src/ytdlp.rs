@@ -1435,7 +1435,7 @@ fn filtered_cli_headers(headers: &[(String, String)]) -> Vec<(&str, &str)> {
         .collect()
 }
 
-fn temp_netscape_cookies(url: &str, headers: &[(String, String)]) -> Option<TempFileGuard> {
+fn temp_netscape_cookies(url: &str, headers: &[(String, String)]) -> Option<tempfile::TempPath> {
     let cookie_val = headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
@@ -1453,11 +1453,9 @@ fn temp_netscape_cookies(url: &str, headers: &[(String, String)]) -> Option<Temp
         }
         text.push_str(&format!(".{host}\tTRUE\t/\t{secure}\t0\t{name}\t{val}\n"));
     }
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, Relaxed);
-    let path = std::env::temp_dir().join(format!("sdm-cookies-{}-{seq}.txt", std::process::id()));
-    crate::store::write_atomic(&path, text.as_bytes(), true).ok()?;
-    Some(TempFileGuard(path))
+    let mut file = tempfile::Builder::new().prefix("sdm-cookies-").suffix(".txt").tempfile().ok()?;
+    std::io::Write::write_all(&mut file, text.as_bytes()).ok()?;
+    Some(file.into_temp_path())
 }
 
 /// Detect dual-stack networks with blackholed IPv6 so `yt-dlp` (which tries every AAAA record
@@ -1519,9 +1517,9 @@ async fn prefer_ipv4_for_ytdlp(url: &str) -> bool {
     force_v4
 }
 
-fn apply_ytdlp_common(cmd: &mut Command, url: &str, headers: &[(String, String)], cookies: &str, force_ipv4: bool) -> Option<TempFileGuard> {
+fn apply_ytdlp_common(cmd: &mut Command, url: &str, headers: &[(String, String)], cookies: &str, force_ipv4: bool) -> Option<tempfile::TempPath> {
     set_process_group(cmd);
-    cmd.args(["--socket-timeout", "15"]);
+    cmd.args(["--ignore-config", "--encoding", "utf-8", "--socket-timeout", "15"]);
     if force_ipv4 {
         cmd.arg("-4");
     }
@@ -1538,7 +1536,7 @@ fn apply_ytdlp_common(cmd: &mut Command, url: &str, headers: &[(String, String)]
     } else if !c.is_empty() {
         cmd.args(["--cookies-from-browser", c]);
     } else if let Some(guard) = temp_netscape_cookies(url, headers) {
-        cmd.arg("--cookies").arg(&guard.0);
+        cmd.arg("--cookies").arg(&*guard);
         cookie_guard = Some(guard);
     }
     for (k, v) in filtered_cli_headers(headers) {
@@ -1638,7 +1636,7 @@ async fn run_ytdlp_json_once_with_timeout(
     }
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     let _cookie_guard = apply_ytdlp_common(&mut cmd, url, headers, cookies, force_ipv4);
-    cmd.arg(url);
+    cmd.arg("--").arg(url);
 
     let mut child = cmd.spawn().map_err(|e| format!("failed to run yt-dlp: {e}"))?;
     let mut group_guard = ProcessGroupGuard(child.id());
@@ -1658,8 +1656,12 @@ async fn run_ytdlp_json_once_with_timeout(
             let err_fut = async {
                 let mut lines = Vec::new();
                 if let Some(s) = stderr {
-                    let mut lr = BufReader::new(s).lines();
-                    while let Ok(Some(line)) = lr.next_line().await {
+                    use tokio::io::AsyncBufReadExt;
+                    let mut lr = BufReader::new(s);
+                    let mut raw = Vec::new();
+                    while lr.read_until(b'\n', &mut raw).await.unwrap_or(0) > 0 {
+                        let line = String::from_utf8_lossy(&raw).trim_end_matches(&['\r', '\n'][..]).to_string();
+                        raw.clear();
                         if let Some(step) = extraction_step_from_stderr(&line) {
                             set_detail(phase, step);
                         }
@@ -1705,7 +1707,6 @@ async fn run_ytdlp_json(
     phase: Option<&phase::Phase>,
     cancel: &CancellationToken,
 ) -> engine::Result<Option<(Extract, Vec<u8>, Option<String>)>> {
-    let can_upgrade = can_auto_upgrade_ytdlp(ytdlp);
     let requested = cookies.trim();
     let mut initial = if !requested.is_empty() {
         requested.to_string()
@@ -1722,9 +1723,9 @@ async fn run_ytdlp_json(
     }
     let first_err = match run_ytdlp_json_once(ytdlp, url, format_expr, headers, &initial, phase, cancel).await {
         Ok(Some((parsed, raw, stderr_str))) => {
-            if can_upgrade
-                && !extract_has_playable_media(&parsed)
+            if !extract_has_playable_media(&parsed)
                 && stale_ytdlp_signal(&stderr_str)
+                && can_auto_upgrade_ytdlp(ytdlp)
                 && let Ok(new_bin) = upgrade_ytdlp(client, cancel).await
             {
                 *ytdlp = new_bin;
@@ -1748,8 +1749,8 @@ async fn run_ytdlp_json(
         Err(raw_err) => raw_err,
     };
 
-    if can_upgrade
-        && stale_ytdlp_signal(&first_err)
+    if stale_ytdlp_signal(&first_err)
+        && can_auto_upgrade_ytdlp(ytdlp)
         && let Ok(new_bin) = upgrade_ytdlp(client, cancel).await
     {
         *ytdlp = new_bin;
@@ -1776,12 +1777,14 @@ async fn run_ytdlp_json(
             Ok(None) => return Ok(None),
             Err(e2) => effective_err = e2,
         }
-    } else if !initial.is_empty() && is_auth_required_error(&effective_err) {
+    } else if !initial.is_empty()
+        && is_auth_required_error(effective_err.lines().next().unwrap_or(&effective_err))
+    {
         evict_cached_cookie(&initial);
     }
 
     let err_line = effective_err.lines().next().unwrap_or(&effective_err);
-    if is_auth_required_error(&effective_err) || is_auth_required_error(err_line) {
+    if is_auth_required_error(err_line) {
         for (name, key) in crate::install::cookie_browsers() {
             if cancel.is_cancelled() {
                 return Ok(None);
@@ -1951,6 +1954,66 @@ fn format_ffmetadata(chapters: &[(f64, f64, String)], meta: Option<&(String, Opt
     out
 }
 
+fn normalize_subtitle_lang(raw: &str) -> String {
+    let base = raw.trim().split(['-', '_']).next().unwrap_or("").to_ascii_lowercase();
+    let mapped = match base.as_str() {
+        "ar" => "ara",
+        "bn" => "ben",
+        "cs" | "cz" => "ces",
+        "da" => "dan",
+        "de" => "deu",
+        "el" => "ell",
+        "en" => "eng",
+        "es" => "spa",
+        "fa" => "fas",
+        "fi" => "fin",
+        "fr" => "fra",
+        "he" | "iw" => "heb",
+        "hi" => "hin",
+        "hu" => "hun",
+        "id" | "in" => "ind",
+        "it" => "ita",
+        "ja" => "jpn",
+        "ko" => "kor",
+        "ms" => "msa",
+        "nb" | "nn" | "no" => "nor",
+        "ne" => "nep",
+        "nl" => "nld",
+        "pl" => "pol",
+        "pt" => "por",
+        "ro" => "ron",
+        "ru" => "rus",
+        "sv" => "swe",
+        "ta" => "tam",
+        "te" => "tel",
+        "th" => "tha",
+        "tr" => "tur",
+        "uk" => "ukr",
+        "ur" => "urd",
+        "vi" => "vie",
+        "zh" => "zho",
+        _ => "",
+    };
+    if !mapped.is_empty() {
+        mapped.to_string()
+    } else if base.len() == 3 && base.bytes().all(|b| b.is_ascii_lowercase()) {
+        base
+    } else {
+        "und".to_string()
+    }
+}
+
+fn looks_like_mpeg_ts(path: &Path) -> bool {
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let mut buf = [0u8; 377];
+    let n = std::io::Read::read(&mut f, &mut buf).unwrap_or(0);
+    n >= 1 && buf[0] == 0x47 && (n < 189 || buf[188] == 0x47)
+}
+
+fn container_supports_attached_pic(ext: &str) -> bool {
+    matches!(ext, "mp4" | "m4a" | "mov" | "mp3" | "mkv" | "mka")
+}
+
 enum MuxInputs<'a> {
     Two { video: &'a Path, audio: &'a Path },
     One { media: &'a Path },
@@ -1986,7 +2049,7 @@ async fn mux_and_embed(
 
     let mut thumb_input_idx = None;
     let mut thumb_attach_path = None;
-    if let Some((t_bytes, mime)) = thumb {
+    if let Some((t_bytes, mime)) = thumb.filter(|_| container_supports_attached_pic(ext)) {
         let t_ext = if mime == "image/png" { "png" } else { "jpg" };
         let t_path = with_suffix(dest, &format!(".sdm-thumb.{t_ext}"));
         if std::fs::write(&t_path, t_bytes).is_ok() {
@@ -2036,8 +2099,9 @@ async fn mux_and_embed(
         cmd.args([&format!("-disposition:v:{disp_idx}"), "attached_pic"]);
     }
     for (out_s, (si, lang)) in sub_inputs.iter().enumerate() {
+        let iso_lang = normalize_subtitle_lang(lang);
         cmd.args(["-map", &format!("{si}:0")]);
-        cmd.args([&format!("-metadata:s:s:{out_s}"), &format!("language={lang}")]);
+        cmd.args([&format!("-metadata:s:s:{out_s}"), &format!("language={iso_lang}")]);
     }
     if let Some(mi) = meta_input_idx {
         let mi_s = mi.to_string();
@@ -2049,6 +2113,9 @@ async fn mux_and_embed(
     }
 
     cmd.args(["-c:v", "copy", "-c:a", "copy"]);
+    if matches!(ext, "mp4" | "m4a" | "mov") {
+        cmd.args(["-movflags", "+faststart"]);
+    }
     if !sub_inputs.is_empty() {
         let s_codec = if matches!(ext, "mp4" | "m4a" | "mov") {
             "mov_text"
@@ -2770,12 +2837,12 @@ async fn run_subprocess(
     let has_info_file = std::fs::write(&info_path, raw_json).is_ok();
     let _info_guard = has_info_file.then(|| TempFileGuard(info_path.clone()));
 
-    let active_conns = conns.clamp(1, 32);
+    let rate = limiter.rate();
+    // `yt-dlp --limit-rate` applies per fragment worker, so keep -N 1 when capped.
+    let active_conns = if rate > 0 { 1 } else { conns.clamp(1, 32) };
     let mut cmd = Command::new(ytdlp);
     cmd.args([
         "--newline",
-        "--encoding",
-        "utf-8",
         "--no-playlist",
         "--no-warnings",
         "--no-quiet",
@@ -2793,7 +2860,6 @@ async fn run_subprocess(
     if let Some(ff) = ffmpeg {
         cmd.arg("--ffmpeg-location").arg(ff);
     }
-    let rate = limiter.rate();
     if rate > 0 {
         cmd.args(["--limit-rate", &rate.to_string()]);
     }
@@ -2803,7 +2869,7 @@ async fn run_subprocess(
     if has_info_file {
         cmd.arg("--load-info-json").arg(&info_path);
     } else {
-        cmd.arg(url);
+        cmd.arg("--").arg(url);
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -2816,11 +2882,15 @@ async fn run_subprocess(
     let stderr = child.stderr.take().expect("piped stderr");
 
     let err_task = tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
+        use tokio::io::AsyncBufReadExt;
+        let mut reader = BufReader::new(stderr);
+        let mut raw = Vec::new();
         let mut last = String::new();
-        while let Ok(Some(l)) = lines.next_line().await {
-            if !l.trim().is_empty() {
-                last = l;
+        while reader.read_until(b'\n', &mut raw).await.unwrap_or(0) > 0 {
+            let line = String::from_utf8_lossy(&raw).trim().to_string();
+            raw.clear();
+            if !line.is_empty() {
+                last = line;
             }
         }
         last
@@ -3607,21 +3677,30 @@ async fn postprocess_single_media(
     phase: &phase::Phase,
     cancel: &CancellationToken,
 ) -> engine::Result<Outcome> {
-    let has_thumb = prefs.embed_thumbnail && thumb_data.is_some();
+    let has_thumb = prefs.embed_thumbnail && thumb_data.is_some() && container_supports_attached_pic(ext);
     let has_sub_embed = prefs.embed_subtitles && !sub_files.is_empty();
-    let needs_ffmpeg = has_thumb || has_sub_embed || !chapters_arg.is_empty() || meta_arg.is_some();
-    if needs_ffmpeg {
+    let remux_ts = matches!(ext, "mp4" | "m4a" | "mov") && looks_like_mpeg_ts(media_path);
+    let has_embeds = has_thumb || has_sub_embed || !chapters_arg.is_empty() || meta_arg.is_some();
+    if remux_ts || has_embeds {
         let owned_ff;
         if ffmpeg.is_none() {
-            let (_, ff) = ensure_tools(true, phase, cancel).await?;
-            owned_ff = ff;
-            ffmpeg = owned_ff.as_deref();
+            match ensure_tools(true, phase, cancel).await {
+                Ok((_, ff)) => {
+                    owned_ff = ff;
+                    ffmpeg = owned_ff.as_deref();
+                }
+                Err(e) if remux_ts => return Err(e),
+                Err(_) => {}
+            }
         }
         if let Some(ff) = ffmpeg {
             set_stage(phase, phase::MERGING);
             let embed_subs: &[(String, String, Vec<u8>)] = if prefs.embed_subtitles { sub_files } else { &[] };
-            let thumb_slice = thumb_data.as_deref().filter(|_| prefs.embed_thumbnail).map(|t| (t.encoded.as_slice(), t.mime));
-            return match mux_and_embed(
+            let thumb_slice = thumb_data
+                .as_deref()
+                .filter(|_| has_thumb)
+                .map(|t| (t.encoded.as_slice(), t.mime));
+            let res = mux_and_embed(
                 ff,
                 MuxInputs::One { media: media_path },
                 media_path,
@@ -3633,8 +3712,20 @@ async fn postprocess_single_media(
                 has_video,
                 cancel,
             )
-            .await?
-            {
+            .await;
+            let res = match res {
+                Ok(v) => Ok(v),
+                Err(_) if remux_ts && has_embeds => {
+                    mux_and_embed(ff, MuxInputs::One { media: media_path }, media_path, ext, &[], None, &[], None, has_video, cancel).await
+                }
+                Err(_) => {
+                    // Optional post-processing failed: keep the complete media file and save subtitles alongside.
+                    save_subtitles_beside(media_path, sub_files);
+                    set_stage(phase, phase::IDLE);
+                    return Ok(Outcome::Done(media_path.to_path_buf()));
+                }
+            };
+            return match res? {
                 Some(final_p) => {
                     if !prefs.embed_subtitles {
                         save_subtitles_beside(&final_p, sub_files);
@@ -4281,8 +4372,45 @@ mod tests {
             let txt = String::from_utf8_lossy(&probe.stdout);
             assert!(txt.contains("\"attached_pic\": 1"), "missing embedded thumbnail: {txt}");
             assert!(txt.contains("\"codec_name\": \"mov_text\""), "missing embedded subtitle: {txt}");
+            assert!(txt.contains("\"language\": \"eng\""), "2-letter subtitle tag should normalize to ISO 639-2: {txt}");
             assert!(txt.contains("Part 1") && txt.contains("Part 2"), "missing chapters: {txt}");
             assert!(txt.contains("Test Title") && txt.contains("Test Artist"), "missing metadata tags: {txt}");
+        }
+
+        // Verify MPEG-TS disguised as .mp4 is remuxed automatically even with no embeds requested.
+        let ts_mp4 = root.join("ts.mp4");
+        let st_ts = std::process::Command::new(&ff)
+            .args([
+                "-y", "-v", "error",
+                "-f", "lavfi", "-i", "color=c=red:s=64x64:d=1",
+                "-f", "mpegts", "-c:v", "libx264",
+            ])
+            .arg(&ts_mp4)
+            .status()
+            .unwrap();
+        if st_ts.success() {
+            assert!(looks_like_mpeg_ts(&ts_mp4), "fixture must start as MPEG-TS");
+            let plain_prefs = VideoPrefs::default();
+            let phase = phase::Phase::new(phase::IDLE);
+            let res = postprocess_single_media(
+                Some(&ff),
+                &ts_mp4,
+                "mp4",
+                true,
+                &[],
+                None,
+                &plain_prefs,
+                &[],
+                None,
+                0,
+                &Stats::default(),
+                &phase,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(res, Outcome::Done(_)));
+            assert!(!looks_like_mpeg_ts(&ts_mp4), "output .mp4 must be remuxed out of MPEG-TS");
         }
 
         let _ = std::fs::remove_dir_all(&root);
@@ -4416,12 +4544,31 @@ mod tests {
         assert!(formatted.to_ascii_lowercase().contains("browser"));
         assert!(is_auth_required_error(&formatted));
 
+        assert_eq!(normalize_subtitle_lang("en"), "eng");
+        assert_eq!(normalize_subtitle_lang("en-US"), "eng");
+        assert_eq!(normalize_subtitle_lang("ne"), "nep");
+        assert_eq!(normalize_subtitle_lang("zh-Hans"), "zho");
+        assert!(!container_supports_attached_pic("opus"));
+        assert!(container_supports_attached_pic("mp4"));
+
         let hdrs = vec![("Cookie".into(), "SID=abc123; HSID=xyz".into())];
+        #[cfg(unix)]
+        let tmp_mode_before = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(std::env::temp_dir()).unwrap().permissions().mode() & 0o7777
+        };
         let guard = temp_netscape_cookies("https://www.youtube.com/watch?v=dQw4w9WgXcQ", &hdrs).unwrap();
-        let txt = std::fs::read_to_string(&guard.0).unwrap();
+        let txt = std::fs::read_to_string(&*guard).unwrap();
         assert!(txt.contains(".www.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc123"));
         assert!(txt.contains("HSID\txyz"));
-        let p = guard.0.clone();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&*guard).unwrap().permissions().mode() & 0o777, 0o600);
+            let tmp_mode_after = std::fs::metadata(std::env::temp_dir()).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(tmp_mode_after, tmp_mode_before, "temp cookie file must not change temp_dir permissions");
+        }
+        let p = guard.to_path_buf();
         drop(guard);
         assert!(!p.exists());
 
@@ -4436,6 +4583,92 @@ mod tests {
         assert_eq!(cached_cookie_for_url("https://www.youtube.com/watch?v=abc").as_deref(), Some("firefox"));
         evict_cached_cookie("firefox");
         assert_eq!(cached_cookie_for_url("https://www.youtube.com/watch?v=abc"), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn debug_cookies_line_does_not_trigger_auth_sweep_and_rate_limit_forces_single_worker() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("sdm-yt-debug-rate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. Non-auth 404 with `--cookies` printed in `-v` debug config must not be treated as auth error.
+        let calls = root.join("calls");
+        let mut yt_dbg = root.join("yt-dbg");
+        std::fs::write(
+            &yt_dbg,
+            format!(
+                "#!/bin/sh\nprintf '1' >> \"{}\"\necho '[debug] Command-line config: [\"--cookies\", \"/tmp/c.txt\"]' >&2\necho 'ERROR: HTTP Error 404: Not Found' >&2\nexit 1\n",
+                calls.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&yt_dbg, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let client = engine::client().unwrap();
+        let cancel = CancellationToken::new();
+        let Err(err) = run_ytdlp_json(
+            &client,
+            &mut yt_dbg,
+            "https://example.com/v1",
+            None,
+            &[("Cookie".into(), "a=1".into())],
+            "",
+            None,
+            &cancel,
+        )
+        .await
+        else {
+            panic!("expected 404 error");
+        };
+        assert!(err.to_string().contains("404"), "expected clean 404 error, got: {err}");
+        assert_eq!(std::fs::read_to_string(&calls).unwrap_or_default().len(), 1, "must not sweep browser cookies on 404");
+
+        // 2. Rate-limited subprocess fallback must clamp `-N` to 1.
+        let args_log = root.join("sub-args");
+        let out_file = root.join("out.mp4");
+        let yt_sub = root.join("yt-sub");
+        std::fs::write(
+            &yt_sub,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nprintf 'ok' > \"{}\"\nprintf 'SDM_FILE:{}\\n'\n",
+                args_log.display(),
+                out_file.display(),
+                out_file.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&yt_sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let res = run_subprocess(
+            &yt_sub,
+            None,
+            "https://example.com/hls.m3u8",
+            br#"{"id":"s1","title":"Sub","ext":"mp4"}"#,
+            HashMap::new(),
+            8,
+            "best",
+            &[],
+            "",
+            &out_file,
+            "mp4",
+            RateLimiter::new(204_800),
+            Arc::new(Stats::default()),
+            Arc::new(phase::Phase::new(phase::IDLE)),
+            0,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(res, Outcome::Done(_)));
+        let args_txt = std::fs::read_to_string(&args_log).unwrap();
+        assert!(args_txt.lines().any(|l| l == "--limit-rate"), "missing --limit-rate: {args_txt}");
+        let n_val = args_txt.lines().skip_while(|l| *l != "-N").nth(1);
+        assert_eq!(n_val, Some("1"), "rate-limited subprocess must use -N 1, got args:\n{args_txt}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]

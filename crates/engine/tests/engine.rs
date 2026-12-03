@@ -573,3 +573,146 @@ async fn resume_single_large_segment_uses_multiple_workers() {
     assert_eq!(std::fs::read(&out).unwrap(), expected(4_000_000));
     assert!(srv.hits() >= 2, "single large remaining segment should split across idle workers (hits={})", srv.hits());
 }
+
+fn parse_range_header(req: &str, total: u64) -> (u64, u64) {
+    req.lines()
+        .find_map(|l| l.strip_prefix("Range: bytes=").or_else(|| l.strip_prefix("range: bytes=")))
+        .and_then(|r| {
+            let (a, b) = r.trim().split_once('-')?;
+            let start = a.parse::<u64>().ok()?;
+            let end = if b.is_empty() { total - 1 } else { b.parse::<u64>().ok()?.min(total - 1) };
+            Some((start, end))
+        })
+        .unwrap_or((0, total - 1))
+}
+
+#[tokio::test]
+async fn transient_connect_errors_preserve_pool() {
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let total: u64 = 8_000_000;
+    let body = Arc::new(expected(total));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let active_after_drops = Arc::new(AtomicUsize::new(0));
+    let peak_after_drops = Arc::new(AtomicUsize::new(0));
+
+    tokio::spawn({
+        let body = body.clone();
+        let hits = hits.clone();
+        let active = active_after_drops.clone();
+        let peak = peak_after_drops.clone();
+        async move {
+            loop {
+                let Ok((mut s, _)) = l.accept().await else { break };
+                let n = hits.fetch_add(1, SeqCst);
+                let body = body.clone();
+                let active = active.clone();
+                let peak = peak.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let k = s.read(&mut buf).await.unwrap_or(0);
+                    let req_txt = String::from_utf8_lossy(&buf[..k]);
+                    // Probe (n == 0) answers with headers + 64 KiB then closes early so all workers reconnect;
+                    // requests 1..=8 drop immediately so workers hit transient send errors >= 2x.
+                    if (1..=8).contains(&n) {
+                        return;
+                    }
+                    let (start, end) = parse_range_header(&req_txt, total);
+                    let count = n > 8;
+                    if count {
+                        let cur = active.fetch_add(1, SeqCst) + 1;
+                        peak.fetch_max(cur, SeqCst);
+                    }
+                    let len = end - start + 1;
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+                    );
+                    if s.write_all(head.as_bytes()).await.is_ok() {
+                        if n == 0 {
+                            let _ = s.write_all(&body[start as usize..(start as usize + 65536).min(end as usize + 1)]).await;
+                        } else {
+                            // Paced writes keep healthy connections overlapping so we measure live concurrency.
+                            let slice = &body[start as usize..=end as usize];
+                            for chunk in slice.chunks(32 * 1024) {
+                                if s.write_all(chunk).await.is_err() {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(2)).await;
+                            }
+                        }
+                    }
+                    if count {
+                        active.fetch_sub(1, SeqCst);
+                    }
+                });
+            }
+        }
+    });
+
+    let dir = tmp("transient-drop");
+    let r = Request { connections: 4, ..Request::new(format!("http://{addr}/file.bin"), Target::Dir(dir)) };
+    let out = fetch_req(&r).await.unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), *body);
+    assert!(
+        peak_after_drops.load(SeqCst) >= 3,
+        "pool should stay parallel after transient send drops (peak={})",
+        peak_after_drops.load(SeqCst)
+    );
+}
+
+#[tokio::test]
+async fn mid_download_file_changed_preserves_partial_for_resume() {
+    use std::sync::atomic::AtomicBool;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let total: u64 = 4_000_000;
+    let body = Arc::new(expected(total));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let spoof_200 = Arc::new(AtomicBool::new(true));
+
+    tokio::spawn({
+        let body = body.clone();
+        let spoof_200 = spoof_200.clone();
+        async move {
+            loop {
+                let Ok((mut s, _)) = l.accept().await else { break };
+                let body = body.clone();
+                let spoof_200 = spoof_200.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let k = s.read(&mut buf).await.unwrap_or(0);
+                    let req_txt = String::from_utf8_lossy(&buf[..k]);
+                    let has_if_range = req_txt.to_ascii_lowercase().contains("if-range:");
+                    // Simulate one edge node erroneously answering 200 OK to an If-Range range request.
+                    if has_if_range && spoof_200.swap(false, SeqCst) {
+                        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                        return;
+                    }
+                    let (start, end) = parse_range_header(&req_txt, total);
+                    let len = end - start + 1;
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+                    );
+                    if s.write_all(head.as_bytes()).await.is_ok() {
+                        let _ = s.write_all(&body[start as usize..=end as usize]).await;
+                    }
+                });
+            }
+        }
+    });
+
+    let dir = tmp("ifrange-keep");
+    let r = Request { connections: 2, ..Request::new(format!("http://{addr}/clip.bin"), Target::Dir(dir.clone())) };
+    let err = fetch_req(&r).await.unwrap_err();
+    assert!(matches!(err, Error::FileChanged), "expected FileChanged, got {err}");
+    assert!(!no_partials(&dir), "partial .part and .part.json must survive for re-validation");
+
+    // Retrying against the healthy edge node completes using the saved progress.
+    let out = fetch_req(&r).await.unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), *body);
+    assert!(no_partials(&dir));
+}

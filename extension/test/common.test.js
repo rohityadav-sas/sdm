@@ -134,6 +134,8 @@ test('right-click "Download with SDM" sends the link with the page as referer', 
   assert.equal(calls.native[0].msg.headers.Referer, 'https://example.com/downloads');
   assert.deepEqual(calls.cancel, []);
   assert.equal(await V.captureLink('javascript:alert(1)', ''), false);
+  assert.equal(await V.captureLink('https://example.com/secret.bin', 'https://example.com/', { incognito: true }), false);
+  assert.equal(calls.native.length, 1);
 });
 
 test('ping reports the version, or the reason it failed', async () => {

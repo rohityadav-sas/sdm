@@ -29,7 +29,7 @@ Flow:
    - dynamic splitting: an idle worker takes half of the largest remaining segment (only if >= 512 KiB remain),
    - `Busy` (429/503 with `Retry-After` capped at 30 s, connect failures, timeouts) makes the worker give its segment back and exit, so the pool shrinks when a server limits connections; other transient errors are retried up to `MAX_RETRIES`,
    - a 200 reply to a Range request (`RangeIgnored`) or a wrong `Content-Range` (`WrongRange`) is fatal,
-   - state (`.part.json`: URL, size, ETag, Last-Modified, remaining ranges) is saved every second and on pause; if URL, size or validators no longer match, the old partial data is not reused.
+   - state (`.part.json`: URL, size, ETag, Last-Modified, remaining ranges) is saved every 5 s and on pause; if URL, size or validators no longer match, the old partial data is not reused.
 4. Fallback single-connection path (`single.rs`): unknown size or no range support.
 5. `RateLimiter` (shared, bytes/s) can cap all downloads together.
 

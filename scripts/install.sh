@@ -117,9 +117,16 @@ method="prebuilt binary"
 # ---------------------------------------------------------------------------
 # Download, verify, install
 # ---------------------------------------------------------------------------
-step "Downloading $asset"
+has_prebuilt=0
+case "$os-$arch" in
+  linux-x86_64|macos-arm64) has_prebuilt=1 ;;
+esac
 
-if fetch "$base/$asset" "$tmp/$asset" 1; then
+if [ "$has_prebuilt" = 1 ]; then
+  step "Downloading $asset"
+fi
+
+if [ "$has_prebuilt" = 1 ] && fetch "$base/$asset" "$tmp/$asset" 1; then
   step "Verifying integrity"
   fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" || die "the release has no SHA256SUMS"
   line=$(grep " $asset\$" "$tmp/SHA256SUMS" || true)
@@ -133,7 +140,11 @@ if fetch "$base/$asset" "$tmp/$asset" 1; then
   mv -f "$tmp/$asset" "$dir/sdm"
 elif have cargo; then
   method="built from source"
-  warn "could not fetch prebuilt $asset"
+  if [ "$has_prebuilt" = 1 ]; then
+    warn "could not fetch prebuilt $asset"
+  else
+    info "no prebuilt release binary for $os-$arch"
+  fi
   step "Building from source with cargo"
   info "this can take a few minutes"
   cargo install --locked --git "https://github.com/$repo" --root "$HOME/.local" sdm-app

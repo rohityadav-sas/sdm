@@ -178,8 +178,9 @@
   }
 
   /** "Download with SDM" from the right-click menu. */
-  async function captureLink(url, pageUrl) {
+  async function captureLink(url, pageUrl, opts) {
     if (!/^https?:\/\//i.test(url || '')) return false;
+    if (opts && opts.incognito) return false;
     const payload = await buildPayload(url, { referrer: pageUrl });
     try {
       const reply = await sendNative(payload);

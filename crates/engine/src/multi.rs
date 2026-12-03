@@ -7,7 +7,7 @@
 //! is visible to a worker that will still look for work.
 
 use crate::probe::Probe;
-use crate::state::{Meta, Paths, check_space, discard, finish, preallocate, save_meta};
+use crate::state::{Meta, Paths, check_space, finish, preallocate, save_meta};
 use crate::{ConnGuard, Error, Outcome, RateLimiter, Request, Result, Stats};
 use reqwest::header::{CONTENT_RANGE, HeaderMap, IF_RANGE, RANGE, RETRY_AFTER};
 use reqwest::{Client, Response, StatusCode};
@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 const BUF: usize = 512 * 1024; // per-connection write buffer
 const FLUSH_EVERY: Duration = Duration::from_millis(250); // keeps progress smooth on slow links
 const SYNC_EVERY: Duration = Duration::from_secs(5);
+const RAMP_EVERY: Duration = Duration::from_secs(5);
 const HEADER_STALL: Duration = Duration::from_secs(8); // connect + response headers
 const TAIL_HEADER_STALL: Duration = Duration::from_secs(4); // faster connect retry when down to 1-2 connections
 const BODY_STALL: Duration = Duration::from_secs(10); // silence mid-body while several sockets run
@@ -52,6 +53,9 @@ struct Sched {
     segs: Vec<Seg>,
     /// Workers still running; shrinks when the server limits connections.
     live: usize,
+    /// Target worker count to recover toward after transient 429/503 pushback clears.
+    target: usize,
+    last_busy: Option<Instant>,
 }
 
 impl Sched {
@@ -80,6 +84,17 @@ impl Sched {
 
     fn remaining(&self) -> Vec<[u64; 2]> {
         self.segs.iter().filter(|s| s.written < s.end).map(|s| [s.written, s.end]).collect()
+    }
+
+    fn can_add_worker(&self) -> bool {
+        if self.live == 0 || self.live >= self.target {
+            return false;
+        }
+        if self.last_busy.is_some_and(|t| t.elapsed() < RAMP_EVERY) {
+            return false;
+        }
+        self.segs.iter().any(|s| !s.active && s.written < s.end)
+            || self.segs.iter().filter(|s| s.active).any(|s| s.end.saturating_sub(s.pos) >= MIN_SPLIT)
     }
 }
 
@@ -150,6 +165,7 @@ impl Ctx {
     /// Give segment `i` back and stop this worker (never the last one).
     fn release(&self, i: usize) -> bool {
         let mut s = self.sched();
+        s.last_busy = Some(Instant::now());
         if s.live <= 1 {
             return false;
         }
@@ -162,7 +178,7 @@ impl Ctx {
 enum Fail {
     /// Retrying won't help (bad status, wrong range, disk error).
     Fatal(Error),
-    /// The server pushed back on this connection (429/503/connect timeout).
+    /// The server pushed back on this connection count (429/503).
     Busy(Option<Duration>, Error),
     /// A tail connection slowed to a crawl while the rest of the download was fast.
     Trickle,
@@ -232,8 +248,8 @@ async fn connect(ctx: &Ctx, pos: u64, end: u64) -> Result<Option<Response>, Fail
         _ = ctx.stop.cancelled() => Ok(None),
         r = req => match r {
             Ok(Ok(r)) => Ok(Some(r)),
-            Ok(Err(e)) => Err(Fail::Busy(None, e.into())),
-            Err(_) => Err(Fail::Busy(None, Error::Stalled)),
+            Ok(Err(e)) => Err(Fail::Retry(e.into())),
+            Err(_) => Err(Fail::Retry(Error::Stalled)),
         },
     }
 }
@@ -459,7 +475,7 @@ pub(crate) async fn run(
         if_range,
         limiter: req.limiter.clone(),
         file: Arc::new(file),
-        sched: Mutex::new(Sched { segs, live: workers }),
+        sched: Mutex::new(Sched { segs, live: workers, target: workers, last_busy: None }),
         stop: cancel.child_token(),
         stats: stats.clone(),
         started: Instant::now(),
@@ -473,6 +489,8 @@ pub(crate) async fn run(
     }
     let mut save = tokio::time::interval(SYNC_EVERY);
     save.tick().await;
+    let mut ramp = tokio::time::interval(RAMP_EVERY);
+    ramp.tick().await;
     let mut err = None;
     loop {
         tokio::select! {
@@ -481,6 +499,16 @@ pub(crate) async fn run(
                 let file = ctx.file.clone();
                 if matches!(tokio::task::spawn_blocking(move || file.sync_data()).await, Ok(Ok(()))) {
                     let _ = save_meta(&paths.meta, &snapshot).await;
+                }
+            }
+            _ = ramp.tick() => {
+                if err.is_none() && !cancel.is_cancelled() {
+                    let mut s = ctx.sched();
+                    if s.can_add_worker() {
+                        s.live += 1;
+                        drop(s);
+                        set.spawn(worker(ctx.clone()));
+                    }
                 }
             }
             r = set.join_next() => match r {
@@ -501,11 +529,8 @@ pub(crate) async fn run(
         drop(ctx); // close the file before renaming (required on Windows)
         return finish(paths).await;
     }
-    if matches!(err, Some(Error::FileChanged)) {
-        drop(ctx);
-        discard(&paths.dest);
-        return Err(err.unwrap());
-    }
+    // Keep partial data and state even on FileChanged; the next probe discards it
+    // only if the server's validators confirm the file really changed.
     // Stopping: make the data durable before the state that describes it.
     let file = ctx.file.clone();
     let _ = tokio::task::spawn_blocking(move || file.sync_data()).await;

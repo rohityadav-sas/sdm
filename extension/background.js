@@ -77,10 +77,11 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
   if (api.runtime.onStartup) api.runtime.onStartup.addListener(setupMenu);
 
   if (api.contextMenus && api.contextMenus.onClicked) {
-    api.contextMenus.onClicked.addListener((info) => {
+    api.contextMenus.onClicked.addListener((info, tab) => {
       if (info.menuItemId !== 'sdm-download') return;
+      if (tab && tab.incognito) return;
       const target = [info.linkUrl, info.srcUrl, info.pageUrl].find(V.isCapturableUrl);
-      if (target) V.captureLink(target, info.pageUrl).catch(() => {});
+      if (target) V.captureLink(target, info.pageUrl, { incognito: Boolean(tab && tab.incognito) }).catch(() => {});
     });
   }
 })();

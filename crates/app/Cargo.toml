@@ -25,6 +25,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 slint = { workspace = true, features = ["std", "backend-winit", "renderer-femtovg", "renderer-software", "compat-1-18", "unstable-winit-030"] }
+tempfile.workspace = true
 tokio = { workspace = true, features = ["process", "io-util"] }
 
 [build-dependencies]
