@@ -332,12 +332,14 @@ pub(crate) struct Ctl {
     save: Timer,
     settings: Timer,
     update_timer: Timer,
+    update_progress_timer: Timer,
     /// The window was closed while downloads keep running.
     background: bool,
     /// Recent total speed (bytes/s), for the sparkline.
     speeds: VecDeque<f32>,
     last_sample: Instant,
     pending_update: Option<update::UpdateInfo>,
+    update_tracker: Option<update::UpdateTracker>,
     /// Start the (updated) executable again once the event loop has ended.
     restart: bool,
     /// Last sensible window size (a minimised window reports a tiny one).
@@ -1560,6 +1562,7 @@ impl Ctl {
         self.save.stop();
         self.settings.stop();
         self.update_timer.stop();
+        self.update_progress_timer.stop();
         self.shutdown_jobs();
         // Release IPC socket + sdm.lock handle before deleting data_dir (critical on Windows).
         drop(self.ipc.take());
@@ -1661,6 +1664,16 @@ impl Ctl {
         }
     }
 
+    fn sync_update_progress(&mut self) {
+        let Some(tracker) = &mut self.update_tracker else { return };
+        let snap = tracker.snapshot(Instant::now());
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_update_status(snap.status.into());
+            ui.set_update_progress(snap.fraction);
+            ui.set_update_badge(snap.badge.into());
+        }
+    }
+
     fn check_update(&mut self, silent: bool) {
         if !silent {
             self.set_update(UpdateState::Checking, "Checking for updates…");
@@ -1708,17 +1721,34 @@ impl Ctl {
     }
 
     fn apply_update(&mut self) {
+        if self.update_tracker.is_some() {
+            return;
+        }
         let Some(info) = self.pending_update.clone() else { return self.check_update(false) };
-        self.set_update(UpdateState::Updating, &format!("Downloading v{}…", info.latest));
+        let progress = Arc::new(update::UpdateProgress::new());
+        self.update_tracker = Some(update::UpdateTracker::new(info.latest.clone(), progress.clone()));
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_update_state(UpdateState::Updating);
+        }
+        self.sync_update_progress();
+        self.update_progress_timer.start(TimerMode::Repeated, Duration::from_millis(200), || with_ctl(|c| c.sync_update_progress()));
+
         let client = self.client.clone();
         self.rt.spawn(async move {
-            let res = update::apply(&client, &info).await.map_err(|e| format!("{e:#}"));
+            let res = update::apply_with_progress(&client, &info, &progress).await.map_err(|e| format!("{e:#}"));
             let _ = slint::invoke_from_event_loop(move || {
-                with_ctl(move |c| match res {
-                    Ok(()) => c.set_update(UpdateState::Updated, &format!("Updated to v{}! Restart to apply.", info.latest)),
-                    Err(e) => {
-                        c.set_update(UpdateState::Failed, &format!("Update failed: {e}"));
-                        c.toast(&format!("Update failed: {e}"));
+                with_ctl(move |c| {
+                    c.update_progress_timer.stop();
+                    c.update_tracker = None;
+                    if let Some(ui) = c.ui.upgrade() {
+                        ui.set_update_progress(if res.is_ok() { 1.0 } else { 0.0 });
+                    }
+                    match res {
+                        Ok(()) => c.set_update(UpdateState::Updated, &format!("Updated to v{}! Restart to apply.", info.latest)),
+                        Err(e) => {
+                            c.set_update(UpdateState::Failed, &format!("Update failed: {e}"));
+                            c.toast(&format!("Update failed: {e}"));
+                        }
                     }
                 })
             });
@@ -1888,10 +1918,12 @@ impl App {
             save: Timer::default(),
             settings: Timer::default(),
             update_timer: Timer::default(),
+            update_progress_timer: Timer::default(),
             background: false,
             speeds: VecDeque::new(),
             last_sample: Instant::now(),
             pending_update: None,
+            update_tracker: None,
             restart: false,
             win_size: (s.window_width, s.window_height),
             video_inspect: None,

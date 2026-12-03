@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { Button, Toggle, ConnSlider, Segmented, Card } from "components.slint";
+import { Button, Toggle, ConnSlider, Segmented, Card, ProgressBar } from "components.slint";
 import { UpdateState, ExtState } from "types.slint";
 
 // A titled group of rows inside a card.
@@ -15,6 +15,7 @@ component Group inherits VerticalLayout {
 component Row inherits Rectangle {
     in property <string> title;
     in property <string> value;
+    in property <float> progress: -1;
     in property <bool> divider: true;
     min-height: 56px;
     if root.divider : Rectangle { y: 0; height: 1px; background: Theme.separator; }
@@ -27,8 +28,10 @@ component Row inherits Rectangle {
         VerticalLayout {
             alignment: center;
             horizontal-stretch: 1;
+            spacing: 4px;
             Text { text: root.title; color: Theme.fg; font-size: 15px; overflow: elide; }
             if root.value != "" : Text { text: root.value; color: Theme.dim; font-size: 13px; wrap: word-wrap; }
+            if root.progress >= 0 : ProgressBar { value: root.progress; }
         }
         VerticalLayout { alignment: center; @children }
     }
@@ -135,6 +138,8 @@ export component PreferencesPage inherits Rectangle {
     in property <string> version;
     in property <string> update-status;
     in property <UpdateState> update-state;
+    in property <float> update-progress: 0;
+    in property <string> update-badge: "Updating…";
     callback browse();
     callback theme-changed(int);
     callback setup-ytdlp();
@@ -222,11 +227,12 @@ export component PreferencesPage inherits Rectangle {
             Row {
                 title: "Software update";
                 value: root.update-status;
+                progress: root.update-state == UpdateState.updating ? root.update-progress : -1;
                 divider: true;
                 if root.update-state == UpdateState.idle : Button { text: "Check for Updates"; clicked => { root.check-update(); } }
                 if root.update-state == UpdateState.checking : Text { text: "Checking…"; color: Theme.dim; font-size: 13px; vertical-alignment: center; }
                 if root.update-state == UpdateState.available : Button { text: "Update Now"; suggested: true; clicked => { root.apply-update(); } }
-                if root.update-state == UpdateState.updating : Text { text: "Updating…"; color: Theme.accent-text; font-size: 13px; font-weight: 700; vertical-alignment: center; }
+                if root.update-state == UpdateState.updating : Text { text: root.update-badge; color: Theme.accent-text; font-size: 13px; font-weight: 700; vertical-alignment: center; }
                 if root.update-state == UpdateState.updated : Button { text: "Restart Now"; suggested: true; clicked => { root.restart-app(); } }
                 if root.update-state == UpdateState.failed : Button { text: "Retry"; clicked => { root.check-update(); } }
             }

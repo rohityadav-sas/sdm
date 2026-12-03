@@ -128,6 +128,8 @@ export component MainWindow inherits Window {
     in property <string> version: "";
     in property <string> update-status: "";
     in property <UpdateState> update-state;
+    in property <float> update-progress: 0;
+    in property <string> update-badge: "Updating…";
 
     callback add-quick(string);
     callback add-advanced(string, string, int, int) -> bool;
@@ -410,6 +412,8 @@ export component MainWindow inherits Window {
                             version: root.version;
                             update-status: root.update-status;
                             update-state: root.update-state;
+                            update-progress: root.update-progress;
+                            update-badge: root.update-badge;
                             browse => { root.browse-folder(false); }
                             theme-changed(i) => { root.settings-changed(); }
                             setup-ytdlp => { root.setup-ytdlp(); }
