@@ -122,7 +122,9 @@ pub fn run() {
             Ok(m) => {
                 let what = match &m.req {
                     Request::Add { url, .. } => format!("add {}", safe_url_for_log(url)),
-                    other => format!("{other:?}").to_lowercase(),
+                    Request::Ping => "ping".into(),
+                    Request::Show => "show".into(),
+                    Request::Quit => "quit".into(),
                 };
                 let r = handle(&dir, m);
                 log(&dir, &format!("{what} -> ok={} {}", r.ok, r.error.as_deref().unwrap_or_default()));
