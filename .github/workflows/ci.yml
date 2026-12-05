@@ -131,12 +131,12 @@ jobs:
           rustc -O target/rustc_wrap.rs -o "target/rustc_wrap$ext"
           extra=""
           if [ "$RUNNER_OS" = Linux ]; then
-            extra="-C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=safe"
+            extra="-Cforce-unwind-tables=no -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=safe"
           elif [ "$RUNNER_OS" = macOS ]; then
-            extra="-C link-arg=-Wl,-dead_strip"
+            extra="-Cforce-unwind-tables=no -C link-arg=-Wl,-dead_strip"
           fi
           RUSTC_WRAPPER="${GITHUB_WORKSPACE}/target/rustc_wrap$ext" \
-          RUSTFLAGS="-Zunstable-options -Cpanic=immediate-abort -Zlocation-detail=none -Zfmt-debug=none -Cforce-unwind-tables=no $extra" \
+          RUSTFLAGS="-Zunstable-options -Cpanic=immediate-abort -Zlocation-detail=none -Zfmt-debug=none $extra" \
             cargo build --release -p sdm-app --locked \
               --target "${{ matrix.triple }}" \
               -Z build-std=std,panic_abort \
