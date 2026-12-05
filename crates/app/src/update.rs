@@ -4,8 +4,7 @@
 //! executable.
 
 use crate::format::{fmt_eta, fmt_size, fmt_speed};
-use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
+use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::io::{IsTerminal, Write};
@@ -56,18 +55,6 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
     matches!((version(latest), version(current)), (Some(l), Some(c)) if l > c)
 }
 
-#[derive(Deserialize)]
-struct Release {
-    tag_name: String,
-    assets: Vec<Asset>,
-}
-
-#[derive(Deserialize)]
-struct Asset {
-    name: String,
-    browser_download_url: String,
-}
-
 /// Can we replace our own executable (not installed in a system directory)?
 pub fn check_permissions() -> Result<()> {
     let exe = exe().context("Cannot locate the running executable")?;
@@ -80,27 +67,39 @@ pub fn check_permissions() -> Result<()> {
     Ok(())
 }
 
-/// Ask GitHub for the latest release.
+/// Ask GitHub for the latest release via redirect + `SHA256SUMS` (avoids REST API rate limits).
 pub async fn check(client: &engine::Client) -> Result<UpdateInfo> {
     let repo = std::env::var("SDM_UPDATE_REPO").unwrap_or_else(|_| GITHUB_REPO.into());
-    let resp = client.get(format!("https://api.github.com/repos/{repo}/releases/latest")).send().await.context("Could not reach GitHub")?;
-    if resp.status() == engine::StatusCode::NOT_FOUND {
-        bail!("No published releases yet");
-    }
-    let body = resp.error_for_status()?.bytes().await?;
-    let release: Release = serde_json::from_slice(&body).context("Unexpected answer from GitHub")?;
-    let latest = release.tag_name.trim_start_matches('v').to_string();
-    let is_newer = is_newer(&latest, CURRENT);
+    let base = if repo.starts_with("http://") || repo.starts_with("https://") {
+        repo.trim_end_matches('/').to_string()
+    } else {
+        format!("https://github.com/{repo}")
+    };
+    check_from(client, &base, CURRENT).await
+}
+
+async fn check_from(client: &engine::Client, repo_base: &str, current: &str) -> Result<UpdateInfo> {
+    let tag = crate::tools::resolve_github_latest_tag(client, repo_base)
+        .await
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let latest = tag.trim_start_matches('v').to_string();
+    let is_newer = is_newer(&latest, current);
     let (mut url, mut sha256) = (String::new(), String::new());
     if is_newer {
         let name = asset_name().context("No builds for this platform")?;
-        let find = |n: &str| release.assets.iter().find(|a| a.name == n).map(|a| a.browser_download_url.clone());
-        url = find(&name).with_context(|| format!("The release has no {name}"))?;
-        let sums = client.get(find("SHA256SUMS").context("The release has no SHA256SUMS")?).send().await?.error_for_status()?.text().await?;
-        sha256 = sums
-            .lines()
-            .find_map(|l| l.split_once(char::is_whitespace).filter(|(_, n)| n.trim().trim_start_matches('*') == name).map(|(h, _)| h.to_lowercase()))
+        let base = repo_base.trim_end_matches('/');
+        let sums_url = format!("{base}/releases/download/{tag}/SHA256SUMS");
+        let resp = tokio::time::timeout(Duration::from_secs(20), client.get(&sums_url).send())
+            .await
+            .context("Could not reach GitHub")?
+            .context("Could not reach GitHub")?;
+        if resp.status() == engine::StatusCode::NOT_FOUND {
+            anyhow::bail!("The release has no SHA256SUMS");
+        }
+        let sums = resp.error_for_status()?.text().await?;
+        sha256 = crate::tools::parse_sha256_sums(&sums, &name)
             .with_context(|| format!("SHA256SUMS has no entry for {name}"))?;
+        url = format!("{base}/releases/download/{tag}/{name}");
     }
     Ok(UpdateInfo { latest, is_newer, url, sha256 })
 }
@@ -486,5 +485,64 @@ mod tests {
         assert_eq!(s4.badge, "Installing…");
         assert_eq!(s4.fraction, 1.0);
         assert!(s4.status.contains("Installing"));
+    }
+
+    #[tokio::test]
+    async fn check_from_resolves_redirect_and_checksums_without_github_api() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let asset = asset_name().unwrap();
+        let expected_hash = "a".repeat(64);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sums_body = format!("{expected_hash}  {asset}\n");
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let sums = sums_body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = sock.read(&mut buf).await else { return };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut parts = req.lines().next().unwrap_or("").split_whitespace();
+                    let method = parts.next().unwrap_or("GET");
+                    let path = parts.next().unwrap_or("/");
+                    match path {
+                        "/releases/latest" => {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 302 Found\r\nLocation: /releases/tag/v9.9.9\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        }
+                        "/releases/tag/v9.9.9" => {
+                            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                        }
+                        "/releases/download/v9.9.9/SHA256SUMS" => {
+                            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", sums.len());
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            if method != "HEAD" {
+                                let _ = sock.write_all(sums.as_bytes()).await;
+                            }
+                        }
+                        _ => {
+                            let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = engine::client().unwrap();
+        let base = format!("http://{addr}");
+        let info = check_from(&client, &base, "1.0.0").await.unwrap();
+        assert!(info.is_newer);
+        assert_eq!(info.latest, "9.9.9");
+        assert_eq!(info.sha256, expected_hash);
+        assert_eq!(info.url, format!("{base}/releases/download/v9.9.9/{asset}"));
+
+        let up_to_date = check_from(&client, &base, "9.9.9").await.unwrap();
+        assert!(!up_to_date.is_newer);
+
+        srv.abort();
     }
 }

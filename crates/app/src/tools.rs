@@ -245,21 +245,31 @@ fn deno_asset_name() -> &'static str {
     }
 }
 
-async fn resolve_github_latest_tag(client: &Client, repo_base: &str) -> Result<String, String> {
+pub(crate) async fn resolve_github_latest_tag(client: &Client, repo_base: &str) -> Result<String, String> {
     let latest_url = format!("{repo_base}/releases/latest");
     let resp = match tokio::time::timeout(Duration::from_secs(15), client.head(&latest_url).send()).await {
         Ok(Ok(r)) if r.status().is_success() => r,
-        _ => tokio::time::timeout(
-            Duration::from_secs(15),
-            client.get(&latest_url).header("range", "bytes=0-0").send(),
-        )
-        .await
-        .map_err(|_| "Timed out resolving latest release".to_string())?
-        .map_err(|e| format!("Failed checking latest release: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("Failed checking latest release: {e}"))?,
+        Ok(Ok(r)) if r.status() == engine::StatusCode::NOT_FOUND => {
+            return Err("No published releases yet".into());
+        }
+        _ => {
+            let r = tokio::time::timeout(
+                Duration::from_secs(15),
+                client.get(&latest_url).header("range", "bytes=0-0").send(),
+            )
+            .await
+            .map_err(|_| "Timed out resolving latest release".to_string())?
+            .map_err(|e| format!("Could not reach GitHub: {e}"))?;
+            if r.status() == engine::StatusCode::NOT_FOUND {
+                return Err("No published releases yet".into());
+            }
+            r.error_for_status().map_err(|e| format!("Failed checking latest release: {e}"))?
+        }
     };
     let final_url = resp.url().as_str().trim_end_matches('/');
+    if !final_url.contains("/releases/tag/") {
+        return Err("No published releases yet".into());
+    }
     final_url
         .rsplit('/')
         .next()
@@ -268,7 +278,7 @@ async fn resolve_github_latest_tag(client: &Client, repo_base: &str) -> Result<S
         .ok_or_else(|| format!("Unexpected release redirect URL: {final_url}"))
 }
 
-fn parse_sha256_sums(body: &str, asset: &str) -> Option<String> {
+pub(crate) fn parse_sha256_sums(body: &str, asset: &str) -> Option<String> {
     body.lines().find_map(|line| {
         let mut parts = line.split_whitespace();
         let hash = parts.next()?.trim();

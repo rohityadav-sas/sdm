@@ -2,6 +2,9 @@
 #   packaging/make-rpm.sh          (see that script: it prepares the source tarball)
 # License: SDM itself is yours to choose; the Slint UI toolkit is available under GPL-3.0
 # or its royalty-free desktop license. "GPL-3.0-only" is a safe default until you decide.
+# The binary is already stripped; skip the slow debuginfo/debugsource subpackages.
+%global debug_package %{nil}
+
 Name:           sdm
 # Actual version comes from Cargo.toml (stamped by packaging/make-rpm.sh).
 Version:        0.0.0

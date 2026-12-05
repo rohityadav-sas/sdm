@@ -7,6 +7,14 @@ on:
     tags: ['v*']
   pull_request:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
 jobs:
   version:
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
@@ -16,6 +24,9 @@ jobs:
       release: ${{ steps.check.outputs.release }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          sparse-checkout: Cargo.toml
+          sparse-checkout-cone-mode: false
       - id: check
         env:
           GH_TOKEN: ${{ github.token }}
@@ -37,29 +48,57 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test
+      - name: Linux system libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig1-dev fonts-dejavu-core xvfb
+      - uses: actions/setup-node@v4
+        if: runner.os == 'Linux'
+        with: { node-version: 22 }
+      - name: Extension tests
+        if: runner.os == 'Linux'
+        run: node --test extension/test/common.test.js
+      - name: Rust tests
+        run: cargo test --workspace --locked
+
+  # Runs in parallel with `test`, and only when there is a release to publish.
+  build:
+    needs: version
+    if: needs.version.outputs.release == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             target: linux-x86_64
           - os: windows-latest
             target: windows-x86_64
           - os: macos-latest
             target: macos-arm64
     runs-on: ${{ matrix.os }}
+    env:
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 8
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: build
       - name: Linux system libraries
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev fonts-dejavu-core xvfb
-      - uses: actions/setup-node@v4
-        with: { node-version: 22 }
-      - name: Extension tests
-        run: node --test extension/test/common.test.js
-      - name: Rust tests
-        run: cargo test --workspace
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig1-dev
       - name: Release build
-        run: cargo build --release
+        run: cargo build --release -p sdm-app --locked
       - name: Name the binary as the updater expects it
         shell: bash
         run: |
@@ -73,7 +112,7 @@ jobs:
 
   release:
     if: needs.version.outputs.release == 'true'
-    needs: [test, version]
+    needs: [version, test, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -86,15 +125,22 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.version.outputs.tag }}
 
+  # Packages the prebuilt Linux binary instead of recompiling the workspace inside Fedora.
   rpm:
     if: needs.version.outputs.release == 'true'
-    needs: version
+    needs: [version, build]
     runs-on: ubuntu-latest
     container: fedora:latest
     steps:
-      - run: dnf install -y rpm-build cargo gcc fontconfig-devel git tar gzip
+      - run: dnf install -y --setopt=install_weak_deps=False rpm-build tar gzip
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: sdm-linux-x86_64, path: target/release }
+      - run: mv target/release/sdm-linux-x86_64 target/release/sdm && chmod +x target/release/sdm
       - run: packaging/make-rpm.sh
+        env:
+          SDM_SKIP_BUILD: 1
+          RPMBUILD_ARGS: --nodeps
       - uses: actions/upload-artifact@v4
         with:
           name: rpm

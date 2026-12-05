@@ -988,7 +988,7 @@ checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
 
 [[package]]
 name = "engine"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "fs4",
  "percent-encoding",
@@ -4001,7 +4001,7 @@ dependencies = [
 
 [[package]]
 name = "sdm-app"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "anyhow",
  "dirs",
@@ -4588,7 +4588,7 @@ dependencies = [
 
 [[package]]
 name = "testkit"
-version = "1.0.4"
+version = "1.0.5"
 
 [[package]]
 name = "text-size"
