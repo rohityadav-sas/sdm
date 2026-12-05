@@ -49,17 +49,23 @@ pub(crate) async fn run(
                     None => break,
                 },
             };
-            if let Some(l) = &req.limiter {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return Ok(Outcome::Paused),
-                    _ = l.acquire(chunk.len()) => {}
+            let mut off = 0;
+            while off < chunk.len() {
+                let step = req.limiter.as_ref().map_or(chunk.len() - off, |l| l.slice_len(chunk.len() - off));
+                let part = &chunk[off..off + step];
+                if let Some(l) = &req.limiter {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Ok(Outcome::Paused),
+                        _ = l.acquire(part.len()) => {}
+                    }
                 }
+                w.write_all(part).await?;
+                let n = part.len() as u64;
+                stats.downloaded.fetch_add(n, Relaxed);
+                stats.received.fetch_add(n, Relaxed);
+                off += step;
             }
-            w.write_all(&chunk).await?;
-            let n = chunk.len() as u64;
-            stats.downloaded.fetch_add(n, Relaxed);
-            stats.received.fetch_add(n, Relaxed);
         }
     }
     w.flush().await?;

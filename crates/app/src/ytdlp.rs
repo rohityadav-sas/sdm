@@ -2112,15 +2112,25 @@ async fn fetch_hls_segment(
             };
             match next {
                 Ok(Ok(Some(chunk))) => {
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => break Ok(false),
-                        _ = limiter.acquire(chunk.len()) => {}
-                    }
                     let n = chunk.len() as u64;
-                    stats.add_received(n);
-                    stats.add_downloaded(n);
-                    partial.extend_from_slice(&chunk);
+                    let mut off = 0usize;
+                    while off < chunk.len() {
+                        let step = limiter.slice_len(chunk.len() - off);
+                        let part = &chunk[off..off + step];
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => break,
+                            _ = limiter.acquire(part.len()) => {}
+                        }
+                        let sn = part.len() as u64;
+                        stats.add_received(sn);
+                        stats.add_downloaded(sn);
+                        partial.extend_from_slice(part);
+                        off += step;
+                    }
+                    if cancel.is_cancelled() {
+                        break Ok(false);
+                    }
                     if check_trickle && stats.connections() <= 2 {
                         let (t0, bytes) = win.get_or_insert((std::time::Instant::now(), 0));
                         *bytes += n;

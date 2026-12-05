@@ -81,12 +81,23 @@ component ToolRow inherits Rectangle {
     callback check-update();
     callback install-or-update();
 
-    Row {
-        title: root.item.title;
-        value: root.item.status != "" ? root.item.status : root.item.description;
-        progress: root.item.state == ToolState.updating ? root.item.progress : -1;
-        divider: root.divider;
+    height: root.item.state == ToolState.updating ? 68px : 56px;
+    if root.divider : Rectangle { y: 0; height: 1px; background: Theme.separator; }
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 12px;
+        spacing: 12px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            spacing: 4px;
+            Text { text: root.item.title; color: Theme.fg; font-size: 15px; overflow: elide; }
+            if root.item.status != "" : Text { text: root.item.status; color: Theme.dim; font-size: 13px; overflow: elide; }
+            if root.item.state == ToolState.updating : ProgressBar { value: root.item.progress; }
+        }
         HorizontalLayout {
+            height: 34px;
+            y: (parent.height - self.height) / 2;
             spacing: 10px;
             if root.item.state == ToolState.missing : HorizontalLayout {
                 spacing: 8px;
@@ -94,7 +105,6 @@ component ToolRow inherits Rectangle {
                     alignment: center;
                     Image { source: @image-url("icons/x.svg"); colorize: Theme.error; width: 16px; height: 16px; }
                 }
-                Text { text: "Not set up"; color: Theme.error; font-size: 13px; font-weight: 600; vertical-alignment: center; }
                 Button { text: "Set Up"; suggested: true; clicked => { root.install-or-update(); } }
             }
             if root.item.state == ToolState.ready : HorizontalLayout {
@@ -205,7 +215,14 @@ export component PreferencesPage inherits Rectangle {
         VerticalLayout {
             spacing: 8px;
             HorizontalLayout {
+                height: 34px;
                 Text { text: "Video tools"; color: Theme.fg; font-size: 14px; font-weight: 700; horizontal-stretch: 1; vertical-alignment: center; }
+                if root.tools-busy : Text {
+                    text: "Checking…";
+                    color: Theme.dim;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                }
                 if !root.tools-busy && root.tools-any-available : Button {
                     text: "Update All";
                     suggested: true;
@@ -259,6 +276,7 @@ export component PreferencesPage inherits Rectangle {
                 title: "Software update";
                 value: root.update-status;
                 progress: root.update-state == UpdateState.updating ? root.update-progress : -1;
+                height: root.update-state == UpdateState.updating ? 68px : 56px;
                 divider: true;
                 if root.update-state == UpdateState.idle : Button { text: "Check for Updates"; clicked => { root.check-update(); } }
                 if root.update-state == UpdateState.checking : Text { text: "Checking…"; color: Theme.dim; font-size: 13px; vertical-alignment: center; }
@@ -269,7 +287,6 @@ export component PreferencesPage inherits Rectangle {
             }
             Row {
                 title: "Uninstall SDM";
-                value: "Removes the app, settings, history, and downloaded tools";
                 Button { text: "Uninstall…"; destructive: true; clicked => { root.uninstall-app(); } }
             }
         }

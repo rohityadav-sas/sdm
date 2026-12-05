@@ -315,32 +315,45 @@ async fn attempt(ctx: &Ctx, i: usize, check_trickle: bool) -> Result<(), Fail> {
                 Ok(Ok(Some(_))) => unreachable!(),
             };
         };
-        if let Some(l) = &ctx.limiter {
-            tokio::select! {
-                biased;
-                _ = ctx.stop.cancelled() => return flush(ctx, i, &mut buf, &mut off).await,
-                _ = l.acquire(chunk.len()) => {}
+        let mut total_taken = 0u64;
+        let mut chunk_off = 0usize;
+        let mut finished = false;
+        while chunk_off < chunk.len() {
+            let step = ctx.limiter.as_ref().map_or(chunk.len() - chunk_off, |l| l.slice_len(chunk.len() - chunk_off));
+            let part = &chunk[chunk_off..chunk_off + step];
+            chunk_off += step;
+            if let Some(l) = &ctx.limiter {
+                tokio::select! {
+                    biased;
+                    _ = ctx.stop.cancelled() => return flush(ctx, i, &mut buf, &mut off).await,
+                    _ = l.acquire(part.len()) => {}
+                }
             }
-        }
-        let (take, finished) = {
-            let mut s = ctx.sched();
-            let g = &mut s.segs[i];
-            let take = (chunk.len() as u64).min(g.end.saturating_sub(g.pos));
-            g.pos += take;
-            (take as usize, g.pos >= g.end)
-        };
-        ctx.stats.received.fetch_add(take as u64, Relaxed);
-        buf.extend_from_slice(&chunk[..take]);
-        if finished || buf.len() >= BUF || last_flush.elapsed() >= FLUSH_EVERY {
-            flush(ctx, i, &mut buf, &mut off).await?;
-            last_flush = Instant::now();
+            let (take, seg_done) = {
+                let mut s = ctx.sched();
+                let g = &mut s.segs[i];
+                let take = (part.len() as u64).min(g.end.saturating_sub(g.pos));
+                g.pos += take;
+                (take as usize, g.pos >= g.end)
+            };
+            total_taken += take as u64;
+            ctx.stats.received.fetch_add(take as u64, Relaxed);
+            buf.extend_from_slice(&part[..take]);
+            if seg_done || buf.len() >= BUF || last_flush.elapsed() >= FLUSH_EVERY {
+                flush(ctx, i, &mut buf, &mut off).await?;
+                last_flush = Instant::now();
+            }
+            if seg_done {
+                finished = true;
+                break;
+            }
         }
         if finished {
             return Ok(());
         }
         if check_trickle && let Some(min_bps) = ctx.tail_min_bps() {
             let (win_t, win_b) = tail_win.get_or_insert((Instant::now(), 0));
-            *win_b += take as u64;
+            *win_b += total_taken;
             let elapsed = win_t.elapsed();
             if elapsed >= TAIL_TRICKLE_WINDOW {
                 let rate = (*win_b as f64 / elapsed.as_secs_f64()) as u64;

@@ -70,7 +70,7 @@ enum State {
 }
 
 const SPEED_WINDOW: Duration = Duration::from_secs(2);
-const SPEED_SMOOTH_TAU: f64 = 0.45;
+const SPEED_SMOOTH_TAU: f64 = 0.6;
 
 struct Item {
     id: i32,
@@ -145,11 +145,24 @@ impl Item {
             self.samples.pop_front();
         }
         let Some(&(old_t, old_b)) = self.samples.front() else { return };
-        let span = now.duration_since(old_t).as_secs_f64();
+        let (span, old_b_interp) = if now.duration_since(old_t) > SPEED_WINDOW && self.samples.len() >= 2 {
+            let (t1, b1) = self.samples[1];
+            let target = now - SPEED_WINDOW;
+            let seg = t1.duration_since(old_t).as_secs_f64();
+            let interp = if seg > 0.0 {
+                let frac = (target.saturating_duration_since(old_t).as_secs_f64() / seg).clamp(0.0, 1.0);
+                old_b as f64 + frac * (b1.saturating_sub(old_b) as f64)
+            } else {
+                old_b as f64
+            };
+            (SPEED_WINDOW.as_secs_f64(), interp)
+        } else {
+            (now.duration_since(old_t).as_secs_f64(), old_b as f64)
+        };
         if span < 0.05 {
             return;
         }
-        let window_rate = received.saturating_sub(old_b) as f64 / span;
+        let window_rate = (received as f64 - old_b_interp).max(0.0) / span;
         let dt = prev_t.map(|t| now.duration_since(t).as_secs_f64()).unwrap_or(span).max(0.001);
         if self.speed < 1.0 {
             self.speed = window_rate;
@@ -355,7 +368,6 @@ impl ToolEntry {
         ToolItem {
             id: self.tool.id().into(),
             title: self.tool.display_name().into(),
-            description: self.tool.description().into(),
             status: self.status.as_str().into(),
             badge: self.badge.as_str().into(),
             progress: self.progress_val,
@@ -1401,7 +1413,10 @@ impl Ctl {
 
     fn open_file(&self, id: i32) {
         match self.idx(id).and_then(|i| self.items[i].path.as_ref()) {
-            Some(p) if p.exists() => sys::open(p),
+            Some(p) if p.exists() => {
+                self.toast("Opening file…");
+                sys::open(p);
+            }
             _ => self.toast("File doesn't exist"),
         }
     }
@@ -1722,7 +1737,7 @@ impl Ctl {
 
     fn check_update(&mut self, silent: bool) {
         if !silent {
-            self.set_update(UpdateState::Checking, "Checking for updates…");
+            self.set_update(UpdateState::Checking, "");
         }
         let client = self.client.clone();
         self.rt.spawn(async move {
@@ -1748,7 +1763,7 @@ impl Ctl {
             }
             _ if silent => {}
             Ok(_) => {
-                self.set_update(UpdateState::Idle, &format!("SDM is up to date (v{})", update::CURRENT));
+                self.set_update(UpdateState::Idle, "Up to date");
                 self.toast("SDM is up to date");
             }
             Err(e) => {
@@ -1870,7 +1885,6 @@ impl Ctl {
         let tool = entry.tool;
         if !silent {
             entry.state = ToolState::Checking;
-            entry.status = "Checking for updates…".into();
             self.sync_tool_row(idx);
             self.sync_tools_summary();
         }
@@ -1900,9 +1914,9 @@ impl Ctl {
                 let ver = info.latest_version.clone();
                 self.tools[idx].state = ToolState::Available;
                 self.tools[idx].status = if tool == tools::Tool::YtDlp {
-                    format!("Update {ver} is available!")
+                    format!("{ver} available")
                 } else {
-                    format!("Update v{ver} is available!")
+                    format!("v{ver} available")
                 };
                 self.tools[idx].pending = Some(info);
                 if !silent {
@@ -2374,6 +2388,27 @@ mod tests {
         it.update_speed(t, received, true);
         assert_eq!(it.speed, 0.0);
         assert!(it.samples.is_empty());
+    }
+
+    #[test]
+    fn capped_speed_readout_interpolates_irregular_tick_intervals_tightly() {
+        let mut it = test_item();
+        let mut t = Instant::now();
+        let cap = (2 << 20) as f64; // 2.00 MB/s exact
+        let mut received = 0.0f64;
+        // Simulate real-world timer jitter (112..131 ms ticks) with constant 2 MB/s average flow.
+        let dt_ms = [115u64, 128, 118, 124, 113, 130, 119, 122];
+        let mut max_err = 0.0f64;
+        for step in 0..50 {
+            let ms = dt_ms[step % dt_ms.len()];
+            t += Duration::from_millis(ms);
+            received += cap * (ms as f64 / 1000.0);
+            it.update_speed(t, received.round() as u64, false);
+            if step >= 22 {
+                max_err = max_err.max((it.speed - cap).abs());
+            }
+        }
+        assert!(max_err < 10_240.0, "interpolated 2 MB/s readout drifted by {max_err} B/s");
     }
 
     #[test]

@@ -30,6 +30,16 @@ impl RateLimiter {
         self.rate.load(Relaxed)
     }
 
+    /// Maximum slice size to pace in one step (~15 ms at the active limit) so
+    /// capped transfers advance smoothly across UI ticks instead of in large jumps.
+    pub fn slice_len(&self, total: usize) -> usize {
+        let rate = self.rate.load(Relaxed);
+        if rate == 0 || total <= 4096 {
+            return total;
+        }
+        total.min((rate / 64).clamp(4096, 65_536) as usize)
+    }
+
     /// Wait until `n` more bytes may be processed.
     pub async fn acquire(&self, n: usize) {
         let rate = self.rate.load(Relaxed);
@@ -50,5 +60,26 @@ impl RateLimiter {
                 _ = notified => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slice_len_scales_with_rate_and_skips_when_unlimited() {
+        let unlimited = RateLimiter::new(0);
+        assert_eq!(unlimited.slice_len(256 * 1024), 256 * 1024);
+
+        let cap_512k = RateLimiter::new(512 << 10);
+        assert_eq!(cap_512k.slice_len(256 * 1024), 8192);
+
+        let cap_2m = RateLimiter::new(2 << 20);
+        assert_eq!(cap_2m.slice_len(256 * 1024), 32_768);
+        assert_eq!(cap_2m.slice_len(12_000), 12_000);
+
+        let cap_50m = RateLimiter::new(50 << 20);
+        assert_eq!(cap_50m.slice_len(256 * 1024), 65_536);
     }
 }

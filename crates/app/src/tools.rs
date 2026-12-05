@@ -39,14 +39,6 @@ impl Tool {
         self.id()
     }
 
-    pub const fn description(self) -> &'static str {
-        match self {
-            Self::YtDlp => "Required for video sites",
-            Self::Ffmpeg => "Required to merge video & audio",
-            Self::Deno => "JavaScript runtime for YouTube extraction",
-        }
-    }
-
     pub const fn exe_name(self) -> &'static str {
         if cfg!(windows) {
             match self {
@@ -716,9 +708,9 @@ pub async fn setup_deno(client: &Client, cancel: &CancellationToken) -> Result<P
 /// Format an optional version label concisely for the UI.
 pub fn format_installed_label(meta: Option<&ToolMeta>, tool: Tool) -> String {
     match meta.map(|m| m.version.trim()).filter(|v| !v.is_empty()) {
-        Some(v) if tool == Tool::YtDlp => format!("Installed · {v}"),
-        Some(v) => format!("Installed · v{}", normalize_version(v)),
-        None => "Installed".into(),
+        Some(v) if tool == Tool::YtDlp => v.to_string(),
+        Some(v) => format!("v{}", normalize_version(v)),
+        None => String::new(),
     }
 }
 
