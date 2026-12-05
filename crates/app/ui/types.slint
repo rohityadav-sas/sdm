@@ -4,6 +4,18 @@ export enum FileKind { archive, video, audio, image, doc, app, other }
 
 export enum UpdateState { idle, checking, available, updating, updated, failed }
 
+export enum ToolState { missing, ready, checking, available, updating, failed }
+
+export struct ToolItem {
+    id: string,
+    title: string,
+    description: string,
+    status: string,
+    badge: string,
+    progress: float,
+    state: ToolState,
+}
+
 export enum ExtState { not-set-up, ready, connected }
 
 export enum ResizeDir { n, s, e, w, ne, nw, se, sw }

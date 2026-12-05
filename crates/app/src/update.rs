@@ -105,7 +105,7 @@ pub async fn check(client: &engine::Client) -> Result<UpdateInfo> {
     Ok(UpdateInfo { latest, is_newer, url, sha256 })
 }
 
-fn sha256_of(path: &Path) -> Result<String> {
+pub(crate) fn sha256_of(path: &Path) -> Result<String> {
     use std::io::Read;
     let (mut h, mut f, mut buf) = (Sha256::new(), std::fs::File::open(path)?, vec![0u8; 1 << 16]);
     loop {
@@ -173,7 +173,8 @@ pub struct UpdateSnapshot {
 
 /// Computes smoothed speed, ETA, stall state, and formatted status text for an update.
 pub struct UpdateTracker {
-    version: String,
+    subject: String,
+    source: String,
     progress: Arc<UpdateProgress>,
     last_received: u64,
     last_byte_at: Instant,
@@ -186,9 +187,22 @@ impl UpdateTracker {
         Self::with_start(version, progress, Instant::now())
     }
 
+    pub fn with_subject(subject: impl Into<String>, source: impl Into<String>, progress: Arc<UpdateProgress>) -> Self {
+        Self {
+            subject: subject.into(),
+            source: source.into(),
+            progress,
+            last_received: 0,
+            last_byte_at: Instant::now(),
+            samples: VecDeque::new(),
+            speed: 0.0,
+        }
+    }
+
     fn with_start(version: String, progress: Arc<UpdateProgress>, now: Instant) -> Self {
         Self {
-            version,
+            subject: format!("v{version}"),
+            source: "GitHub".into(),
             progress,
             last_received: 0,
             last_byte_at: now,
@@ -241,21 +255,22 @@ impl UpdateTracker {
             _ => 0.0,
         };
         let stalled = stage == STAGE_DOWNLOADING && now.duration_since(self.last_byte_at) >= STALL_AFTER;
-        let ver = &self.version;
+        let subj = &self.subject;
+        let src = &self.source;
 
         match stage {
             STAGE_CONNECTING => UpdateSnapshot {
-                status: format!("Connecting to GitHub… (v{ver})"),
+                status: format!("Connecting to {src}… ({subj})"),
                 badge: "Connecting…".into(),
                 fraction: 0.0,
             },
             STAGE_VERIFYING => UpdateSnapshot {
-                status: format!("Verifying v{ver} checksum (SHA-256)…"),
+                status: format!("Verifying {subj} checksum (SHA-256)…"),
                 badge: "Verifying…".into(),
                 fraction: 1.0,
             },
             STAGE_INSTALLING => UpdateSnapshot {
-                status: format!("Installing v{ver}…"),
+                status: format!("Installing {subj}…"),
                 badge: "Installing…".into(),
                 fraction: 1.0,
             },
@@ -270,11 +285,11 @@ impl UpdateTracker {
                     format!("Waiting for connection… {size_part}")
                 } else if total.is_some_and(|t| t > done) && self.speed >= 1024.0 {
                     let secs = ((total.unwrap() - done) as f64 / self.speed).ceil() as u64;
-                    format!("Downloading v{ver}: {size_part} · {} · {}", fmt_speed(self.speed), fmt_eta(secs))
+                    format!("Downloading {subj}: {size_part} · {} · {}", fmt_speed(self.speed), fmt_eta(secs))
                 } else if self.speed >= 1.0 {
-                    format!("Downloading v{ver}: {size_part} · {}", fmt_speed(self.speed))
+                    format!("Downloading {subj}: {size_part} · {}", fmt_speed(self.speed))
                 } else {
-                    format!("Downloading v{ver}: {size_part}")
+                    format!("Downloading {subj}: {size_part}")
                 };
                 UpdateSnapshot { status, badge, fraction }
             }
@@ -338,6 +353,35 @@ pub fn touch_update_check(data_dir: &Path) {
     let _ = std::fs::write(data_dir.join(".last_update_check"), b"");
 }
 
+async fn run_with_tty<T, F, Fut>(subject: String, source: String, progress: Arc<UpdateProgress>, f: F) -> T
+where
+    F: FnOnce(Arc<UpdateProgress>) -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    let is_tty = std::io::stdout().is_terminal();
+    let mut tracker = UpdateTracker::with_subject(subject, source, progress.clone());
+    let reporter = tokio::spawn(async move {
+        if !is_tty {
+            return;
+        }
+        let mut iv = tokio::time::interval(Duration::from_millis(200));
+        loop {
+            iv.tick().await;
+            let snap = tracker.snapshot(Instant::now());
+            print!("\r\x1b[2K  {} ({})", snap.status, snap.badge);
+            let _ = std::io::stdout().flush();
+        }
+    });
+    let res = f(progress).await;
+    reporter.abort();
+    let _ = reporter.await;
+    if is_tty {
+        print!("\r\x1b[2K");
+        let _ = std::io::stdout().flush();
+    }
+    res
+}
+
 /// `sdm --update`
 pub fn run_cli() -> Result<()> {
     println!("Checking for updates...");
@@ -346,36 +390,41 @@ pub fn run_cli() -> Result<()> {
     let info = rt.block_on(check(&client))?;
     if !info.is_newer {
         println!("SDM is up to date (v{CURRENT}).");
-        return Ok(());
+    } else {
+        println!("Updating SDM v{CURRENT} -> v{}...", info.latest);
+        let progress = Arc::new(UpdateProgress::new());
+        let latest = info.latest.clone();
+        let label = format!("v{latest}");
+        let c = client.clone();
+        rt.block_on(run_with_tty(label, "GitHub".into(), progress, |p| async move {
+            apply_with_progress(&c, &info, &p).await
+        }))?;
+        println!("Updated SDM to v{latest}. Restart SDM to use it.");
     }
-    println!("Updating SDM v{CURRENT} -> v{}...", info.latest);
-    let progress = Arc::new(UpdateProgress::new());
-    let is_tty = std::io::stdout().is_terminal();
-    let res = rt.block_on(async {
-        let mut tracker = UpdateTracker::new(info.latest.clone(), progress.clone());
-        let reporter = tokio::spawn(async move {
-            if !is_tty {
-                return;
-            }
-            let mut iv = tokio::time::interval(Duration::from_millis(200));
-            loop {
-                iv.tick().await;
-                let snap = tracker.snapshot(Instant::now());
-                print!("\r\x1b[2K  {} ({})", snap.status, snap.badge);
-                let _ = std::io::stdout().flush();
-            }
-        });
-        let res = apply_with_progress(&client, &info, &progress).await;
-        reporter.abort();
-        let _ = reporter.await;
-        if is_tty {
-            print!("\r\x1b[2K");
-            let _ = std::io::stdout().flush();
+
+    let checks = rt.block_on(crate::tools::check_all_tools(&client));
+    for (tool, res) in checks {
+        if !tool.is_ready() {
+            continue;
         }
-        res
-    });
-    res?;
-    println!("Updated to v{}. Restart SDM to use it.", info.latest);
+        match res {
+            Ok(ti) if ti.is_newer => {
+                let latest = ti.latest_version.clone();
+                println!("Updating {} -> {latest}...", tool.display_name());
+                let progress = Arc::new(UpdateProgress::new());
+                let subj = format!("{} {latest}", tool.display_name());
+                let cancel = engine::CancellationToken::new();
+                let c = client.clone();
+                rt.block_on(run_with_tty(subj, "upstream".into(), progress, |p| async move {
+                    crate::tools::install_or_update_with_progress(&c, &ti, &p, &cancel).await
+                }))
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+                println!("Updated {} to {latest}.", tool.display_name());
+            }
+            Ok(ti) => println!("{} is up to date ({}).", tool.display_name(), ti.latest_version),
+            Err(e) => eprintln!("Warning: could not check {} updates: {e}", tool.display_name()),
+        }
+    }
     Ok(())
 }
 

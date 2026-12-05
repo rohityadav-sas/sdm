@@ -1,6 +1,6 @@
 import { Theme } from "theme.slint";
 import { Button, Toggle, ConnSlider, Segmented, Card, ProgressBar } from "components.slint";
-import { UpdateState, ExtState } from "types.slint";
+import { UpdateState, ExtState, ToolState, ToolItem } from "types.slint";
 
 // A titled group of rows inside a card.
 component Group inherits VerticalLayout {
@@ -76,47 +76,64 @@ component ScrollPage inherits Flickable {
 }
 
 component ToolRow inherits Rectangle {
-    in property <string> title;
-    in property <string> ready-note: "Installed";
-    in property <string> missing-note: "";
-    in property <bool> ready;
-    in property <bool> installing;
+    in property <ToolItem> item;
     in property <bool> divider: true;
-    callback setup();
+    callback check-update();
+    callback install-or-update();
 
     Row {
-        title: root.title;
-        value: root.ready ? root.ready-note : root.missing-note;
+        title: root.item.title;
+        value: root.item.status != "" ? root.item.status : root.item.description;
+        progress: root.item.state == ToolState.updating ? root.item.progress : -1;
         divider: root.divider;
         HorizontalLayout {
             spacing: 10px;
-            if root.ready : HorizontalLayout {
-                spacing: 6px;
-                VerticalLayout {
-                    alignment: center;
-                    Image { source: @image-url("icons/check.svg"); colorize: Theme.success; width: 16px; height: 16px; }
-                }
-                Text { text: "Ready"; color: Theme.success; font-size: 13px; font-weight: 700; vertical-alignment: center; }
-            }
-            if !root.ready : HorizontalLayout {
+            if root.item.state == ToolState.missing : HorizontalLayout {
                 spacing: 8px;
                 VerticalLayout {
                     alignment: center;
                     Image { source: @image-url("icons/x.svg"); colorize: Theme.error; width: 16px; height: 16px; }
                 }
                 Text { text: "Not set up"; color: Theme.error; font-size: 13px; font-weight: 600; vertical-alignment: center; }
-                if !root.installing : Button {
-                    text: "Set Up";
-                    suggested: true;
-                    clicked => { root.setup(); }
+                Button { text: "Set Up"; suggested: true; clicked => { root.install-or-update(); } }
+            }
+            if root.item.state == ToolState.ready : HorizontalLayout {
+                spacing: 10px;
+                HorizontalLayout {
+                    spacing: 6px;
+                    VerticalLayout {
+                        alignment: center;
+                        Image { source: @image-url("icons/check.svg"); colorize: Theme.success; width: 16px; height: 16px; }
+                    }
+                    Text { text: "Ready"; color: Theme.success; font-size: 13px; font-weight: 700; vertical-alignment: center; }
                 }
-                if root.installing : Text {
-                    text: "Setting up…";
-                    color: Theme.accent-text;
-                    font-size: 13px;
-                    font-weight: 700;
-                    vertical-alignment: center;
+                Button { text: "Check for Updates"; clicked => { root.check-update(); } }
+            }
+            if root.item.state == ToolState.checking : Text {
+                text: "Checking…";
+                color: Theme.dim;
+                font-size: 13px;
+                vertical-alignment: center;
+            }
+            if root.item.state == ToolState.available : Button {
+                text: "Update Now";
+                suggested: true;
+                clicked => { root.install-or-update(); }
+            }
+            if root.item.state == ToolState.updating : Text {
+                text: root.item.badge;
+                color: Theme.accent-text;
+                font-size: 13px;
+                font-weight: 700;
+                vertical-alignment: center;
+            }
+            if root.item.state == ToolState.failed : HorizontalLayout {
+                spacing: 8px;
+                VerticalLayout {
+                    alignment: center;
+                    Image { source: @image-url("icons/x.svg"); colorize: Theme.error; width: 16px; height: 16px; }
                 }
+                Button { text: "Retry"; clicked => { root.install-or-update(); } }
             }
         }
     }
@@ -131,10 +148,10 @@ export component PreferencesPage inherits Rectangle {
     in-out property <bool> notify: true;
     in-out property <bool> keep-running: true;
     in-out property <int> theme-mode: 0;
-    in property <bool> ytdlp-ready: true;
-    in property <bool> ytdlp-installing: false;
-    in property <bool> ffmpeg-ready: true;
-    in property <bool> ffmpeg-installing: false;
+    in property <[ToolItem]> tools;
+    in property <bool> tools-any-missing: false;
+    in property <bool> tools-any-available: false;
+    in property <bool> tools-busy: false;
     in property <string> version;
     in property <string> update-status;
     in property <UpdateState> update-state;
@@ -142,8 +159,10 @@ export component PreferencesPage inherits Rectangle {
     in property <string> update-badge: "Updating…";
     callback browse();
     callback theme-changed(int);
-    callback setup-ytdlp();
-    callback setup-ffmpeg();
+    callback check-tool-update(int);
+    callback apply-tool-update(int);
+    callback check-all-tools();
+    callback setup-all-tools();
     callback check-update();
     callback apply-update();
     callback restart-app();
@@ -183,22 +202,34 @@ export component PreferencesPage inherits Rectangle {
             }
         }
 
-        Group {
-            title: "Video tools";
-            ToolRow {
-                title: "yt-dlp";
-                ready: root.ytdlp-ready;
-                missing-note: "Required for video sites";
-                installing: root.ytdlp-installing;
-                divider: false;
-                setup => { root.setup-ytdlp(); }
+        VerticalLayout {
+            spacing: 8px;
+            HorizontalLayout {
+                Text { text: "Video tools"; color: Theme.fg; font-size: 14px; font-weight: 700; horizontal-stretch: 1; vertical-alignment: center; }
+                if !root.tools-busy && root.tools-any-available : Button {
+                    text: "Update All";
+                    suggested: true;
+                    clicked => { root.setup-all-tools(); }
+                }
+                if !root.tools-busy && !root.tools-any-available && root.tools-any-missing : Button {
+                    text: "Set Up All";
+                    suggested: true;
+                    clicked => { root.setup-all-tools(); }
+                }
+                if !root.tools-busy && !root.tools-any-available && !root.tools-any-missing : Button {
+                    text: "Check All";
+                    clicked => { root.check-all-tools(); }
+                }
             }
-            ToolRow {
-                title: "ffmpeg";
-                ready: root.ffmpeg-ready;
-                missing-note: "Required to merge video & audio";
-                installing: root.ffmpeg-installing;
-                setup => { root.setup-ffmpeg(); }
+            Card {
+                VerticalLayout {
+                    for tool[idx] in root.tools : ToolRow {
+                        item: tool;
+                        divider: idx > 0;
+                        check-update => { root.check-tool-update(idx); }
+                        install-or-update => { root.apply-tool-update(idx); }
+                    }
+                }
             }
         }
 

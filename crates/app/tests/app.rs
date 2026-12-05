@@ -181,5 +181,35 @@ fn full_flow() {
         assert_eq!(ui.global::<sdm_app::Theme>().get_mode(), 1);
         let first = ui.get_downloads().row_data(0).unwrap();
         assert!(matches!(first.status, Status::Done | Status::Paused));
+        assert_eq!(ui.get_tools().row_count(), 3);
+        drop(_app);
+        ui.hide().unwrap();
+        pump_for(300);
+    }
+
+    // ---------------- first-install setup dialog prompt ----------------------
+    {
+        let fresh = tmp("app-tools-prompt");
+        let ui = MainWindow::new().unwrap();
+        let app = App::install(&ui, Config { data_dir: fresh.clone(), ipc: true }).unwrap();
+        ui.show().unwrap();
+        pump_for(100);
+        assert!(ui.get_tools_dialog_open(), "missing tools on first run should prompt setup dialog");
+        assert!(ui.get_tools_any_missing());
+
+        ui.invoke_dismiss_tools_dialog();
+        pump_for(150);
+        assert!(!ui.get_tools_dialog_open());
+        assert!(store::load_settings(&fresh).tools_prompted);
+
+        drop(app);
+        ui.hide().unwrap();
+        pump_for(500);
+
+        let ui2 = MainWindow::new().unwrap();
+        let _app2 = App::install(&ui2, Config { data_dir: fresh.clone(), ipc: true }).unwrap();
+        ui2.show().unwrap();
+        pump_for(100);
+        assert!(!ui2.get_tools_dialog_open(), "dismissed setup dialog must not reopen on next start");
     }
 }

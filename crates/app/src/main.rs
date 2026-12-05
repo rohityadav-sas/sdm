@@ -10,7 +10,7 @@ Usage:
 
 Options:
   --install          Add SDM to the app menu and register it with your browsers
-  -U, --update       Update SDM to the latest release
+  -U, --update       Update SDM and managed video tools to the latest releases
   -V, --version      Print the version
   -h, --help         Print this help";
 
@@ -58,6 +58,9 @@ fn install_cli() -> i32 {
         return 1;
     }
     println!("sdm installed.");
+    if !sdm_app::tools::all_tools_ready() {
+        println!("Run `sdm` to finish setting up yt-dlp, ffmpeg, and deno.");
+    }
     0
 }
 

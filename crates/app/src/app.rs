@@ -10,8 +10,8 @@
 use crate::format::*;
 use crate::store::{self, Saved, Settings};
 use crate::{
-    DownloadItem, ExtState, MainWindow, ResizeDir, Status, Theme, UpdateState, VideoChapterItem, VideoQualityOption,
-    VideoSubtitleItem, install, ipc, sys, update, ytdlp,
+    DownloadItem, ExtState, MainWindow, ResizeDir, Status, Theme, ToolItem, ToolState, UpdateState, VideoChapterItem,
+    VideoQualityOption, VideoSubtitleItem, install, ipc, sys, tools, update, ytdlp,
 };
 use engine::{CancellationToken, Outcome, RateLimiter, Stats, Target};
 use slint::winit_030::{WinitWindowAccessor, winit};
@@ -319,7 +319,52 @@ struct VideoDialogState {
     thumb: Option<Arc<ytdlp::ThumbData>>,
 }
 
-pub(crate) struct Ctl {
+pub(crate) struct ToolEntry {
+    tool: tools::Tool,
+    state: ToolState,
+    installed_version: Option<String>,
+    status: String,
+    badge: String,
+    progress_val: f32,
+    pending: Option<tools::ToolUpdateInfo>,
+    tracker: Option<update::UpdateTracker>,
+}
+
+impl ToolEntry {
+    fn from_disk(tool: tools::Tool, dir: &std::path::Path) -> Self {
+        let ready = tool.path_in(dir).is_some();
+        let meta = if ready { tools::read_meta_in(dir, tool) } else { None };
+        let status = if ready {
+            tools::format_installed_label(meta.as_ref(), tool)
+        } else {
+            String::new()
+        };
+        Self {
+            tool,
+            state: if ready { ToolState::Ready } else { ToolState::Missing },
+            installed_version: meta.map(|m| m.version).filter(|v| !v.is_empty()),
+            status,
+            badge: String::new(),
+            progress_val: 0.0,
+            pending: None,
+            tracker: None,
+        }
+    }
+
+    fn row(&self) -> ToolItem {
+        ToolItem {
+            id: self.tool.id().into(),
+            title: self.tool.display_name().into(),
+            description: self.tool.description().into(),
+            status: self.status.as_str().into(),
+            badge: self.badge.as_str().into(),
+            progress: self.progress_val,
+            state: self.state,
+        }
+    }
+}
+
+struct Ctl {
     ui: slint::Weak<MainWindow>,
     rt: tokio::runtime::Handle,
     client: engine::Client,
@@ -333,6 +378,10 @@ pub(crate) struct Ctl {
     settings: Timer,
     update_timer: Timer,
     update_progress_timer: Timer,
+    tool_progress_timer: Timer,
+    tools: [ToolEntry; 3],
+    tools_model: Rc<VecModel<ToolItem>>,
+    tools_prompted: bool,
     /// The window was closed while downloads keep running.
     background: bool,
     /// Recent total speed (bytes/s), for the sparkline.
@@ -429,11 +478,6 @@ fn dispatch_ipc(msg: ipc::Message, rt: &tokio::runtime::Handle, client: &engine:
         .unwrap_or_else(|| ipc::Reply::err("SDM is shutting down"))
 }
 
-fn sync_tools_ui(ui: &MainWindow) {
-    let (yt, ff) = ytdlp::tools_ready();
-    ui.set_ytdlp_ready(yt);
-    ui.set_ffmpeg_ready(ff);
-}
 
 impl Ctl {
     fn toast(&self, msg: &str) {
@@ -534,6 +578,7 @@ impl Ctl {
             window_height: self.win_size.1,
             video_quality: 0,
             video_cookies: self.video_cookies.clone(),
+            tools_prompted: self.tools_prompted,
         }
     }
 
@@ -593,12 +638,13 @@ impl Ctl {
                 thumbnail: it.video_thumb.clone(),
                 prefs,
             };
-            let w = self.ui.clone();
             self.rt.spawn(async move {
                 let res = ytdlp::download(&client, &url, target, conns, opts, headers, limiter, s.clone(), phase, t).await;
                 let finished = matches!(res, Ok(Outcome::Done(_)));
-                let _ = w.upgrade_in_event_loop(|ui| sync_tools_ui(&ui));
-                let _ = slint::invoke_from_event_loop(move || with_ctl(move |c| c.on_end(id, &s, res)));
+                let _ = slint::invoke_from_event_loop(move || with_ctl(move |c| {
+                    c.refresh_tools_from_disk();
+                    c.on_end(id, &s, res);
+                }));
                 finished
             })
         } else {
@@ -974,7 +1020,7 @@ impl Ctl {
         }
         let Some(ui) = self.ui.upgrade() else { return };
         ui.set_video_dialog_loading(false);
-        sync_tools_ui(&ui);
+        self.refresh_tools_from_disk();
         let info = match res {
             Ok(Some(info)) => info,
             Ok(None) => return,
@@ -1573,8 +1619,8 @@ impl Ctl {
             install::UninstallOutcome::NeedsSystemPackageRemoval => {
                 if let Some(ui) = self.ui.upgrade() {
                     ui.set_ext_state(ExtState::NotSetUp);
-                    sync_tools_ui(&ui);
                 }
+                self.refresh_tools_from_disk();
                 self.toast("Configs & shortcuts removed — remove system binary via your package manager");
             }
         }
@@ -1755,45 +1801,235 @@ impl Ctl {
         });
     }
 
-    fn setup_ytdlp(&mut self) {
-        if let Some(ui) = self.ui.upgrade() {
-            ui.set_ytdlp_installing(true);
+    // ---- managed video tools -------------------------------------------------
+
+    fn tools_dir(&self) -> PathBuf {
+        self.cfg.data_dir.join("tools")
+    }
+
+    fn sync_tool_row(&self, i: usize) {
+        let row = self.tools[i].row();
+        if self.tools_model.row_data(i).as_ref() != Some(&row) {
+            self.tools_model.set_row_data(i, row);
+        }
+    }
+
+    fn sync_tools_summary(&self) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let any_missing = self.tools.iter().any(|t| t.state == ToolState::Missing);
+        let any_available = self.tools.iter().any(|t| t.state == ToolState::Available);
+        let any_failed = self.tools.iter().any(|t| t.state == ToolState::Failed);
+        let busy = self.tools.iter().any(|t| matches!(t.state, ToolState::Checking | ToolState::Updating));
+        let all_ready = self.tools.iter().all(|t| matches!(t.state, ToolState::Ready | ToolState::Available));
+        ui.set_tools_any_missing(any_missing);
+        ui.set_tools_any_available(any_available);
+        ui.set_tools_any_failed(any_failed);
+        ui.set_tools_busy(busy);
+        ui.set_tools_all_ready(all_ready);
+    }
+
+    fn refresh_tools_from_disk(&mut self) {
+        let dir = self.tools_dir();
+        for i in 0..self.tools.len() {
+            if self.tools[i].tracker.is_some() || self.tools[i].state == ToolState::Checking {
+                continue;
+            }
+            let tool = self.tools[i].tool;
+            let on_disk = tool.path_in(&dir).is_some();
+            if (on_disk && self.tools[i].state == ToolState::Missing) || (!on_disk && self.tools[i].state != ToolState::Missing) {
+                self.tools[i] = ToolEntry::from_disk(tool, &dir);
+                self.sync_tool_row(i);
+            }
+        }
+        self.sync_tools_summary();
+    }
+
+    fn sync_tool_progress(&mut self) {
+        let now = Instant::now();
+        let mut any = false;
+        for i in 0..self.tools.len() {
+            if let Some(tracker) = &mut self.tools[i].tracker {
+                any = true;
+                let snap = tracker.snapshot(now);
+                self.tools[i].status = snap.status;
+                self.tools[i].badge = snap.badge;
+                self.tools[i].progress_val = snap.fraction;
+                self.sync_tool_row(i);
+            }
+        }
+        if !any {
+            self.tool_progress_timer.stop();
+        }
+    }
+
+    fn check_tool_update(&mut self, idx: usize, silent: bool) {
+        let Some(entry) = self.tools.get_mut(idx) else { return };
+        if entry.tracker.is_some() || entry.state == ToolState::Checking {
+            return;
+        }
+        let tool = entry.tool;
+        if !silent {
+            entry.state = ToolState::Checking;
+            entry.status = "Checking for updates…".into();
+            self.sync_tool_row(idx);
+            self.sync_tools_summary();
         }
         let client = self.client.clone();
-        let w = self.ui.clone();
+        let dir = self.tools_dir();
         self.rt.spawn(async move {
-            let cancel = CancellationToken::new();
-            let res = ytdlp::setup_ytdlp(&client, &cancel).await;
-            let _ = w.upgrade_in_event_loop(move |ui| {
-                ui.set_ytdlp_installing(false);
-                sync_tools_ui(&ui);
-                match res {
-                    Ok(_) => ui.invoke_show_toast("yt-dlp is ready".into()),
-                    Err(e) => ui.invoke_show_toast(format!("yt-dlp setup failed: {e}").into()),
-                }
-            });
+            let res = tools::check_tool_in(&client, &dir, tool).await;
+            let _ = slint::invoke_from_event_loop(move || with_ctl(move |c| c.on_tool_checked(idx, res, silent)));
         });
     }
 
-    fn setup_ffmpeg(&mut self) {
-        if let Some(ui) = self.ui.upgrade() {
-            ui.set_ffmpeg_installing(true);
+    fn on_tool_checked(&mut self, idx: usize, res: Result<tools::ToolUpdateInfo, String>, silent: bool) {
+        if self.uninstalling || idx >= self.tools.len() {
+            return;
         }
-        let w = self.ui.clone();
-        self.rt.spawn(async move {
-            let res = tokio::task::spawn_blocking(ytdlp::setup_ffmpeg)
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|r| r);
-            let _ = w.upgrade_in_event_loop(move |ui| {
-                ui.set_ffmpeg_installing(false);
-                sync_tools_ui(&ui);
-                match res {
-                    Ok(()) => ui.invoke_show_toast("ffmpeg is ready".into()),
-                    Err(e) => ui.invoke_show_toast(format!("ffmpeg setup failed: {e}").into()),
+        if self.tools[idx].tracker.is_some() {
+            return;
+        }
+        let tool = self.tools[idx].tool;
+        match res {
+            Ok(info) if !info.installed => {
+                self.tools[idx].state = ToolState::Missing;
+                self.tools[idx].status.clear();
+                self.tools[idx].pending = Some(info);
+            }
+            Ok(info) if info.is_newer => {
+                let ver = info.latest_version.clone();
+                self.tools[idx].state = ToolState::Available;
+                self.tools[idx].status = if tool == tools::Tool::YtDlp {
+                    format!("Update {ver} is available!")
+                } else {
+                    format!("Update v{ver} is available!")
+                };
+                self.tools[idx].pending = Some(info);
+                if !silent {
+                    self.toast(&format!("{} {ver} is available!", tool.display_name()));
                 }
-            });
+            }
+            Ok(info) => {
+                let meta = tools::ToolMeta { version: info.latest_version.clone(), sha256: info.sha256.clone() };
+                self.tools[idx].state = ToolState::Ready;
+                self.tools[idx].installed_version = Some(info.latest_version);
+                self.tools[idx].status = tools::format_installed_label(Some(&meta), tool);
+                self.tools[idx].pending = None;
+                if !silent {
+                    self.toast(&format!("{} is up to date", tool.display_name()));
+                }
+            }
+            Err(_) if silent => {
+                let dir = self.tools_dir();
+                if self.tools[idx].state == ToolState::Checking {
+                    self.tools[idx] = ToolEntry::from_disk(tool, &dir);
+                }
+            }
+            Err(e) => {
+                self.tools[idx].state = ToolState::Failed;
+                self.tools[idx].status = format!("Check failed: {e}");
+                self.toast(&format!("{} check failed: {e}", tool.display_name()));
+            }
+        }
+        self.sync_tool_row(idx);
+        self.sync_tools_summary();
+    }
+
+    fn apply_tool_update(&mut self, idx: usize) {
+        let Some(entry) = self.tools.get_mut(idx) else { return };
+        if entry.tracker.is_some() {
+            return;
+        }
+        let tool = entry.tool;
+        let pending = entry.pending.clone();
+        let subj = pending
+            .as_ref()
+            .map(|p| format!("{} {}", tool.display_name(), p.latest_version))
+            .unwrap_or_else(|| tool.display_name().into());
+        let src = if tool == tools::Tool::Ffmpeg && cfg!(target_os = "macos") { "mirror" } else { "GitHub" };
+        let progress = Arc::new(update::UpdateProgress::new());
+        entry.state = ToolState::Updating;
+        entry.progress_val = 0.0;
+        entry.badge = "Connecting…".into();
+        entry.tracker = Some(update::UpdateTracker::with_subject(subj, src, progress.clone()));
+        self.sync_tool_row(idx);
+        self.sync_tools_summary();
+        if !self.tool_progress_timer.running() {
+            self.tool_progress_timer.start(TimerMode::Repeated, Duration::from_millis(200), || with_ctl(|c| c.sync_tool_progress()));
+        }
+
+        let client = self.client.clone();
+        let dir = self.tools_dir();
+        self.rt.spawn(async move {
+            let cancel = CancellationToken::new();
+            let res = match pending {
+                Some(info) => tools::install_or_update_in(&client, &dir, &info, &progress, &cancel)
+                    .await
+                    .map(|_| info.latest_version),
+                None => tools::setup_or_update_tool_in(&client, &dir, tool, &progress, &cancel)
+                    .await
+                    .map(|i| i.latest_version),
+            };
+            let _ = slint::invoke_from_event_loop(move || with_ctl(move |c| c.on_tool_applied(idx, res)));
         });
+    }
+
+    fn on_tool_applied(&mut self, idx: usize, res: Result<String, String>) {
+        if self.uninstalling || idx >= self.tools.len() {
+            return;
+        }
+        let tool = self.tools[idx].tool;
+        self.tools[idx].tracker = None;
+        self.tools[idx].badge.clear();
+        if !self.tools.iter().any(|t| t.tracker.is_some()) {
+            self.tool_progress_timer.stop();
+        }
+        match res {
+            Ok(ver) => {
+                let meta = tools::ToolMeta { version: ver.clone(), sha256: String::new() };
+                self.tools[idx].state = ToolState::Ready;
+                self.tools[idx].installed_version = Some(ver);
+                self.tools[idx].status = tools::format_installed_label(Some(&meta), tool);
+                self.tools[idx].progress_val = 1.0;
+                self.tools[idx].pending = None;
+                self.toast(&format!("{} is ready", tool.display_name()));
+            }
+            Err(e) => {
+                self.tools[idx].state = ToolState::Failed;
+                self.tools[idx].status = format!("Setup failed: {e}");
+                self.tools[idx].progress_val = 0.0;
+                self.toast(&format!("{} setup failed: {e}", tool.display_name()));
+            }
+        }
+        self.sync_tool_row(idx);
+        self.sync_tools_summary();
+    }
+
+    fn check_all_tools(&mut self, silent: bool) {
+        for i in 0..self.tools.len() {
+            if !silent || self.tools[i].state == ToolState::Ready {
+                self.check_tool_update(i, silent);
+            }
+        }
+    }
+
+    fn setup_all_tools(&mut self) {
+        let dir = self.tools_dir();
+        for i in 0..self.tools.len() {
+            let need = matches!(self.tools[i].state, ToolState::Missing | ToolState::Available | ToolState::Failed)
+                || self.tools[i].tool.path_in(&dir).is_none();
+            if need {
+                self.apply_tool_update(i);
+            }
+        }
+    }
+
+    fn dismiss_tools_dialog(&mut self) {
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_tools_dialog_open(false);
+        }
+        self.tools_prompted = true;
+        self.save_settings();
     }
 
     fn retry_video_with_browser(&mut self, idx: i32) {
@@ -1879,8 +2115,17 @@ impl App {
             ui.window().set_size(slint::LogicalSize::new(s.window_width as f32, s.window_height as f32));
         }
         ui.global::<Theme>().set_mode(s.theme.clamp(0, 2));
-        sync_tools_ui(ui);
         ui.set_ext_state(if install::is_installed() { ExtState::Ready } else { ExtState::NotSetUp });
+
+        let tools_dir = cfg.data_dir.join("tools");
+        let tool_entries = tools::Tool::ALL.map(|t| ToolEntry::from_disk(t, &tools_dir));
+        let tools_model = Rc::new(VecModel::from(tool_entries.iter().map(ToolEntry::row).collect::<Vec<_>>()));
+        ui.set_tools(ModelRc::from(tools_model.clone()));
+        let all_ready = tool_entries.iter().all(|e| e.state == ToolState::Ready);
+        let tools_prompted = s.tools_prompted || all_ready;
+        if cfg.ipc && !tools_prompted {
+            ui.set_tools_dialog_open(true);
+        }
 
         // ---- history: one model, the sidebar pages are filtered views of it ---------
         let items: Vec<Item> = store::load_history(&cfg.data_dir).into_iter().map(Item::from_saved).collect();
@@ -1919,6 +2164,10 @@ impl App {
             settings: Timer::default(),
             update_timer: Timer::default(),
             update_progress_timer: Timer::default(),
+            tool_progress_timer: Timer::default(),
+            tools: tool_entries,
+            tools_model,
+            tools_prompted,
             background: false,
             speeds: VecDeque::new(),
             last_sample: Instant::now(),
@@ -1936,8 +2185,14 @@ impl App {
         }));
         CTL.with(|c| *c.borrow_mut() = Rc::downgrade(&ctl));
         ctl.borrow().refresh_stats();
+        ctl.borrow().sync_tools_summary();
         if check_updates {
-            ctl.borrow().update_timer.start(TimerMode::SingleShot, Duration::from_secs(4), || with_ctl(|c| c.check_update(true)));
+            ctl.borrow().update_timer.start(TimerMode::SingleShot, Duration::from_secs(4), || {
+                with_ctl(|c| {
+                    c.check_update(true);
+                    c.check_all_tools(true);
+                })
+            });
         }
 
         // ---- UI callbacks -------------------------------------------------------
@@ -1975,8 +2230,11 @@ impl App {
             on_clear_done => |c| c.clear_done();
             on_open_download_folder => |c| c.open_download_folder();
             on_quit_requested => |c| c.quit();
-            on_setup_ytdlp => |c| c.setup_ytdlp();
-            on_setup_ffmpeg => |c| c.setup_ffmpeg();
+            on_check_tool_update => |c, idx| c.check_tool_update(idx.max(0) as usize, false);
+            on_apply_tool_update => |c, idx| c.apply_tool_update(idx.max(0) as usize);
+            on_check_all_tools => |c| c.check_all_tools(false);
+            on_setup_all_tools => |c| c.setup_all_tools();
+            on_dismiss_tools_dialog => |c| c.dismiss_tools_dialog();
             on_check_update => |c| c.check_update(false);
             on_apply_update => |c| c.apply_update();
             on_restart_app => |c| c.restart();

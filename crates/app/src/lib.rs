@@ -6,6 +6,7 @@ pub mod install;
 pub mod ipc;
 pub mod store;
 pub mod sys;
+pub mod tools;
 pub mod update;
 pub mod ytdlp;
 

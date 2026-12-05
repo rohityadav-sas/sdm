@@ -27,6 +27,9 @@ pub struct Settings {
     /// or `file:<path>` pointing at a Netscape `cookies.txt` file.
     #[serde(default)]
     pub video_cookies: String,
+    /// True once the first-install prompt to set up `yt-dlp`, `ffmpeg`, and `deno` has been shown/handled.
+    #[serde(default)]
+    pub tools_prompted: bool,
 }
 
 impl Default for Settings {
@@ -44,6 +47,7 @@ impl Default for Settings {
             window_height: 0,
             video_quality: 0,
             video_cookies: String::new(),
+            tools_prompted: false,
         }
     }
 }

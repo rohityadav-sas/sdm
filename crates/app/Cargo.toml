@@ -19,19 +19,23 @@ dirs.workspace = true
 engine = { path = "../engine" }
 image.workspace = true
 interprocess.workspace = true
+lzma-rust2.workspace = true
 rfd.workspace = true
 self-replace.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 slint = { workspace = true, features = ["std", "backend-winit", "renderer-femtovg", "renderer-software", "compat-1-18", "unstable-winit-030"] }
+tar.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["process", "io-util"] }
+zip.workspace = true
 
 [build-dependencies]
 slint-build.workspace = true
 
 [dev-dependencies]
+lzma-rust2 = { workspace = true, features = ["encoder"] }
 png.workspace = true
 slint = { workspace = true, features = ["std", "renderer-software", "software-renderer-systemfonts", "compat-1-18"] }
 testkit.workspace = true

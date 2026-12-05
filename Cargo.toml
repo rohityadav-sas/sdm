@@ -3,7 +3,7 @@ members = ["crates/engine", "crates/app", "crates/testkit"]
 resolver = "3"
 
 [workspace.package]
-version = "1.0.3"
+version = "1.0.4"
 edition = "2024"
 license = "GPL-3.0-only"
 rust-version = "1.95"
@@ -14,6 +14,7 @@ dirs = "7"
 fs4 = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 interprocess = "2"
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz"] }
 percent-encoding = "2"
 png = "0.17"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
@@ -25,11 +26,13 @@ serde_json = "1"
 sha2 = "0.11"
 slint = { version = "~1.18", default-features = false }
 slint-build = "~1.18"
+tar = "0.4"
 tempfile = "3"
 testkit = { path = "crates/testkit" }
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 tokio-util = { version = "0.7", default-features = false }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [profile.release]
 opt-level = "s"

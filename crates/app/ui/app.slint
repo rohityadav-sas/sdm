@@ -1,12 +1,12 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { DownloadItem, Status, FileKind, UpdateState, ExtState, ResizeDir, VideoQualityOption, VideoSubtitleItem, VideoChapterItem } from "types.slint";
+import { DownloadItem, Status, FileKind, UpdateState, ExtState, ResizeDir, VideoQualityOption, VideoSubtitleItem, VideoChapterItem, ToolItem, ToolState } from "types.slint";
 import { IconButton, Button, Entry, Card, SidebarItem, MenuItem, MenuButton, TipState } from "components.slint";
 import { DownloadRow } from "row.slint";
-import { AddDialog, VideoDialog, UninstallDialog, Toast } from "overlays.slint";
+import { AddDialog, VideoDialog, ToolsSetupDialog, UninstallDialog, Toast } from "overlays.slint";
 import { PreferencesPage, ExtensionPage } from "pages.slint";
 
-export { Theme, DownloadItem, Status, FileKind, UpdateState, ExtState, ResizeDir, VideoQualityOption, VideoSubtitleItem, VideoChapterItem }
+export { Theme, DownloadItem, Status, FileKind, UpdateState, ExtState, ResizeDir, VideoQualityOption, VideoSubtitleItem, VideoChapterItem, ToolItem, ToolState }
 
 /// One header bar (title and buttons on the right). Dragging it moves the window.
 component HeaderBar inherits Rectangle {
@@ -116,10 +116,13 @@ export component MainWindow inherits Window {
     in-out property <bool> video-dialog-embed-chapters: false;
     in-out property <bool> video-dialog-embed-metadata: true;
     in-out property <int> video-dialog-tab: 0;
-    in property <bool> ytdlp-ready: true;
-    in property <bool> ytdlp-installing: false;
-    in property <bool> ffmpeg-ready: true;
-    in property <bool> ffmpeg-installing: false;
+    in property <[ToolItem]> tools;
+    in property <bool> tools-any-missing: false;
+    in property <bool> tools-any-available: false;
+    in property <bool> tools-any-failed: false;
+    in property <bool> tools-busy: false;
+    in property <bool> tools-all-ready: true;
+    in-out property <bool> tools-dialog-open: false;
     in-out property <string> link-text;
     // 0 all, 1 active, 2 completed, 3 stopped, 4 preferences, 5 browser extension
     in-out property <int> page: 0;
@@ -143,8 +146,11 @@ export component MainWindow inherits Window {
     callback submit-video-dialog();
     callback cancel-video-dialog();
     callback browse-video-folder();
-    callback setup-ytdlp();
-    callback setup-ffmpeg();
+    callback check-tool-update(int);
+    callback apply-tool-update(int);
+    callback check-all-tools();
+    callback setup-all-tools();
+    callback dismiss-tools-dialog();
     callback paste-requested();
     callback toggle(int);
     callback open-folder(int);
@@ -405,10 +411,10 @@ export component MainWindow inherits Window {
                             notify <=> root.notifications;
                             keep-running <=> root.background-mode;
                             theme-mode <=> Theme.mode;
-                            ytdlp-ready: root.ytdlp-ready;
-                            ytdlp-installing: root.ytdlp-installing;
-                            ffmpeg-ready: root.ffmpeg-ready;
-                            ffmpeg-installing: root.ffmpeg-installing;
+                            tools: root.tools;
+                            tools-any-missing: root.tools-any-missing;
+                            tools-any-available: root.tools-any-available;
+                            tools-busy: root.tools-busy;
                             version: root.version;
                             update-status: root.update-status;
                             update-state: root.update-state;
@@ -416,8 +422,10 @@ export component MainWindow inherits Window {
                             update-badge: root.update-badge;
                             browse => { root.browse-folder(false); }
                             theme-changed(i) => { root.settings-changed(); }
-                            setup-ytdlp => { root.setup-ytdlp(); }
-                            setup-ffmpeg => { root.setup-ffmpeg(); }
+                            check-tool-update(i) => { root.check-tool-update(i); }
+                            apply-tool-update(i) => { root.apply-tool-update(i); }
+                            check-all-tools => { root.check-all-tools(); }
+                            setup-all-tools => { root.setup-all-tools(); }
                             check-update => { root.check-update(); }
                             apply-update => { root.apply-update(); }
                             restart-app => { root.restart-app(); }
@@ -507,6 +515,17 @@ export component MainWindow inherits Window {
         toggle-subtitle(i) => { root.toggle-video-subtitle(i); }
         set-all-subtitles(v) => { root.set-all-video-subtitles(v); }
         submit => { root.submit-video-dialog(); }
+    }
+
+    ToolsSetupDialog {
+        x: 0; y: 0; width: root.width; height: root.height;
+        open <=> root.tools-dialog-open;
+        tools: root.tools;
+        busy: root.tools-busy;
+        all-ready: root.tools-all-ready;
+        any-failed: root.tools-any-failed;
+        setup-all => { root.setup-all-tools(); }
+        dismiss => { root.dismiss-tools-dialog(); }
     }
 
     UninstallDialog {

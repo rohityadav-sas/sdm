@@ -1,0 +1,959 @@
+//! Self-managed standalone video tools (`yt-dlp`, `ffmpeg`, `deno`).
+//!
+//! All tools are downloaded directly from upstream releases with SHA-256
+//! verification, extracted in pure Rust into [`managed_tools_dir()`], and
+//! discovered **only** from that directory—system-wide installs and OS package
+//! managers are never used.
+
+use crate::store;
+use crate::update::{self, UpdateProgress};
+use engine::{CancellationToken, Client, Outcome, Target};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufReader};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Tool {
+    YtDlp,
+    Ffmpeg,
+    Deno,
+}
+
+impl Tool {
+    pub const ALL: [Tool; 3] = [Tool::YtDlp, Tool::Ffmpeg, Tool::Deno];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::YtDlp => "yt-dlp",
+            Self::Ffmpeg => "ffmpeg",
+            Self::Deno => "deno",
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        self.id()
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::YtDlp => "Required for video sites",
+            Self::Ffmpeg => "Required to merge video & audio",
+            Self::Deno => "JavaScript runtime for YouTube extraction",
+        }
+    }
+
+    pub const fn exe_name(self) -> &'static str {
+        if cfg!(windows) {
+            match self {
+                Self::YtDlp => "yt-dlp.exe",
+                Self::Ffmpeg => "ffmpeg.exe",
+                Self::Deno => "deno.exe",
+            }
+        } else {
+            self.id()
+        }
+    }
+
+    pub const fn companion_exe(self) -> Option<&'static str> {
+        match self {
+            Self::Ffmpeg => Some(if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" }),
+            Self::YtDlp | Self::Deno => None,
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "yt-dlp" => Some(Self::YtDlp),
+            "ffmpeg" => Some(Self::Ffmpeg),
+            "deno" => Some(Self::Deno),
+            _ => None,
+        }
+    }
+
+    pub fn path_in(self, dir: &Path) -> Option<PathBuf> {
+        let p = dir.join(self.exe_name());
+        is_executable(&p).then_some(p)
+    }
+
+    pub fn is_ready(self) -> bool {
+        self.path_in(&managed_tools_dir()).is_some()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchiveKind {
+    RawExecutable,
+    Zip,
+    TarXz,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolMeta {
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolUpdateInfo {
+    pub tool: Tool,
+    pub installed: bool,
+    pub installed_version: Option<String>,
+    pub latest_version: String,
+    pub is_newer: bool,
+    pub url: String,
+    pub sha256: String,
+    pub archive: ArchiveKind,
+}
+
+/// Directory where SDM keeps its self-managed standalone tools (`yt-dlp`, `ffmpeg`, `deno`).
+pub fn managed_tools_dir() -> PathBuf {
+    crate::ipc::data_dir().join("tools")
+}
+
+/// Locate an executable inside SDM's own [`managed_tools_dir()`] (never falls back to system `PATH`).
+pub fn find_tool(name: &str) -> Option<PathBuf> {
+    find_tool_in(&managed_tools_dir(), name)
+}
+
+pub fn find_tool_in(dir: &Path, name: &str) -> Option<PathBuf> {
+    let exe = if cfg!(windows) && !name.ends_with(".exe") {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    };
+    let p = dir.join(exe);
+    is_executable(&p).then_some(p)
+}
+
+pub(crate) fn is_executable(p: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(p) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+pub fn tools_ready() -> (bool, bool) {
+    (Tool::YtDlp.is_ready(), Tool::Ffmpeg.is_ready())
+}
+
+pub fn all_tools_ready() -> bool {
+    all_tools_ready_in(&managed_tools_dir())
+}
+
+pub fn all_tools_ready_in(dir: &Path) -> bool {
+    Tool::ALL.iter().all(|t| t.path_in(dir).is_some())
+}
+
+const MANIFEST_FILE: &str = ".tools.json";
+static MANIFEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn lock_for(tool: Tool) -> &'static tokio::sync::Mutex<()> {
+    static LOCKS: OnceLock<[tokio::sync::Mutex<()>; 3]> = OnceLock::new();
+    let arr = LOCKS.get_or_init(|| [tokio::sync::Mutex::new(()), tokio::sync::Mutex::new(()), tokio::sync::Mutex::new(())]);
+    match tool {
+        Tool::YtDlp => &arr[0],
+        Tool::Ffmpeg => &arr[1],
+        Tool::Deno => &arr[2],
+    }
+}
+
+fn manifest_lock() -> &'static Mutex<()> {
+    MANIFEST_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+pub fn read_manifest_in(dir: &Path) -> BTreeMap<String, ToolMeta> {
+    let _g = manifest_lock().lock().unwrap_or_else(|e| e.into_inner());
+    std::fs::read(dir.join(MANIFEST_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+pub fn read_meta_in(dir: &Path, tool: Tool) -> Option<ToolMeta> {
+    tool.path_in(dir)?;
+    read_manifest_in(dir).remove(tool.id())
+}
+
+fn write_meta_in(dir: &Path, tool: Tool, meta: ToolMeta) -> io::Result<()> {
+    let _g = manifest_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let path = dir.join(MANIFEST_FILE);
+    let mut map: BTreeMap<String, ToolMeta> = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    map.insert(tool.id().to_string(), meta);
+    let bytes = serde_json::to_vec_pretty(&map).map_err(io::Error::other)?;
+    store::write_atomic(&path, &bytes, false)
+}
+
+pub fn installed_version_in(dir: &Path, tool: Tool) -> Option<String> {
+    read_meta_in(dir, tool).map(|m| m.version).filter(|v| !v.is_empty())
+}
+
+fn normalize_version(v: &str) -> &str {
+    v.trim().trim_start_matches('v')
+}
+
+fn ytdlp_asset_name() -> &'static str {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "aarch64") => "yt-dlp_arm64.exe",
+        ("windows", _) => "yt-dlp.exe",
+        ("macos", _) => "yt-dlp_macos",
+        ("linux", "aarch64") => "yt-dlp_linux_aarch64",
+        _ => "yt-dlp_linux",
+    }
+}
+
+fn ffmpeg_asset() -> (&'static str, ArchiveKind) {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "aarch64") => ("ffmpeg-master-latest-winarm64-gpl.zip", ArchiveKind::Zip),
+        ("windows", _) => ("ffmpeg-master-latest-win64-gpl.zip", ArchiveKind::Zip),
+        ("linux", "aarch64") => ("ffmpeg-master-latest-linuxarm64-gpl.tar.xz", ArchiveKind::TarXz),
+        ("linux", _) => ("ffmpeg-master-latest-linux64-gpl.tar.xz", ArchiveKind::TarXz),
+        ("macos", _) => ("ffmpeg.zip", ArchiveKind::Zip),
+        _ => ("ffmpeg-master-latest-linux64-gpl.tar.xz", ArchiveKind::TarXz),
+    }
+}
+
+fn deno_asset_name() -> &'static str {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "aarch64") => "deno-aarch64-pc-windows-msvc.zip",
+        ("windows", _) => "deno-x86_64-pc-windows-msvc.zip",
+        ("macos", "aarch64") => "deno-aarch64-apple-darwin.zip",
+        ("macos", _) => "deno-x86_64-apple-darwin.zip",
+        ("linux", "aarch64") => "deno-aarch64-unknown-linux-gnu.zip",
+        _ => "deno-x86_64-unknown-linux-gnu.zip",
+    }
+}
+
+async fn resolve_github_latest_tag(client: &Client, repo_base: &str) -> Result<String, String> {
+    let latest_url = format!("{repo_base}/releases/latest");
+    let resp = match tokio::time::timeout(Duration::from_secs(15), client.head(&latest_url).send()).await {
+        Ok(Ok(r)) if r.status().is_success() => r,
+        _ => tokio::time::timeout(
+            Duration::from_secs(15),
+            client.get(&latest_url).header("range", "bytes=0-0").send(),
+        )
+        .await
+        .map_err(|_| "Timed out resolving latest release".to_string())?
+        .map_err(|e| format!("Failed checking latest release: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("Failed checking latest release: {e}"))?,
+    };
+    let final_url = resp.url().as_str().trim_end_matches('/');
+    final_url
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty() && *s != "latest")
+        .map(str::to_string)
+        .ok_or_else(|| format!("Unexpected release redirect URL: {final_url}"))
+}
+
+fn parse_sha256_sums(body: &str, asset: &str) -> Option<String> {
+    body.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?.trim();
+        let name = parts.next()?.trim().trim_start_matches('*');
+        let matches = name == asset || Path::new(name).file_name().and_then(|s| s.to_str()) == Some(asset);
+        (matches && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then(|| hash.to_ascii_lowercase())
+    })
+}
+
+fn parse_single_sha256(body: &str) -> Option<String> {
+    body.split_whitespace()
+        .next()
+        .map(str::trim)
+        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_ascii_lowercase)
+}
+
+fn parse_http_date_ymd(hdr: &str) -> Option<String> {
+    // Example: "Fri, 04 Dec 2026 22:17:58 GMT"
+    let parts: Vec<&str> = hdr.split_whitespace().collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    let day: u8 = parts[1].parse().ok()?;
+    let month = match parts[2] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: u16 = parts[3].parse().ok()?;
+    Some(format!("{year:04}-{month:02}-{day:02}"))
+}
+
+async fn fetch_text_with_modified(client: &Client, url: &str) -> Result<(String, Option<String>), String> {
+    let resp = tokio::time::timeout(Duration::from_secs(20), client.get(url).send())
+        .await
+        .map_err(|_| format!("Timed out fetching {url}"))?
+        .map_err(|e| format!("Request failed: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("Server returned error: {e}"))?;
+    let modified = resp
+        .headers()
+        .get("last-modified")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_http_date_ymd);
+    let text = tokio::time::timeout(Duration::from_secs(20), resp.text())
+        .await
+        .map_err(|_| "Timed out reading checksum file".to_string())?
+        .map_err(|e| format!("Failed reading response: {e}"))?;
+    Ok((text, modified))
+}
+
+#[derive(Clone, Debug)]
+struct Sources {
+    ytdlp_repo: String,
+    ffmpeg_builds_repo: String,
+    ffmpeg_macos_redirect: String,
+    deno_repo: String,
+}
+
+impl Sources {
+    fn upstream() -> Self {
+        let mac_arch = if std::env::consts::ARCH == "aarch64" { "arm64" } else { "amd64" };
+        Self {
+            ytdlp_repo: "https://github.com/yt-dlp/yt-dlp".into(),
+            ffmpeg_builds_repo: "https://github.com/yt-dlp/FFmpeg-Builds".into(),
+            ffmpeg_macos_redirect: format!("https://ffmpeg.martin-riedl.de/redirect/latest/macos/{mac_arch}/release/ffmpeg.zip"),
+            deno_repo: "https://github.com/denoland/deno".into(),
+        }
+    }
+}
+
+pub async fn check_tool(client: &Client, tool: Tool) -> Result<ToolUpdateInfo, String> {
+    check_tool_in(client, &managed_tools_dir(), tool).await
+}
+
+pub async fn check_tool_in(client: &Client, dir: &Path, tool: Tool) -> Result<ToolUpdateInfo, String> {
+    check_tool_with_sources(client, dir, tool, &Sources::upstream()).await
+}
+
+async fn check_tool_with_sources(client: &Client, dir: &Path, tool: Tool, src: &Sources) -> Result<ToolUpdateInfo, String> {
+    let installed = tool.path_in(dir).is_some();
+    let meta = if installed { read_manifest_in(dir).remove(tool.id()) } else { None };
+    let installed_version = meta.as_ref().map(|m| m.version.clone()).filter(|v| !v.is_empty());
+
+    let (latest_version, url, sha256, archive) = match tool {
+        Tool::YtDlp => {
+            let tag = resolve_github_latest_tag(client, &src.ytdlp_repo).await?;
+            let asset = ytdlp_asset_name();
+            let sums_url = format!("{}/releases/download/{tag}/SHA2-256SUMS", src.ytdlp_repo);
+            let (sums, _) = fetch_text_with_modified(client, &sums_url).await?;
+            let sha256 = parse_sha256_sums(&sums, asset)
+                .ok_or_else(|| format!("SHA2-256SUMS has no entry for {asset}"))?;
+            let url = format!("{}/releases/download/{tag}/{asset}", src.ytdlp_repo);
+            (tag, url, sha256, ArchiveKind::RawExecutable)
+        }
+        Tool::Ffmpeg if cfg!(target_os = "macos") => {
+            let resp = tokio::time::timeout(
+                Duration::from_secs(20),
+                client.get(&src.ffmpeg_macos_redirect).header("range", "bytes=0-0").send(),
+            )
+            .await
+            .map_err(|_| "Timed out resolving macOS ffmpeg build".to_string())?
+            .map_err(|e| format!("Failed resolving macOS ffmpeg: {e}"))?
+            .error_for_status()
+            .map_err(|e| format!("macOS ffmpeg lookup error: {e}"))?;
+            let final_url = resp.url().as_str().to_string();
+            let ver = final_url
+                .rsplit('/')
+                .nth(1)
+                .and_then(|seg| seg.split_once('_').map(|(_, v)| v).or(Some(seg)))
+                .filter(|v| !v.is_empty())
+                .unwrap_or("latest")
+                .to_string();
+            let (sum_txt, _) = fetch_text_with_modified(client, &format!("{final_url}.sha256")).await?;
+            let sha256 = parse_single_sha256(&sum_txt).ok_or_else(|| "Invalid macOS ffmpeg checksum".to_string())?;
+            (ver, final_url, sha256, ArchiveKind::Zip)
+        }
+        Tool::Ffmpeg => {
+            let (asset, archive) = ffmpeg_asset();
+            let sums_url = format!("{}/releases/latest/download/checksums.sha256", src.ffmpeg_builds_repo);
+            let (sums, modified) = fetch_text_with_modified(client, &sums_url).await?;
+            let sha256 = parse_sha256_sums(&sums, asset)
+                .ok_or_else(|| format!("checksums.sha256 has no entry for {asset}"))?;
+            let ver = modified.unwrap_or_else(|| sha256[..8].to_string());
+            let url = format!("{}/releases/latest/download/{asset}", src.ffmpeg_builds_repo);
+            (ver, url, sha256, archive)
+        }
+        Tool::Deno => {
+            let tag = resolve_github_latest_tag(client, &src.deno_repo).await?;
+            let ver = normalize_version(&tag).to_string();
+            let asset = deno_asset_name();
+            let sum_url = format!("{}/releases/download/{tag}/{asset}.sha256sum", src.deno_repo);
+            let (sum_txt, _) = fetch_text_with_modified(client, &sum_url).await?;
+            let sha256 = parse_single_sha256(&sum_txt).ok_or_else(|| format!("Invalid checksum for {asset}"))?;
+            let url = format!("{}/releases/download/{tag}/{asset}", src.deno_repo);
+            (ver, url, sha256, ArchiveKind::Zip)
+        }
+    };
+
+    let is_newer = if !installed {
+        true
+    } else if let Some(m) = &meta {
+        !m.sha256.eq_ignore_ascii_case(&sha256)
+            && (tool == Tool::Ffmpeg || normalize_version(&m.version) != normalize_version(&latest_version))
+    } else {
+        true
+    };
+
+    Ok(ToolUpdateInfo {
+        tool,
+        installed,
+        installed_version,
+        latest_version,
+        is_newer,
+        url,
+        sha256,
+        archive,
+    })
+}
+
+pub async fn check_all_tools(client: &Client) -> Vec<(Tool, Result<ToolUpdateInfo, String>)> {
+    let dir = managed_tools_dir();
+    let (r0, r1, r2) = tokio::join!(
+        check_tool_in(client, &dir, Tool::YtDlp),
+        check_tool_in(client, &dir, Tool::Ffmpeg),
+        check_tool_in(client, &dir, Tool::Deno),
+    );
+    vec![(Tool::YtDlp, r0), (Tool::Ffmpeg, r1), (Tool::Deno, r2)]
+}
+
+struct TempCleanup(Vec<PathBuf>);
+impl Drop for TempCleanup {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn extract_from_zip(archive_path: &Path, stage_dir: &Path, wanted: &[&str]) -> Result<Vec<(String, PathBuf)>, String> {
+    let file = File::open(archive_path).map_err(|e| format!("Failed opening archive: {e}"))?;
+    let mut zip = zip::ZipArchive::new(BufReader::new(file)).map_err(|e| format!("Invalid zip archive: {e}"))?;
+    let mut out = Vec::new();
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i).map_err(|e| format!("Zip read error: {e}"))?;
+        if !entry.is_file() {
+            continue;
+        }
+        let Some(leaf) = entry.enclosed_name().and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string)) else {
+            continue;
+        };
+        if !wanted.contains(&leaf.as_str()) || out.iter().any(|(n, _)| n == &leaf) {
+            continue;
+        }
+        let dest = stage_dir.join(format!(".extract-{}-{}-{leaf}", std::process::id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed)));
+        let mut f = OpenOptions::new().write(true).create(true).truncate(true).open(&dest).map_err(|e| e.to_string())?;
+        io::copy(&mut entry, &mut f).map_err(|e| format!("Failed extracting {leaf}: {e}"))?;
+        out.push((leaf, dest));
+        if out.len() == wanted.len() {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn extract_from_tar_xz(archive_path: &Path, stage_dir: &Path, wanted: &[&str]) -> Result<Vec<(String, PathBuf)>, String> {
+    let file = File::open(archive_path).map_err(|e| format!("Failed opening archive: {e}"))?;
+    let xz = lzma_rust2::XzReader::new(BufReader::new(file), false);
+    let mut tar = tar::Archive::new(xz);
+    let entries = tar.entries().map_err(|e| format!("Invalid .tar.xz archive: {e}"))?;
+    let mut out = Vec::new();
+    for entry_res in entries {
+        let mut entry = entry_res.map_err(|e| format!("Tar read error: {e}"))?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let Ok(path) = entry.path() else { continue };
+        let Some(leaf) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
+            continue;
+        };
+        if !wanted.contains(&leaf.as_str()) || out.iter().any(|(n, _)| n == &leaf) {
+            continue;
+        }
+        let dest = stage_dir.join(format!(".extract-{}-{}-{leaf}", std::process::id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed)));
+        let mut f = OpenOptions::new().write(true).create(true).truncate(true).open(&dest).map_err(|e| e.to_string())?;
+        io::copy(&mut entry, &mut f).map_err(|e| format!("Failed extracting {leaf}: {e}"))?;
+        out.push((leaf, dest));
+        if out.len() == wanted.len() {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn unpack_binaries(archive_path: &Path, dir: &Path, info: &ToolUpdateInfo) -> Result<Vec<(String, PathBuf)>, String> {
+    let main_exe = info.tool.exe_name();
+    let mut wanted = vec![main_exe];
+    if let Some(comp) = info.tool.companion_exe() {
+        wanted.push(comp);
+    }
+
+    let extracted = match info.archive {
+        ArchiveKind::RawExecutable => {
+            let stage = dir.join(format!(".extract-{}-{}-{main_exe}", std::process::id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed)));
+            if std::fs::rename(archive_path, &stage).is_err() {
+                std::fs::copy(archive_path, &stage).map_err(|e| e.to_string())?;
+            }
+            vec![(main_exe.to_string(), stage)]
+        }
+        ArchiveKind::Zip => extract_from_zip(archive_path, dir, &wanted)?,
+        ArchiveKind::TarXz => extract_from_tar_xz(archive_path, dir, &wanted)?,
+    };
+
+    if !extracted.iter().any(|(n, _)| n == main_exe) {
+        return Err(format!("Archive did not contain {main_exe}"));
+    }
+    for (name, p) in &extracted {
+        let len = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        if len == 0 {
+            return Err(format!("Extracted {name} is empty"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(extracted)
+}
+
+pub async fn install_or_update_with_progress(
+    client: &Client,
+    info: &ToolUpdateInfo,
+    progress: &UpdateProgress,
+    cancel: &CancellationToken,
+) -> Result<PathBuf, String> {
+    install_or_update_in(client, &managed_tools_dir(), info, progress, cancel).await
+}
+
+pub async fn install_or_update_in(
+    client: &Client,
+    dir: &Path,
+    info: &ToolUpdateInfo,
+    progress: &UpdateProgress,
+    cancel: &CancellationToken,
+) -> Result<PathBuf, String> {
+    let lock = lock_for(info.tool);
+    let _guard = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err("Cancelled".into()),
+        g = lock.lock() => g,
+    };
+
+    store::create_private_dir(dir).map_err(|e| e.to_string())?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{}-{}-{seq}.download", info.tool.id(), std::process::id()));
+    let mut part = tmp.as_os_str().to_os_string();
+    part.push(".part");
+    let part_path = PathBuf::from(part);
+    let mut json = part_path.as_os_str().to_os_string();
+    json.push(".json");
+    let json_path = PathBuf::from(json);
+    let mut cleanup = TempCleanup(vec![tmp.clone(), part_path.clone(), json_path.clone()]);
+    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_file(&part_path);
+    let _ = std::fs::remove_file(&json_path);
+
+    let mut req = engine::Request::new(&info.url, Target::File(tmp.clone()));
+    req.connections = 16;
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(600),
+        engine::download(client, &req, progress.stats(), cancel),
+    )
+    .await
+    .map_err(|_| format!("Timed out downloading {}", info.tool.display_name()))?
+    .map_err(|e| format!("Failed downloading {}: {e}", info.tool.display_name()))?;
+
+    let downloaded = match outcome {
+        Outcome::Done(p) => p,
+        Outcome::Paused => return Err("Cancelled".into()),
+    };
+
+    progress.set_stage(update::STAGE_VERIFYING);
+    let expected_sha = info.sha256.clone();
+    let dl_verify = downloaded.clone();
+    let actual_sha = tokio::task::spawn_blocking(move || update::sha256_of(&dl_verify))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("Checksum error: {e}"))?;
+    if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
+        return Err(format!("Checksum mismatch for {} (download may be corrupt)", info.tool.display_name()));
+    }
+
+    progress.set_stage(update::STAGE_INSTALLING);
+    let dir_owned = dir.to_path_buf();
+    let info_owned = info.clone();
+    let dl_extract = downloaded.clone();
+    let staged = tokio::task::spawn_blocking(move || unpack_binaries(&dl_extract, &dir_owned, &info_owned))
+        .await
+        .map_err(|e| e.to_string())??;
+    for (_, p) in &staged {
+        cleanup.0.push(p.clone());
+    }
+
+    let mut main_dest = None;
+    for (name, src) in staged {
+        let dest = dir.join(&name);
+        std::fs::rename(&src, &dest).map_err(|e| format!("Could not install {name}: {e}"))?;
+        if name == info.tool.exe_name() {
+            main_dest = Some(dest);
+        }
+    }
+    let main_dest = main_dest.ok_or_else(|| format!("Missing installed {}", info.tool.exe_name()))?;
+    write_meta_in(
+        dir,
+        info.tool,
+        ToolMeta {
+            version: info.latest_version.clone(),
+            sha256: info.sha256.clone(),
+        },
+    )
+    .map_err(|e| format!("Failed saving tool metadata: {e}"))?;
+
+    Ok(main_dest)
+}
+
+pub async fn setup_or_update_tool(
+    client: &Client,
+    tool: Tool,
+    progress: &UpdateProgress,
+    cancel: &CancellationToken,
+) -> Result<ToolUpdateInfo, String> {
+    setup_or_update_tool_in(client, &managed_tools_dir(), tool, progress, cancel).await
+}
+
+pub async fn setup_or_update_tool_in(
+    client: &Client,
+    dir: &Path,
+    tool: Tool,
+    progress: &UpdateProgress,
+    cancel: &CancellationToken,
+) -> Result<ToolUpdateInfo, String> {
+    let info = check_tool_in(client, dir, tool).await?;
+    if info.is_newer {
+        install_or_update_in(client, dir, &info, progress, cancel).await?;
+    }
+    Ok(ToolUpdateInfo {
+        installed: true,
+        installed_version: Some(info.latest_version.clone()),
+        is_newer: false,
+        ..info
+    })
+}
+
+pub async fn upgrade_ytdlp(client: &Client, cancel: &CancellationToken) -> Result<PathBuf, String> {
+    let progress = UpdateProgress::new();
+    let info = check_tool(client, Tool::YtDlp).await?;
+    if !info.is_newer
+        && let Some(existing) = Tool::YtDlp.path_in(&managed_tools_dir())
+    {
+        return Ok(existing);
+    }
+    install_or_update_with_progress(client, &info, &progress, cancel).await
+}
+
+pub async fn setup_ytdlp(client: &Client, cancel: &CancellationToken) -> Result<PathBuf, String> {
+    let progress = UpdateProgress::new();
+    let info = check_tool(client, Tool::YtDlp).await?;
+    install_or_update_with_progress(client, &info, &progress, cancel).await
+}
+
+pub async fn setup_ffmpeg(client: &Client, cancel: &CancellationToken) -> Result<PathBuf, String> {
+    let progress = UpdateProgress::new();
+    let info = check_tool(client, Tool::Ffmpeg).await?;
+    install_or_update_with_progress(client, &info, &progress, cancel).await
+}
+
+pub async fn setup_deno(client: &Client, cancel: &CancellationToken) -> Result<PathBuf, String> {
+    let progress = UpdateProgress::new();
+    let info = check_tool(client, Tool::Deno).await?;
+    install_or_update_with_progress(client, &info, &progress, cancel).await
+}
+
+/// Format an optional version label concisely for the UI.
+pub fn format_installed_label(meta: Option<&ToolMeta>, tool: Tool) -> String {
+    match meta.map(|m| m.version.trim()).filter(|v| !v.is_empty()) {
+        Some(v) if tool == Tool::YtDlp => format!("Installed · {v}"),
+        Some(v) => format!("Installed · v{}", normalize_version(v)),
+        None => "Installed".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("sdm-tools-test-{name}-{}-{}", std::process::id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn sha256_bytes(data: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn make_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut buf = io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            for (name, data) in entries {
+                zw.start_file(*name, opts).unwrap();
+                zw.write_all(data).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    fn make_tar_xz(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut tar_buf = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_buf);
+            for (name, data) in entries {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(data.len() as u64);
+                hdr.set_mode(0o755);
+                hdr.set_cksum();
+                builder.append_data(&mut hdr, *name, &data[..]).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        let mut xz_buf = Vec::new();
+        {
+            let mut xz = lzma_rust2::XzWriter::new(&mut xz_buf, lzma_rust2::XzOptions::default()).unwrap();
+            xz.write_all(&tar_buf).unwrap();
+            xz.finish().unwrap();
+        }
+        xz_buf
+    }
+
+    async fn serve_mock(routes: Vec<(String, u16, Vec<(String, String)>, Vec<u8>)>) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let routes = Arc::new(routes);
+        let h = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let routes = routes.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = sock.read(&mut buf).await else { return };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut line = req.lines().next().unwrap_or("").split_whitespace();
+                    let method = line.next().unwrap_or("GET");
+                    let path = line.next().unwrap_or("/");
+                    if let Some((_, status, hdrs, body)) = routes.iter().find(|(p, _, _, _)| p == path) {
+                        let mut head = format!("HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
+                        for (k, v) in hdrs {
+                            head.push_str(&format!("{k}: {v}\r\n"));
+                        }
+                        head.push_str("\r\n");
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        if method != "HEAD" {
+                            let _ = sock.write_all(body).await;
+                        }
+                    } else {
+                        let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}"), h)
+    }
+
+    #[test]
+    fn find_tool_in_ignores_system_path_and_checks_only_managed_dir() {
+        let managed = temp_dir("isolated");
+        // Even with standard binaries in system PATH (like `sh`), find_tool_in must never see them.
+        assert!(find_tool_in(&managed, "sh").is_none());
+        assert!(find_tool_in(&managed, "yt-dlp").is_none());
+        assert!(find_tool_in(&managed, "ffmpeg").is_none());
+        assert!(find_tool_in(&managed, "deno").is_none());
+
+        let yt = managed.join(Tool::YtDlp.exe_name());
+        std::fs::write(&yt, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&yt, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(find_tool_in(&managed, "yt-dlp"), Some(yt));
+        let _ = std::fs::remove_dir_all(&managed);
+    }
+
+    #[tokio::test]
+    async fn installs_and_updates_raw_zip_and_tar_xz_archives_with_checksum_verification() {
+        let dir = temp_dir("archives");
+        let client = engine::client().unwrap();
+        let cancel = CancellationToken::new();
+
+        // 1. Raw executable (yt-dlp style)
+        let raw_bin = b"#!/bin/sh\necho yt-dlp-2026.12.01\n".to_vec();
+        let raw_sha = sha256_bytes(&raw_bin);
+
+        // 2. Zip archive with nested bin/ (deno + ffmpeg windows/mac style)
+        let ff_exe = Tool::Ffmpeg.exe_name();
+        let probe_exe = Tool::Ffmpeg.companion_exe().unwrap();
+        let ff_bytes = b"ffmpeg-binary-payload-v1".to_vec();
+        let probe_bytes = b"ffprobe-binary-payload-v1".to_vec();
+        let zip_bytes = make_zip(&[
+            (&format!("ffmpeg-build/bin/{ff_exe}"), &ff_bytes),
+            (&format!("ffmpeg-build/bin/{probe_exe}"), &probe_bytes),
+        ]);
+        let zip_sha = sha256_bytes(&zip_bytes);
+
+        // 3. Tar.xz archive with nested bin/ (ffmpeg linux style)
+        let ff_v2 = b"ffmpeg-binary-payload-v2".to_vec();
+        let tarxz_bytes = make_tar_xz(&[(&format!("ffmpeg-master/bin/{ff_exe}"), &ff_v2)]);
+        let tarxz_sha = sha256_bytes(&tarxz_bytes);
+
+        let yt_asset = ytdlp_asset_name();
+        let deno_asset = deno_asset_name();
+        let (ff_asset, _) = ffmpeg_asset();
+        let deno_bin = b"deno-binary-v2.9.8".to_vec();
+        let deno_zip = make_zip(&[(Tool::Deno.exe_name(), &deno_bin)]);
+        let deno_sha = sha256_bytes(&deno_zip);
+
+        let (base, srv) = serve_mock(vec![
+            ("/yt/releases/latest".into(), 302, vec![("Location".into(), "/yt/releases/tag/2026.12.01".into())], vec![]),
+            ("/yt/releases/tag/2026.12.01".into(), 200, vec![], vec![]),
+            (
+                "/yt/releases/download/2026.12.01/SHA2-256SUMS".into(),
+                200,
+                vec![],
+                format!("{raw_sha}  {yt_asset}\n").into_bytes(),
+            ),
+            (format!("/yt/releases/download/2026.12.01/{yt_asset}"), 200, vec![], raw_bin.clone()),
+            ("/deno/releases/latest".into(), 302, vec![("Location".into(), "/deno/releases/tag/v2.9.8".into())], vec![]),
+            ("/deno/releases/tag/v2.9.8".into(), 200, vec![], vec![]),
+            (
+                format!("/deno/releases/download/v2.9.8/{deno_asset}.sha256sum"),
+                200,
+                vec![],
+                format!("{deno_sha}  {deno_asset}\n").into_bytes(),
+            ),
+            (format!("/deno/releases/download/v2.9.8/{deno_asset}"), 200, vec![], deno_zip),
+            (
+                "/ff/releases/latest/download/checksums.sha256".into(),
+                200,
+                vec![("Last-Modified".into(), "Fri, 04 Dec 2026 22:17:58 GMT".into())],
+                format!("{tarxz_sha}  {ff_asset}\n").into_bytes(),
+            ),
+            (format!("/ff/releases/latest/download/{ff_asset}"), 200, vec![], tarxz_bytes),
+            ("/zipff/ffmpeg.zip".into(), 200, vec![], zip_bytes),
+        ])
+        .await;
+
+        let src = Sources {
+            ytdlp_repo: format!("{base}/yt"),
+            ffmpeg_builds_repo: format!("{base}/ff"),
+            ffmpeg_macos_redirect: String::new(),
+            deno_repo: format!("{base}/deno"),
+        };
+
+        // Check + install yt-dlp
+        let yt_info = check_tool_with_sources(&client, &dir, Tool::YtDlp, &src).await.unwrap();
+        assert!(yt_info.is_newer);
+        assert_eq!(yt_info.latest_version, "2026.12.01");
+        let yt_path = install_or_update_in(&client, &dir, &yt_info, &UpdateProgress::new(), &cancel).await.unwrap();
+        assert_eq!(std::fs::read(&yt_path).unwrap(), raw_bin);
+        let yt_recheck = check_tool_with_sources(&client, &dir, Tool::YtDlp, &src).await.unwrap();
+        assert!(!yt_recheck.is_newer);
+
+        // Check + install deno (.zip)
+        let deno_info = check_tool_with_sources(&client, &dir, Tool::Deno, &src).await.unwrap();
+        assert!(deno_info.is_newer);
+        assert_eq!(deno_info.latest_version, "2.9.8");
+        let deno_path = install_or_update_in(&client, &dir, &deno_info, &UpdateProgress::new(), &cancel).await.unwrap();
+        assert_eq!(std::fs::read(&deno_path).unwrap(), deno_bin);
+        assert!(!check_tool_with_sources(&client, &dir, Tool::Deno, &src).await.unwrap().is_newer);
+
+        // Install ffmpeg from zip (verifies companion ffprobe extraction too)
+        let zip_info = ToolUpdateInfo {
+            tool: Tool::Ffmpeg,
+            installed: false,
+            installed_version: None,
+            latest_version: "zip-v1".into(),
+            is_newer: true,
+            url: format!("{base}/zipff/ffmpeg.zip"),
+            sha256: zip_sha,
+            archive: ArchiveKind::Zip,
+        };
+        let ff_path = install_or_update_in(&client, &dir, &zip_info, &UpdateProgress::new(), &cancel).await.unwrap();
+        assert_eq!(std::fs::read(&ff_path).unwrap(), ff_bytes);
+        assert_eq!(std::fs::read(dir.join(probe_exe)).unwrap(), probe_bytes);
+
+        // Upgrade ffmpeg from .tar.xz (on Linux) or verify TarXz path directly
+        let tarxz_info = ToolUpdateInfo {
+            tool: Tool::Ffmpeg,
+            installed: true,
+            installed_version: Some("zip-v1".into()),
+            latest_version: "2026-12-04".into(),
+            is_newer: true,
+            url: format!("{base}/ff/releases/latest/download/{ff_asset}"),
+            sha256: tarxz_sha,
+            archive: ArchiveKind::TarXz,
+        };
+        let ff_path2 = install_or_update_in(&client, &dir, &tarxz_info, &UpdateProgress::new(), &cancel).await.unwrap();
+        assert_eq!(std::fs::read(&ff_path2).unwrap(), ff_v2);
+
+        if !cfg!(target_os = "macos") {
+            let ff_recheck = check_tool_with_sources(&client, &dir, Tool::Ffmpeg, &src).await.unwrap();
+            assert!(!ff_recheck.is_newer);
+            assert_eq!(ff_recheck.latest_version, "2026-12-04");
+        }
+
+        // Corrupted checksum must fail before modifying destination
+        let bad_info = ToolUpdateInfo {
+            sha256: "0".repeat(64),
+            is_newer: true,
+            ..yt_info
+        };
+        assert!(install_or_update_in(&client, &dir, &bad_info, &UpdateProgress::new(), &cancel).await.is_err());
+        assert_eq!(std::fs::read(&yt_path).unwrap(), raw_bin);
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

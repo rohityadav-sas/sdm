@@ -1,7 +1,7 @@
 //! Hybrid video download support powered by `yt-dlp` + `ffmpeg` + SDM's `engine`.
 //!
-//! * Checks global `yt-dlp` and `ffmpeg` first; installs missing tools globally
-//!   via the system package manager (prompting with `pkexec`/`sudo` when needed).
+//! * Uses only SDM's self-managed binaries (`yt-dlp`, `ffmpeg`, `deno`) inside
+//!   `managed_tools_dir()`—never falls back to system packages or `PATH`.
 //! * Extracts stream URLs with `yt-dlp -J`, then downloads direct HTTP/HTTPS
 //!   video & audio tracks in parallel using SDM's multi-connection `engine` and
 //!   remuxes with `ffmpeg -c copy` (zero re-encoding).
@@ -279,319 +279,59 @@ pub async fn quick_title(client: &Client, url: &str) -> Option<String> {
     serde_json::from_slice::<OEmbed>(&bytes).ok()?.title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
 }
 
-/// Directory where SDM keeps self-managed tools (latest standalone `yt-dlp`).
-pub fn managed_tools_dir() -> PathBuf {
-    crate::ipc::data_dir().join("tools")
-}
+pub use crate::tools::{all_tools_ready, find_tool, managed_tools_dir, setup_deno, setup_ffmpeg, setup_ytdlp, tools_ready, upgrade_ytdlp};
 
-/// Locate an executable (`yt-dlp`, `ffmpeg`, `node`, etc.) checking SDM's managed
-/// tool directory first, then `PATH` and common system directories.
-pub fn find_tool(name: &str) -> Option<PathBuf> {
-    let exe = if cfg!(windows) && !name.ends_with(".exe") { format!("{name}.exe") } else { name.to_string() };
-    let mut dirs = vec![managed_tools_dir()];
-    if let Some(path_var) = std::env::var_os("PATH") {
-        dirs.extend(std::env::split_paths(&path_var));
-    }
-    #[cfg(not(windows))]
-    {
-        for extra in ["/usr/local/bin", "/usr/bin", "/bin", "/opt/homebrew/bin"] {
-            dirs.push(PathBuf::from(extra));
-        }
-        if let Some(home) = dirs::home_dir() {
-            dirs.push(home.join(".local/bin"));
-        }
-    }
-    #[cfg(windows)]
-    if let Some(local) = dirs::data_local_dir() {
-        dirs.push(local.join("Microsoft/WinGet/Links"));
-    }
-
-    dirs.into_iter().map(|d| d.join(&exe)).find(|p| is_executable(p))
-}
-
-fn is_executable(p: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(p) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
-/// Detect an installed JavaScript runtime (`deno`, `node`, `bun`, `quickjs`) for `yt-dlp --js-runtimes`.
+/// Detect SDM's managed JavaScript runtime (`deno`) for `yt-dlp --js-runtimes`.
 fn detect_js_runtime() -> Option<String> {
-    const CANDIDATES: &[(&str, &str)] = &[
-        ("deno", "deno"),
-        ("node", "node"),
-        ("nodejs", "node"),
-        ("bun", "bun"),
-        ("qjs", "quickjs"),
-        ("quickjs", "quickjs"),
-    ];
-    for &(bin, rt) in CANDIDATES {
-        if let Some(path) = find_tool(bin) {
-            return Some(format!("{rt}:{}", path.display()));
-        }
-    }
-    None
+    find_tool("deno").map(|path| format!("deno:{}", path.display()))
 }
 
-fn has_python_311() -> bool {
-    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OK.get_or_init(|| {
-        find_tool("python3").is_some_and(|py| {
-            std::process::Command::new(py)
-                .args(["-c", "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-        })
-    })
-}
+async fn ensure_tools(
+    client: &Client,
+    need_ffmpeg: bool,
+    phase: &phase::Phase,
+    cancel: &CancellationToken,
+) -> engine::Result<(PathBuf, Option<PathBuf>)> {
+    use crate::tools::{Tool, setup_or_update_tool};
+    use crate::update::UpdateProgress;
 
-fn ytdlp_release_url() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
-    } else if has_python_311() {
-        // 3 MB zipapp executable (10x smaller & faster than the 41 MB PyInstaller binary; requires Python >= 3.11).
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
-    } else if cfg!(target_os = "macos") {
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos"
-    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux"
-    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux_aarch64"
-    } else {
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
-    }
-}
-
-static UPGRADE_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-
-/// Download the latest official standalone `yt-dlp` binary into `managed_tools_dir()`.
-/// Requires zero elevated privileges and avoids stale distro packages.
-pub async fn upgrade_ytdlp(client: &Client, cancel: &CancellationToken) -> std::result::Result<PathBuf, String> {
-    let lock = UPGRADE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
-    let _guard = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err("Cancelled".into()),
-        g = lock.lock() => g,
-    };
-
-    let dir = managed_tools_dir();
-    crate::store::create_private_dir(&dir).map_err(|e| e.to_string())?;
-    let exe_name = if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" };
-    let dest = dir.join(exe_name);
-    let tmp = dir.join(format!("{exe_name}.tmp"));
-    let _tmp_guard = TempFileGuard(tmp.clone());
-    let _part_guard = TempFileGuard(with_suffix(&tmp, ".part"));
-    let _json_guard = TempFileGuard(with_suffix(&tmp, ".part.json"));
-    let _ = std::fs::remove_file(&tmp);
-    let _ = std::fs::remove_file(with_suffix(&tmp, ".part"));
-    let _ = std::fs::remove_file(with_suffix(&tmp, ".part.json"));
-
-    let mut req = engine::Request::new(ytdlp_release_url(), Target::File(tmp.clone()));
-    req.connections = 16;
-    let stats = Arc::new(Stats::default());
-    let outcome = tokio::time::timeout(Duration::from_secs(60), engine::download(client, &req, &stats, cancel))
-        .await
-        .map_err(|_| "Timed out downloading yt-dlp".to_string())?
-        .map_err(|e| format!("Failed downloading yt-dlp: {e}"))?;
-    let downloaded = match outcome {
-        Outcome::Done(p) => p,
-        Outcome::Paused => return Err("Cancelled".into()),
-    };
-    let len = std::fs::metadata(&downloaded).map(|m| m.len()).unwrap_or(0);
-    if len < 512 * 1024 {
-        return Err("Downloaded yt-dlp binary looks incomplete".into());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&downloaded, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
-    }
-    std::fs::rename(&downloaded, &dest).map_err(|e| e.to_string())?;
-    Ok(dest)
-}
-
-pub fn tools_ready() -> (bool, bool) {
-    (find_tool("yt-dlp").is_some(), find_tool("ffmpeg").is_some())
-}
-
-/// Download standalone `yt-dlp` into `managed_tools_dir()` without elevated privileges.
-pub async fn setup_ytdlp(client: &Client, cancel: &CancellationToken) -> std::result::Result<PathBuf, String> {
-    upgrade_ytdlp(client, cancel).await
-}
-
-/// Install `ffmpeg` via the system package manager.
-pub fn setup_ffmpeg() -> std::result::Result<(), String> {
-    let (_, has_ff) = tools_ready();
-    if has_ff {
-        return Ok(());
-    }
-    install_packages(false, true)
-}
-
-#[cfg(target_os = "linux")]
-fn run_privileged(program: &str, args: &[&str]) -> std::result::Result<(), String> {
-    #[cfg(unix)]
-    {
-        let is_root = std::process::Command::new("id")
-            .arg("-u")
-            .output()
-            .ok()
-            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "0");
-        let status = if is_root {
-            std::process::Command::new(program).args(args).status()
-        } else if let Some(pkexec) = find_tool("pkexec") {
-            let resolved = find_tool(program).unwrap_or_else(|| PathBuf::from(program));
-            let mut cmd = std::process::Command::new(pkexec);
-            cmd.arg(resolved).args(args);
-            cmd.status()
-        } else if let Some(sudo) = find_tool("sudo") {
-            let mut cmd = std::process::Command::new(sudo);
-            cmd.arg(program).args(args);
-            cmd.status()
-        } else {
-            return Err("Neither pkexec nor sudo was found to elevate privileges".into());
-        };
-        let status = status.map_err(|e| e.to_string())?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format!("{program} exited with status {status}"))
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let status = std::process::Command::new(program).args(args).status().map_err(|e| e.to_string())?;
-        if status.success() { Ok(()) } else { Err(format!("{program} exited with status {status}")) }
-    }
-}
-
-/// Install missing `yt-dlp` and/or `ffmpeg` globally via the system package manager.
-pub fn install_missing_tools() -> std::result::Result<(), String> {
-    let (has_yt, has_ff) = tools_ready();
-    if has_yt && has_ff {
-        return Ok(());
-    }
-    install_packages(!has_yt, !has_ff)
-}
-
-fn install_packages(want_yt: bool, want_ff: bool) -> std::result::Result<(), String> {
-    if !want_yt && !want_ff {
-        return Ok(());
-    }
-    let mut pkgs = Vec::new();
-    if want_yt {
-        pkgs.push("yt-dlp");
-    }
-    if want_ff {
-        pkgs.push("ffmpeg");
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        if find_tool("dnf").is_some() {
-            let mut args = vec!["install", "-y"];
-            args.extend_from_slice(&pkgs);
-            if run_privileged("dnf", &args).is_err() && want_ff {
-                // Stock Fedora without RPM Fusion provides `ffmpeg-free` instead of `ffmpeg`.
-                let mut alt = Vec::new();
-                if want_yt {
-                    alt.push("yt-dlp");
-                }
-                alt.push("ffmpeg-free");
-                let mut args2 = vec!["install", "-y"];
-                args2.extend_from_slice(&alt);
-                let _ = run_privileged("dnf", &args2);
-            }
-        } else if find_tool("apt-get").is_some() {
-            let joined = pkgs.join(" ");
-            let script = format!("apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y {joined}");
-            run_privileged("sh", &["-c", &script])?;
-        } else if find_tool("pacman").is_some() {
-            let mut args = vec!["-S", "--noconfirm", "--needed"];
-            args.extend_from_slice(&pkgs);
-            run_privileged("pacman", &args)?;
-        } else if find_tool("zypper").is_some() {
-            let mut args = vec!["--non-interactive", "install"];
-            args.extend_from_slice(&pkgs);
-            run_privileged("zypper", &args)?;
-        } else if find_tool("apk").is_some() {
-            let mut args = vec!["add", "--no-cache"];
-            args.extend_from_slice(&pkgs);
-            run_privileged("apk", &args)?;
-        } else {
-            return Err("No supported package manager (dnf, apt-get, pacman, zypper, apk) found".into());
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let brew = find_tool("brew").ok_or_else(|| "Homebrew not found; install yt-dlp and ffmpeg manually".to_string())?;
-        let status = std::process::Command::new(brew).arg("install").args(&pkgs).status().map_err(|e| e.to_string())?;
-        if !status.success() {
-            return Err(format!("brew install exited with status {status}"));
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let winget = find_tool("winget").ok_or_else(|| "winget not found; install yt-dlp and ffmpeg manually".to_string())?;
-        if want_yt {
-            let st = std::process::Command::new(&winget)
-                .args(["install", "-e", "--id", "yt-dlp.yt-dlp", "--accept-package-agreements", "--accept-source-agreements"])
-                .status()
-                .map_err(|e| e.to_string())?;
-            if !st.success() {
-                return Err(format!("winget yt-dlp install exited with status {st}"));
-            }
-        }
-        if want_ff {
-            let st = std::process::Command::new(&winget)
-                .args(["install", "-e", "--id", "Gyan.FFmpeg", "--accept-package-agreements", "--accept-source-agreements"])
-                .status()
-                .map_err(|e| e.to_string())?;
-            if !st.success() {
-                return Err(format!("winget ffmpeg install exited with status {st}"));
-            }
-        }
-    }
-
-    let (now_yt, now_ff) = tools_ready();
-    if want_yt && !now_yt {
-        return Err("yt-dlp is still missing after installation".into());
-    }
-    if want_ff && !now_ff {
-        return Err("ffmpeg is still missing after installation".into());
-    }
-    Ok(())
-}
-
-async fn ensure_tools(need_ffmpeg: bool, phase: &phase::Phase, cancel: &CancellationToken) -> engine::Result<(PathBuf, Option<PathBuf>)> {
     let (yt, ff) = tools_ready();
-    if yt && (!need_ffmpeg || ff) {
+    let has_deno = Tool::Deno.is_ready();
+    if yt && (!need_ffmpeg || ff) && (has_deno || need_ffmpeg && ff) {
         return Ok((find_tool("yt-dlp").unwrap(), find_tool("ffmpeg")));
     }
-    set_stage(phase, phase::INSTALLING);
-    let fut = tokio::task::spawn_blocking(install_missing_tools);
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err(Error::External("Paused".into())),
-        res = fut => res.map_err(|e| Error::External(e.to_string()))?.map_err(Error::External)?,
+
+    let need_yt = !yt;
+    let need_ff = need_ffmpeg && !ff;
+    let need_deno = !has_deno && need_yt;
+    if !need_yt && !need_ff {
+        return Ok((find_tool("yt-dlp").unwrap(), find_tool("ffmpeg")));
     }
+
+    set_stage(phase, phase::INSTALLING);
+    let install_one = |tool: Tool, required: bool| async move {
+        let progress = UpdateProgress::new();
+        match setup_or_update_tool(client, tool, &progress, cancel).await {
+            Ok(_) => Ok(()),
+            Err(_) if cancel.is_cancelled() => Err(Error::External("Paused".into())),
+            Err(e) if required => Err(Error::External(e)),
+            Err(_) => Ok(()),
+        }
+    };
+
+    if need_yt {
+        set_detail(Some(phase), "Downloading yt-dlp");
+        install_one(Tool::YtDlp, true).await?;
+    }
+    if need_deno {
+        set_detail(Some(phase), "Downloading deno");
+        install_one(Tool::Deno, false).await?;
+    }
+    if need_ff {
+        set_detail(Some(phase), "Downloading ffmpeg");
+        install_one(Tool::Ffmpeg, true).await?;
+    }
+
     let yt = find_tool("yt-dlp").ok_or_else(|| Error::External("yt-dlp not found after install".into()))?;
     let ff = find_tool("ffmpeg");
     if need_ffmpeg && ff.is_none() {
@@ -1309,7 +1049,7 @@ pub async fn inspect(
     cancel: &CancellationToken,
 ) -> engine::Result<Option<VideoInspection>> {
     let phase = phase::Phase::new(phase::EXTRACTING);
-    let (mut ytdlp, _) = match ensure_tools(false, &phase, cancel).await {
+    let (mut ytdlp, _) = match ensure_tools(client, false, &phase, cancel).await {
         Ok(t) => t,
         Err(Error::External(m)) if m == "Paused" && cancel.is_cancelled() => return Ok(None),
         Err(e) => return Err(e),
@@ -3091,7 +2831,7 @@ pub async fn download(
     phase: Arc<phase::Phase>,
     cancel: CancellationToken,
 ) -> engine::Result<Outcome> {
-    let (ytdlp, ffmpeg) = match ensure_tools(true, &phase, &cancel).await {
+    let (ytdlp, ffmpeg) = match ensure_tools(client, true, &phase, &cancel).await {
         Ok(t) => t,
         Err(Error::External(m)) if m == "Paused" && cancel.is_cancelled() => return Ok(Outcome::Paused),
         Err(e) => return Err(e),
@@ -3467,7 +3207,7 @@ async fn download_with_tools(
                 (Ok(Outcome::Done(vp)), Ok(Outcome::Done(ap))) => {
                     let owned_ff;
                     if ffmpeg.is_none() {
-                        let (_, ff) = ensure_tools(true, &phase, &cancel).await?;
+                        let (_, ff) = ensure_tools(client, true, &phase, &cancel).await?;
                         owned_ff = ff;
                         ffmpeg = owned_ff.as_deref();
                     }
@@ -3568,6 +3308,7 @@ async fn download_with_tools(
                     let (sub_files, thumb_data) = resolve_extras(sub_task, thumb_task, opts.thumbnail.clone()).await;
                     let has_video = s.has_video() || !matches!(ext.as_str(), "m4a" | "mp3" | "opus" | "aac" | "ogg");
                     return postprocess_single_media(
+                        client,
                         ffmpeg,
                         &p,
                         &ext,
@@ -3650,6 +3391,7 @@ async fn download_with_tools(
                 .to_string();
             let has_video = !matches!(final_ext.as_str(), "m4a" | "mp3" | "opus" | "aac" | "ogg");
             postprocess_single_media(
+                client,
                 ffmpeg,
                 &final_p,
                 &final_ext,
@@ -3750,6 +3492,7 @@ async fn finish_mux(
 
 #[allow(clippy::too_many_arguments)]
 async fn postprocess_single_media(
+    client: &Client,
     mut ffmpeg: Option<&Path>,
     media_path: &Path,
     ext: &str,
@@ -3771,7 +3514,7 @@ async fn postprocess_single_media(
     if remux_ts || has_embeds {
         let owned_ff;
         if ffmpeg.is_none() {
-            match ensure_tools(true, phase, cancel).await {
+            match ensure_tools(client, true, phase, cancel).await {
                 Ok((_, ff)) => {
                     owned_ff = ff;
                     ffmpeg = owned_ff.as_deref();
@@ -4450,7 +4193,9 @@ mod tests {
             let fallback_prefs = VideoPrefs { embed_subtitles: true, ..VideoPrefs::default() };
             let bad_sub = vec![("en".into(), "srt".into(), b"not valid srt".to_vec())];
             let phase = phase::Phase::new(phase::IDLE);
+            let client = engine::client().unwrap();
             let res = postprocess_single_media(
+                &client,
                 Some(&ff),
                 &ts_mp4,
                 "mp4",
