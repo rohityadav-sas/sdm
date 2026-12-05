@@ -2,7 +2,8 @@
 # Builds an RPM on Fedora:  sudo dnf install rpm-build cargo gcc fontconfig-devel && packaging/make-rpm.sh
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
-ver=$(sed -n 's/^Version:[[:space:]]*//p' "$root/packaging/sdm.spec")
+ver=$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$root/Cargo.toml" | head -n1)
+[ -n "$ver" ] || { echo "Missing version in Cargo.toml" >&2; exit 1; }
 top=${RPM_TOPDIR:-$HOME/rpmbuild}
 mkdir -p "$top/SOURCES" "$top/SPECS"
 tmp=$(mktemp -d)
@@ -13,6 +14,6 @@ excl=--exclude=./target
 [ -n "${SDM_SKIP_BUILD:-}" ] && excl=--exclude=./.nothing
 ( cd "$root" && tar $excl --exclude=./.git --exclude='./extension/node_modules' -cf - . ) | tar -xf - -C "$tmp/sdm-$ver"
 tar -czf "$top/SOURCES/sdm-$ver.tar.gz" -C "$tmp" "sdm-$ver"
-cp "$root/packaging/sdm.spec" "$top/SPECS/"
+sed "s/^Version:.*/Version:        $ver/" "$root/packaging/sdm.spec" > "$top/SPECS/sdm.spec"
 rpmbuild --define "_topdir $top" -ba "$top/SPECS/sdm.spec" ${RPMBUILD_ARGS:-} ${SDM_SKIP_BUILD:+--define 'sdm_skip_build 1'}
 echo "RPMs are in $top/RPMS"

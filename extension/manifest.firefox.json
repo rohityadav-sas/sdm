@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "SDM Download Capture",
-  "version": "1.0.2",
+  "version": "1.0.0",
   "description": "Send your browser's downloads to Smart Download Manager (SDM).",
   "browser_specific_settings": {
     "gecko": {

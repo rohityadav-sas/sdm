@@ -352,8 +352,8 @@ const COMMON_FILES: &[(&str, &[u8])] = bundled!(
     "icons/icon48.png",
     "icons/icon128.png",
 );
-const MANIFEST_CHROMIUM: &[u8] = include_bytes!("../../../extension/manifest.chromium.json");
-const MANIFEST_FIREFOX: &[u8] = include_bytes!("../../../extension/manifest.firefox.json");
+const MANIFEST_CHROMIUM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/manifest.chromium.json"));
+const MANIFEST_FIREFOX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/manifest.firefox.json"));
 
 fn write_if_changed(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if std::fs::read(path).is_ok_and(|old| old == bytes) {
@@ -480,6 +480,17 @@ mod tests {
 
         std::fs::remove_dir_all(&data).unwrap();
         assert!(!data.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bundled_extension_manifests_use_workspace_version() {
+        let root = std::env::temp_dir().join(format!("sdm-ext-ver-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (cr, ff) = extract_extension(&root).unwrap();
+        let needle = format!("\"version\": \"{}\"", env!("CARGO_PKG_VERSION"));
+        assert!(std::fs::read_to_string(cr.join("manifest.json")).unwrap().contains(&needle));
+        assert!(std::fs::read_to_string(ff.join("manifest.json")).unwrap().contains(&needle));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

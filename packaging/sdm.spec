@@ -3,7 +3,8 @@
 # License: SDM itself is yours to choose; the Slint UI toolkit is available under GPL-3.0
 # or its royalty-free desktop license. "GPL-3.0-only" is a safe default until you decide.
 Name:           sdm
-Version:        1.0.2
+# Actual version comes from Cargo.toml (stamped by packaging/make-rpm.sh).
+Version:        0.0.0
 Release:        1%{?dist}
 Summary:        Fast, light download manager with browser integration
 License:        GPL-3.0-only
@@ -28,7 +29,7 @@ downloads and captures downloads from Chrome, Edge, Brave and Firefox.
 
 %build
 %if 0%{!?sdm_skip_build:1}
-cargo build --release --locked
+cargo build --release
 %endif
 
 %install
@@ -56,16 +57,5 @@ fi
 %{_datadir}/icons/hicolor/scalable/apps/sdm.svg
 
 %changelog
-* Thu Dec 03 2026 SDM <sdm@example.invalid> - 1.0.2-1
-- Yield exhausted workers when other connections remain alive on silently-capped servers
-- Preserve sidecar subtitles across both single-file TS remux and two-track embed fallbacks
-- Limit MP4 faststart rewrite to MPEG-TS conversions, expand subtitle ISO 639-2 codes, and keep finished downloads if ffmpeg is missing
-
-* Thu Dec 03 2026 SDM <sdm@example.invalid> - 1.0.1-1
-- Harden connection pool recovery and preserve partial downloads across transient errors
-- Remux disguised MPEG-TS HLS outputs to MP4 with faststart and normalize subtitle ISO 639-2 codes
-- Use secure tempfile cookies, accurate auth error detection, and fix yt-dlp rate limiting
-- Protect incognito right-click links, polish installers under scripts/, and clean repository layout
-
 * Fri Oct 23 2026 SDM <sdm@example.invalid> - 1.0.0-1
-- First release
+- First release (version tracked in Cargo.toml)
