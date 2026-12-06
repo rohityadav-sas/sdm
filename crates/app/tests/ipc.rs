@@ -244,3 +244,36 @@ fn ensure_running_launches_then_waits() {
     let r = ipc::ensure_running(&tmp("ipc-launch-fail"), || Err(std::io::Error::other("no such app")), Duration::from_secs(3));
     assert!(r.is_err());
 }
+
+#[test]
+fn try_send_distinguishes_connect_error_and_probe_once_is_fast() {
+    // Missing socket reports SendError::Connect so host can launch cleanly;
+    // existing socket answers in a single round-trip without Ping.
+    let missing = tmp("ipc-missing");
+    assert!(matches!(
+        ipc::try_send(&missing, &add("https://e.com/x", None), Duration::from_secs(1)),
+        Err(ipc::SendError::Connect(_))
+    ));
+    let dir = tmp("ipc-fast");
+    let _s = Server::start(&dir, echo()).unwrap();
+    let r = ipc::try_send(&dir, &add("https://e.com/fast", None), Duration::from_secs(2)).unwrap();
+    assert!(r.ok && r.error.unwrap().contains("https://e.com/fast"));
+
+    // probe_once fails fast on 503 without sleeping through 1s+2s+3s retries.
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        if let Ok((mut s, _)) = l.accept() {
+            let mut buf = [0u8; 512];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let client = engine::client().unwrap();
+    let t0 = std::time::Instant::now();
+    let res = rt.block_on(engine::probe_once(&client, &format!("http://{addr}/file.zip"), &engine::HeaderMap::new()));
+    assert!(res.is_err(), "503 must error on probe_once");
+    assert!(t0.elapsed() < Duration::from_secs(1), "probe_once must not retry-sleep: {:?}", t0.elapsed());
+}

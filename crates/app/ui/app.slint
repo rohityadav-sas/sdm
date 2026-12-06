@@ -95,6 +95,7 @@ export component MainWindow inherits Window {
     in-out property <string> video-dialog-folder;
     in-out property <int> video-dialog-conns;
     in-out property <bool> video-dialog-loading: false;
+    in-out property <string> video-dialog-status;
     in-out property <string> video-dialog-error;
     in-out property <bool> video-dialog-auth-required: false;
     in property <[string]> cookie-browsers;
@@ -121,6 +122,7 @@ export component MainWindow inherits Window {
     in property <bool> tools-any-available: false;
     in property <bool> tools-any-failed: false;
     in property <bool> tools-busy: false;
+    in property <string> tools-busy-label: "";
     in property <bool> tools-all-ready: true;
     in-out property <bool> tools-dialog-open: false;
     in-out property <string> link-text;
@@ -415,6 +417,7 @@ export component MainWindow inherits Window {
                             tools-any-missing: root.tools-any-missing;
                             tools-any-available: root.tools-any-available;
                             tools-busy: root.tools-busy;
+                            tools-busy-label: root.tools-busy-label;
                             version: root.version;
                             update-status: root.update-status;
                             update-state: root.update-state;
@@ -486,6 +489,7 @@ export component MainWindow inherits Window {
         folder <=> root.video-dialog-folder;
         conns <=> root.video-dialog-conns;
         loading: root.video-dialog-loading;
+        status-text: root.video-dialog-status;
         error: root.video-dialog-error;
         auth-required: root.video-dialog-auth-required;
         cookie-browsers: root.cookie-browsers;
@@ -522,6 +526,7 @@ export component MainWindow inherits Window {
         open <=> root.tools-dialog-open;
         tools: root.tools;
         busy: root.tools-busy;
+        busy-label: root.tools-busy-label;
         all-ready: root.tools-all-ready;
         any-failed: root.tools-any-failed;
         setup-all => { root.setup-all-tools(); }

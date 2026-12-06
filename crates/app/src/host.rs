@@ -99,10 +99,16 @@ fn handle(dir: &Path, msg: Message) -> Reply {
             _ => Reply { ok: true, version: Some(ipc::VERSION.into()), running: Some(false), error: None },
         };
     }
-    if let Err(e) = ipc::ensure_running(dir, launch_app, Duration::from_secs(15)) {
-        return Reply::err(format!("Couldn't start SDM: {e}"));
+    match ipc::try_send(dir, &msg, Duration::from_secs(10)) {
+        Ok(r) => r,
+        Err(ipc::SendError::Connect(_)) => {
+            if let Err(e) = ipc::ensure_running(dir, launch_app, Duration::from_secs(15)) {
+                return Reply::err(format!("Couldn't start SDM: {e}"));
+            }
+            ipc::send(dir, &msg, Duration::from_secs(10)).unwrap_or_else(|e| Reply::err(format!("Couldn't reach SDM: {e}")))
+        }
+        Err(ipc::SendError::Io(e)) => Reply::err(format!("Couldn't reach SDM: {e}")),
     }
-    ipc::send(dir, &msg, Duration::from_secs(10)).unwrap_or_else(|e| Reply::err(format!("Couldn't reach SDM: {e}")))
 }
 
 /// The host loop: one reply per message until the browser closes stdin.

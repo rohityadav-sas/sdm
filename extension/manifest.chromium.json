@@ -7,6 +7,7 @@
   "minimum_chrome_version": "110",
   "permissions": [
     "downloads",
+    "downloads.ui",
     "nativeMessaging",
     "cookies",
     "storage",
@@ -14,6 +15,14 @@
   ],
   "host_permissions": [
     "<all_urls>"
+  ],
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_start",
+      "all_frames": true
+    }
   ],
   "background": {
     "service_worker": "background.js"

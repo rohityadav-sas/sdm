@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 function makeChrome(opts = {}) {
   const calls = { events: [], native: [], pause: [], resume: [], cancel: [], erase: [], cookies: [] };
   const store = Object.assign({}, opts.storage || {});
+  const erased = new Set();
   const chrome = {
     runtime: {
       id: 'test-id',
@@ -28,8 +29,13 @@ function makeChrome(opts = {}) {
       pause(id, cb) { calls.events.push('pause'); calls.pause.push(id); cb(); },
       resume(id, cb) { calls.events.push('resume'); calls.resume.push(id); cb(); },
       cancel(id, cb) { calls.events.push('cancel'); calls.cancel.push(id); cb(); },
-      search(q, cb) { cb([{ id: q.id, danger: opts.danger || 'safe' }]); },
-      erase(q, cb) { calls.events.push('erase'); calls.erase.push(q); cb([q.id]); },
+      search(q, cb) { cb(erased.has(q.id) ? [] : [{ id: q.id, danger: opts.danger || 'safe' }]); },
+      erase(q, cb) {
+        calls.events.push('erase');
+        calls.erase.push(q);
+        if (!opts.stickyEraseUntil || calls.erase.length >= opts.stickyEraseUntil) erased.add(q.id);
+        cb([q.id]);
+      },
     },
   };
   return { chrome, calls, store };
@@ -161,4 +167,111 @@ test('Firefox-style promise API works too', async () => {
   assert.equal(await V.captureDownload({ id: 9, url: 'https://example.com/z.zip' }, { eraseDelayMs: 0 }), true);
   assert.equal(sent[0].headers.Cookie, 'a=b');
   delete global.browser;
+});
+
+test('captureDownload prefers finalUrl, defers suggest until cancel/decline, and erases immediately', async () => {
+  const { V, calls } = load({ reply: { ok: true } });
+  const suggestCalls = [];
+  const ok = await V.captureDownload({
+    id: 11,
+    url: 'https://example.com/redir',
+    finalUrl: 'https://cdn.example.com/app.zip',
+    referrer: 'https://example.com/',
+  }, {
+    prePaused: true,
+    suggest: () => { calls.events.push('suggest'); suggestCalls.push(true); },
+  });
+  assert.equal(ok, true);
+  assert.equal(calls.native[0].msg.url, 'https://cdn.example.com/app.zip');
+  assert.deepEqual(calls.pause, []);
+  assert.deepEqual(calls.cancel, [11]);
+  assert.deepEqual(calls.erase, [{ id: 11 }]);
+  assert.deepEqual(suggestCalls, [true]);
+  assert.deepEqual(calls.events, ['native', 'cancel', 'suggest', 'erase']);
+
+  const env2 = load({ reply: { ok: false, error: 'Rejected' } });
+  const ok2 = await env2.V.captureDownload({ id: 12, url: 'https://example.com/fail.zip' }, {
+    prePaused: true,
+    suggest: () => env2.calls.events.push('suggest'),
+  });
+  assert.equal(ok2, false);
+  assert.deepEqual(env2.calls.resume, [12]);
+  assert.deepEqual(env2.calls.cancel, []);
+  assert.deepEqual(env2.calls.events, ['native', 'resume', 'suggest']);
+});
+
+test('connectNative reuses a persistent port, auto-disconnects on idle, and reconnects cleanly', async () => {
+  const { V, calls, chrome } = load();
+  const ports = [];
+  chrome.runtime.connectNative = (host) => {
+    const msgListeners = [];
+    const discListeners = [];
+    const p = {
+      host,
+      posted: [],
+      disconnected: false,
+      onMessage: { addListener: (fn) => msgListeners.push(fn) },
+      onDisconnect: { addListener: (fn) => discListeners.push(fn) },
+      postMessage(m) {
+        if (p.disconnected) throw new Error('disconnected');
+        calls.native.push({ host, msg: m });
+        p.posted.push(m);
+        setImmediate(() => msgListeners.forEach((fn) => fn({ ok: true, version: '1.0.7' })));
+      },
+      disconnect() { p.disconnected = true; },
+      simulateCrash(msg) {
+        p.disconnected = true;
+        chrome.runtime.lastError = { message: msg };
+        discListeners.forEach((fn) => fn());
+        chrome.runtime.lastError = null;
+      },
+    };
+    ports.push(p);
+    return p;
+  };
+  V.setIdleDisconnectMs(30);
+  assert.equal((await V.ping()).ok, true);
+  assert.equal((await V.ping()).ok, true);
+  assert.equal(ports.length, 1, 'second message reuses open native port');
+  assert.equal(ports[0].posted.length, 2);
+
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(ports[0].disconnected, true, 'idle timer disconnects port');
+
+  assert.equal((await V.ping()).ok, true);
+  assert.equal(ports.length, 2, 'reconnects transparently after idle disconnect');
+  V.disconnectNative();
+});
+
+test('syncDownloadUi toggles Chrome downloads.setUiOptions cleanly', async () => {
+  const { V, chrome } = load();
+  const uiCalls = [];
+  chrome.downloads.setUiOptions = (opts, cb) => {
+    uiCalls.push(opts);
+    cb && cb();
+  };
+  await V.getSettings();
+  assert.deepEqual(uiCalls, [{ enabled: false }]);
+  V.syncDownloadUi(false);
+  assert.deepEqual(uiCalls, [{ enabled: false }, { enabled: true }]);
+});
+
+test('isDirectDownloadLink and captureClick intercept direct downloads and skip viewer/inline URLs', async () => {
+  const { V, calls, store } = load({ cookies: [{ name: 'c', value: '1' }], reply: { ok: true } });
+  assert.equal(V.isDirectDownloadLink('https://example.com/app.zip?dl=1', false), true);
+  assert.equal(V.isDirectDownloadLink('https://example.com/setup.exe', false), true);
+  assert.equal(V.isDirectDownloadLink('https://github.com/org/repo/blob/main/foo.zip', false), false);
+  assert.equal(V.isDirectDownloadLink('https://example.com/export', true), true);
+  assert.equal(V.isDirectDownloadLink('https://example.com/doc.pdf', false), false);
+  assert.equal(V.isDirectDownloadLink('https://example.com/video.mp4', false), false);
+  assert.equal(V.isDirectDownloadLink('https://limewire.com/decrypt/download?id=1', true), false);
+  assert.equal(V.isDirectDownloadLink('blob:https://example.com/123', true), false);
+
+  const ok = await V.captureClick('https://example.com/file.zip', 'https://example.com/index.html', { filename: 'custom.zip' });
+  assert.equal(ok, true);
+  assert.equal(calls.native[0].msg.type, 'add');
+  assert.equal(calls.native[0].msg.intercept, true);
+  assert.equal(calls.native[0].msg.filename, 'custom.zip');
+  assert.equal(calls.native[0].msg.headers.Cookie, 'c=1');
+  assert.equal(store.lastStatus.ok, true);
 });

@@ -10,7 +10,7 @@ out="$root/dist"
 mkdir -p "$out"
 for b in chromium firefox; do
   stage=$(mktemp -d)
-  cp "$ext/common.js" "$ext/background.js" "$ext/popup.html" "$ext/popup.js" "$stage/"
+  cp "$ext/common.js" "$ext/content.js" "$ext/background.js" "$ext/popup.html" "$ext/popup.js" "$stage/"
   cp -r "$ext/icons" "$stage/icons"
   sed "s/\"version\": *\"[^\"]*\"/\"version\": \"$ver\"/" "$ext/manifest.$b.json" > "$stage/manifest.json"
   rm -f "$out/sdm-$b.zip"

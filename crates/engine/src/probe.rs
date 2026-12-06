@@ -45,6 +45,16 @@ pub(crate) async fn probe(client: &Client, url: &str, headers: &HeaderMap) -> Re
             Err(e) => return Err(e.into()),
         }
     };
+    parse_probe_response(url, headers, resp)
+}
+
+/// Fast single-attempt probe without backoff sleeps (for interactive browser handoff).
+pub(crate) async fn probe_once(client: &Client, url: &str, headers: &HeaderMap) -> Result<Probe> {
+    let resp = client.get(url).headers(headers.clone()).header(RANGE, "bytes=0-").send().await?;
+    parse_probe_response(url, headers, resp)
+}
+
+fn parse_probe_response(url: &str, headers: &HeaderMap, resp: Response) -> Result<Probe> {
     let status = resp.status();
     let h = resp.headers();
     let text = |name| h.get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);

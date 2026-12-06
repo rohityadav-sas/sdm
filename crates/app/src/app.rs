@@ -59,6 +59,7 @@ struct Job {
     pausing: bool,
     /// ...and the user wants it back as soon as it has stopped.
     resume: bool,
+    started_at: Instant,
 }
 
 enum State {
@@ -90,7 +91,7 @@ struct Item {
     /// Cookies / referer from the browser (needed again to resume).
     headers: Vec<(String, String)>,
     state: State,
-    /// Temporary diagnostic tag (`SDM`, `SDM HLS`, or `yt-dlp`) shown in row detail.
+    /// Temporary diagnostic tag (`SDM`, `HLS`, or `yt-dlp`) shown in row detail.
     backend: Option<&'static str>,
     speed: f64,
     samples: VecDeque<(Instant, u64)>,
@@ -213,15 +214,29 @@ impl Item {
         let (speed, detail) = match (&self.state, status) {
             (State::Running(job), Status::Downloading) => {
                 match job.phase.as_ref().map(|p| p.stage()) {
-                    Some(ytdlp::phase::INSTALLING) => (String::new(), "Installing yt-dlp & ffmpeg…".into()),
+                    Some(ytdlp::phase::INSTALLING) => (
+                        String::new(),
+                        job.phase.as_ref().and_then(|p| p.status_text()).unwrap_or_else(|| "Installing video tools… · [SDM]".into()),
+                    ),
                     Some(ytdlp::phase::EXTRACTING) => (
                         String::new(),
-                        job.phase.as_ref().and_then(|p| p.status_text()).unwrap_or_else(|| "Fetching video info…".into()),
+                        job.phase.as_ref().and_then(|p| p.status_text()).unwrap_or_else(|| "Fetching video info… · [yt-dlp]".into()),
                     ),
-                    Some(ytdlp::phase::MERGING) => (String::new(), with_backend("Merging video & audio…".into())),
+                    Some(ytdlp::phase::MERGING) => (
+                        String::new(),
+                        job.phase.as_ref().and_then(|p| p.status_text()).unwrap_or_else(|| "Merging media… · [ffmpeg]".into()),
+                    ),
                     _ => {
-                        let detail = if job.stats.connections() == 0 && self.speed < 1.0 {
-                            with_backend("Connecting…".to_string())
+                        let detail = if job.pausing {
+                            with_backend("Pausing…".into())
+                        } else if job.stats.connections() == 0 && self.speed < 1.0 {
+                            if let Some(live) = job.phase.as_ref().and_then(|p| p.status_text()) {
+                                live
+                            } else {
+                                let secs = job.started_at.elapsed().as_secs();
+                                let base = if secs >= 2 { format!("Connecting ({secs}s)…") } else { "Connecting…".into() };
+                                with_backend(base)
+                            }
                         } else {
                             let n = job.stats.connections().max(1);
                             let conns = if n == 1 { "1 connection".to_string() } else { format!("{n} connections") };
@@ -327,6 +342,7 @@ enum Added {
 
 struct VideoDialogState {
     seq: u64,
+    phase: Arc<ytdlp::phase::Phase>,
     cancel: CancellationToken,
     inspection: Option<ytdlp::VideoInspection>,
     thumb: Option<Arc<ytdlp::ThumbData>>,
@@ -391,6 +407,7 @@ struct Ctl {
     update_timer: Timer,
     update_progress_timer: Timer,
     tool_progress_timer: Timer,
+    video_inspect_timer: Timer,
     tools: [ToolEntry; 3],
     tools_model: Rc<VecModel<ToolItem>>,
     tools_prompted: bool,
@@ -470,7 +487,7 @@ fn dispatch_ipc(msg: ipc::Message, rt: &tokio::runtime::Handle, client: &engine:
             Some(true) => {
                 let hdrs = engine::header_map(headers.iter().map(|(k, v)| (k.as_str(), v.as_str())));
                 let probed = match rt.block_on(async {
-                    tokio::time::timeout(Duration::from_millis(4500), engine::probe(client, url.trim(), &hdrs)).await
+                    tokio::time::timeout(Duration::from_millis(2500), engine::probe_once(client, url.trim(), &hdrs)).await
                 }) {
                     Ok(Ok(p)) => p,
                     Ok(Err(e)) => return ipc::Reply::err(format!("Browser must handle download ({})", friendly(&e))),
@@ -679,7 +696,7 @@ impl Ctl {
             })
         };
         it.backend = if it.video_quality.is_none() { Some("SDM") } else { None };
-        it.state = State::Running(Job { stats, cancel, phase, handle, pausing: false, resume: false });
+        it.state = State::Running(Job { stats, cancel, phase, handle, pausing: false, resume: false, started_at: Instant::now() });
         it.reset_speed();
         self.ensure_tick();
         self.sync_row(i);
@@ -954,8 +971,16 @@ impl Ctl {
         }
         self.video_seq += 1;
         let seq = self.video_seq;
+        let phase = Arc::new(ytdlp::phase::Phase::new(ytdlp::phase::EXTRACTING));
+        phase.set_step("yt-dlp", "Starting yt-dlp");
         let cancel = CancellationToken::new();
-        self.video_inspect = Some(VideoDialogState { seq, cancel: cancel.clone(), inspection: None, thumb: None });
+        self.video_inspect = Some(VideoDialogState {
+            seq,
+            phase: phase.clone(),
+            cancel: cancel.clone(),
+            inspection: None,
+            thumb: None,
+        });
 
         let Some(ui) = self.ui.upgrade() else { return };
         ui.set_video_dialog_url(url.into());
@@ -966,6 +991,7 @@ impl Ctl {
             ui.set_video_dialog_conns(ui.get_default_conns());
         }
         ui.set_video_dialog_loading(true);
+        ui.set_video_dialog_status(phase.status_text().unwrap_or_default().into());
         ui.set_video_dialog_error(SharedString::new());
         ui.set_video_dialog_auth_required(false);
         ui.set_video_dialog_title(SharedString::new());
@@ -1020,18 +1046,41 @@ impl Ctl {
         let cookies = ytdlp::cached_cookie_for_url(url)
             .or_else(|| self.video_cookies.trim().starts_with("file:").then(|| self.video_cookies.trim().to_string()))
             .unwrap_or_default();
+        self.video_inspect_timer.start(TimerMode::Repeated, Duration::from_millis(150), || {
+            with_ctl(|c| c.sync_video_inspect_status());
+        });
+        let phase_bg = phase.clone();
         self.rt.spawn(async move {
-            let res = ytdlp::inspect(&client, &u, &cookies, &[], &cancel).await;
+            let res = ytdlp::inspect_with_phase(&client, &u, &cookies, &[], &phase_bg, &cancel).await;
             let _ = slint::invoke_from_event_loop(move || with_ctl(move |c| c.on_video_inspected(seq, res)));
         });
+    }
+
+    fn sync_video_inspect_status(&self) {
+        let Some(state) = self.video_inspect.as_ref() else {
+            self.video_inspect_timer.stop();
+            return;
+        };
+        let Some(ui) = self.ui.upgrade() else { return };
+        if !ui.get_video_dialog_loading() {
+            self.video_inspect_timer.stop();
+            return;
+        }
+        if let Some(status) = state.phase.status_text()
+            && ui.get_video_dialog_status().as_str() != status
+        {
+            ui.set_video_dialog_status(status.into());
+        }
     }
 
     fn on_video_inspected(&mut self, seq: u64, res: engine::Result<Option<ytdlp::VideoInspection>>) {
         if !self.video_inspect.as_ref().is_some_and(|s| s.seq == seq) {
             return;
         }
+        self.video_inspect_timer.stop();
         let Some(ui) = self.ui.upgrade() else { return };
         ui.set_video_dialog_loading(false);
+        ui.set_video_dialog_status(SharedString::new());
         self.refresh_tools_from_disk();
         let info = match res {
             Ok(Some(info)) => info,
@@ -1146,10 +1195,12 @@ impl Ctl {
     }
 
     fn cancel_video_dialog(&mut self) {
+        self.video_inspect_timer.stop();
         if let Some(prev) = self.video_inspect.take() {
             prev.cancel.cancel();
         }
         if let Some(ui) = self.ui.upgrade() {
+            ui.set_video_dialog_status(SharedString::new());
             ui.set_video_dialog_open(false);
         }
     }
@@ -1169,6 +1220,7 @@ impl Ctl {
     }
 
     fn submit_video_dialog(&mut self) {
+        self.video_inspect_timer.stop();
         let Some(ui) = self.ui.upgrade() else { return };
         let Some(state) = self.video_inspect.take() else { return };
         let Some(info) = state.inspection else { return };
@@ -1737,7 +1789,7 @@ impl Ctl {
 
     fn check_update(&mut self, silent: bool) {
         if !silent {
-            self.set_update(UpdateState::Checking, "");
+            self.set_update(UpdateState::Checking, "Checking GitHub releases…");
         }
         let client = self.client.clone();
         self.rt.spawn(async move {
@@ -1835,11 +1887,19 @@ impl Ctl {
         let any_available = self.tools.iter().any(|t| t.state == ToolState::Available);
         let any_failed = self.tools.iter().any(|t| t.state == ToolState::Failed);
         let busy = self.tools.iter().any(|t| matches!(t.state, ToolState::Checking | ToolState::Updating));
+        let busy_label = if self.tools.iter().any(|t| t.state == ToolState::Updating) {
+            "Updating tools…"
+        } else if self.tools.iter().any(|t| t.state == ToolState::Checking) {
+            "Checking releases…"
+        } else {
+            ""
+        };
         let all_ready = self.tools.iter().all(|t| matches!(t.state, ToolState::Ready | ToolState::Available));
         ui.set_tools_any_missing(any_missing);
         ui.set_tools_any_available(any_available);
         ui.set_tools_any_failed(any_failed);
         ui.set_tools_busy(busy);
+        ui.set_tools_busy_label(busy_label.into());
         ui.set_tools_all_ready(all_ready);
     }
 
@@ -1885,6 +1945,11 @@ impl Ctl {
         let tool = entry.tool;
         if !silent {
             entry.state = ToolState::Checking;
+            entry.status = if tool == tools::Tool::Ffmpeg && cfg!(target_os = "macos") {
+                "Checking mirror…".into()
+            } else {
+                "Checking GitHub releases…".into()
+            };
             self.sync_tool_row(idx);
             self.sync_tools_summary();
         }
@@ -2179,6 +2244,7 @@ impl App {
             update_timer: Timer::default(),
             update_progress_timer: Timer::default(),
             tool_progress_timer: Timer::default(),
+            video_inspect_timer: Timer::default(),
             tools: tool_entries,
             tools_model,
             tools_prompted,
@@ -2466,9 +2532,9 @@ mod tests {
     #[test]
     fn row_detail_shows_backend_tag() {
         let mut it = test_item();
-        it.backend = Some("SDM HLS");
+        it.backend = Some("HLS");
         it.state = State::Done { at: now_secs() };
-        assert!(it.row().detail.ends_with("· [SDM HLS]"));
+        assert!(it.row().detail.ends_with("· [HLS]"));
 
         it.backend = Some("yt-dlp");
         it.state = State::Paused;
@@ -2476,6 +2542,36 @@ mod tests {
 
         it.backend = None;
         assert!(!it.row().detail.contains('['));
+
+        // Running video phases surface the active tool and live step cleanly.
+        let phase = Arc::new(ytdlp::phase::Phase::new(ytdlp::phase::INSTALLING));
+        phase.set_step("SDM", "Installing yt-dlp");
+        it.state = State::Running(Job {
+            stats: Arc::new(Stats::default()),
+            cancel: CancellationToken::new(),
+            phase: Some(phase.clone()),
+            handle: tokio::runtime::Builder::new_current_thread().build().unwrap().spawn(async { false }),
+            pausing: false,
+            resume: false,
+            started_at: Instant::now(),
+        });
+        assert_eq!(it.row().detail, "Installing yt-dlp… · [SDM]");
+
+        phase.set_stage(ytdlp::phase::EXTRACTING);
+        phase.set_step("deno", "Solving stream signature");
+        assert_eq!(it.row().detail, "Solving stream signature… · [deno]");
+
+        phase.set_stage(ytdlp::phase::MERGING);
+        phase.set_step("ffmpeg", "Merging video & audio");
+        assert_eq!(it.row().detail, "Merging video & audio… · [ffmpeg]");
+
+        phase.set_stage(ytdlp::phase::IDLE);
+        phase.set_step("HLS", "Fetching HLS playlist");
+        assert_eq!(it.row().detail, "Fetching HLS playlist… · [HLS]");
+
+        phase.clear_detail();
+        it.backend = Some("HLS");
+        assert_eq!(it.row().detail, "Connecting… · [HLS]");
     }
 
     #[test]

@@ -210,6 +210,11 @@ pub async fn probe(client: &Client, url: &str, headers: &HeaderMap) -> Result<Pr
     Ok(Probed(probe::probe(client, url, headers).await?))
 }
 
+/// Fast single-attempt probe with `Range: bytes=0-` (no retry sleeps).
+pub async fn probe_once(client: &Client, url: &str, headers: &HeaderMap) -> Result<Probed> {
+    Ok(Probed(probe::probe_once(client, url, headers).await?))
+}
+
 async fn download_with_probe(client: &Client, req: &Request, dir: &Path, p: probe::Probe, stats: &Arc<Stats>, cancel: &CancellationToken) -> Result<Outcome> {
     let name = match &req.target {
         Target::Dir(_) => req.filename.as_deref().map(probe::sanitize).filter(|n| !n.is_empty()).unwrap_or_else(|| p.filename.clone()),

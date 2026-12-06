@@ -177,6 +177,7 @@ export component VideoDialog inherits Rectangle {
     in-out property <string> folder;
     in-out property <int> conns: 16;
     in property <bool> loading: false;
+    in property <string> status-text;
     in property <string> error;
     in property <bool> auth-required: false;
     in property <[string]> cookie-browsers;
@@ -292,7 +293,13 @@ export component VideoDialog inherits Rectangle {
                             }
                         }
                         if root.title != "" : Text { text: root.title; color: Theme.fg; font-size: 14px; font-weight: 700; horizontal-alignment: center; wrap: word-wrap; }
-                        Text { text: "Loading…"; color: Theme.dim; font-size: 13px; horizontal-alignment: center; }
+                        Text {
+                            text: root.status-text != "" ? root.status-text : "Starting yt-dlp… · [yt-dlp]";
+                            color: Theme.dim;
+                            font-size: 13px;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
                     }
                 }
 
@@ -596,7 +603,7 @@ export component VideoDialog inherits Rectangle {
                     alignment: end;
                     Text {
                         horizontal-stretch: 1;
-                        text: root.loading ? "Inspecting…"
+                        text: root.loading ? ""
                             : root.error != "" ? ""
                             : root.qualities.length > 0
                                 ? root.qualities[clamp(root.selected-quality, 0, root.qualities.length - 1)].label + " · " + root.qualities[clamp(root.selected-quality, 0, root.qualities.length - 1)].size
@@ -618,6 +625,7 @@ export component ToolsSetupDialog inherits Rectangle {
     in-out property <bool> open: false;
     in property <[ToolItem]> tools;
     in property <bool> busy: false;
+    in property <string> busy-label: "";
     in property <bool> all-ready: false;
     in property <bool> any-failed: false;
     callback setup-all();
@@ -710,7 +718,7 @@ export component ToolsSetupDialog inherits Rectangle {
                         clicked => { root.dismiss(); }
                     }
                     if !root.all-ready && root.busy : Text {
-                        text: "Downloading…";
+                        text: root.busy-label != "" ? root.busy-label : "Setting up…";
                         color: Theme.accent-text;
                         font-size: 13px;
                         font-weight: 700;

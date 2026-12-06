@@ -162,6 +162,7 @@ export component PreferencesPage inherits Rectangle {
     in property <bool> tools-any-missing: false;
     in property <bool> tools-any-available: false;
     in property <bool> tools-busy: false;
+    in property <string> tools-busy-label: "";
     in property <string> version;
     in property <string> update-status;
     in property <UpdateState> update-state;
@@ -218,7 +219,7 @@ export component PreferencesPage inherits Rectangle {
                 height: 34px;
                 Text { text: "Video tools"; color: Theme.fg; font-size: 14px; font-weight: 700; horizontal-stretch: 1; vertical-alignment: center; }
                 if root.tools-busy : Text {
-                    text: "Checking…";
+                    text: root.tools-busy-label != "" ? root.tools-busy-label : "Checking…";
                     color: Theme.dim;
                     font-size: 13px;
                     vertical-alignment: center;

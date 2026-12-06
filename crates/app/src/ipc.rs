@@ -108,17 +108,56 @@ fn set_timeouts(s: &Stream, recv: Duration, send: Duration) {
 
 // ---- client -------------------------------------------------------------
 
-/// Send one message to the running app. Errors if no app is listening.
-pub fn send(dir: &Path, msg: &Message, timeout: Duration) -> io::Result<Reply> {
-    let s = Stream::connect(socket_name(dir)?)?;
+use std::fmt;
+
+#[derive(Debug)]
+pub enum SendError {
+    Connect(io::Error),
+    Io(io::Error),
+}
+
+impl fmt::Display for SendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Connect(e) | Self::Io(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for SendError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Connect(e) | Self::Io(e) => Some(e),
+        }
+    }
+}
+
+impl From<SendError> for io::Error {
+    fn from(e: SendError) -> Self {
+        match e {
+            SendError::Connect(err) | SendError::Io(err) => err,
+        }
+    }
+}
+
+/// Send one message to the running app, distinguishing a connect failure (no
+/// running instance) from a post-connect I/O or decode failure.
+pub fn try_send(dir: &Path, msg: &Message, timeout: Duration) -> Result<Reply, SendError> {
+    let name = socket_name(dir).map_err(SendError::Connect)?;
+    let s = Stream::connect(name).map_err(SendError::Connect)?;
     set_timeouts(&s, timeout, Duration::from_secs(5));
-    let mut line = serde_json::to_vec(msg)?;
+    let mut line = serde_json::to_vec(msg).map_err(|e| SendError::Io(io::Error::new(io::ErrorKind::InvalidData, e)))?;
     line.push(b'\n');
     let mut s = BufReader::new(s);
-    s.get_mut().write_all(&line)?;
+    s.get_mut().write_all(&line).map_err(SendError::Io)?;
     let mut reply = String::new();
-    s.read_line(&mut reply)?;
-    serde_json::from_str(&reply).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    s.read_line(&mut reply).map_err(SendError::Io)?;
+    serde_json::from_str(&reply).map_err(|e| SendError::Io(io::Error::new(io::ErrorKind::InvalidData, e)))
+}
+
+/// Send one message to the running app. Errors if no app is listening.
+pub fn send(dir: &Path, msg: &Message, timeout: Duration) -> io::Result<Reply> {
+    try_send(dir, msg, timeout).map_err(io::Error::from)
 }
 
 /// Is an app instance answering right now?
@@ -133,13 +172,13 @@ pub fn ensure_running(dir: &Path, launch: impl FnOnce() -> io::Result<()>, wait:
     }
     launch()?;
     let end = Instant::now() + wait;
-    let mut delay = Duration::from_millis(25);
+    let mut delay = Duration::from_millis(10);
     while Instant::now() < end {
         if is_running(dir) {
             return Ok(());
         }
         std::thread::sleep(delay);
-        delay = (delay * 2).min(Duration::from_millis(100));
+        delay = (delay * 2).min(Duration::from_millis(50));
     }
     Err(io::Error::new(io::ErrorKind::TimedOut, "SDM didn't start in time"))
 }

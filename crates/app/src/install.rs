@@ -344,6 +344,7 @@ macro_rules! bundled {
 
 const COMMON_FILES: &[(&str, &[u8])] = bundled!(
     "common.js",
+    "content.js",
     "background.js",
     "popup.html",
     "popup.js",
@@ -491,6 +492,8 @@ mod tests {
         let needle = format!("\"version\": \"{}\"", env!("CARGO_PKG_VERSION"));
         assert!(std::fs::read_to_string(cr.join("manifest.json")).unwrap().contains(&needle));
         assert!(std::fs::read_to_string(ff.join("manifest.json")).unwrap().contains(&needle));
+        assert!(cr.join("content.js").exists());
+        assert!(ff.join("content.js").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

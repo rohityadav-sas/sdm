@@ -42,14 +42,14 @@ pub mod phase {
     /// Live phase + current extraction/cooldown step shown in the UI row.
     pub struct Phase {
         packed: AtomicU8,
-        detail: Mutex<(String, Instant)>,
+        detail: Mutex<(String, Option<&'static str>, Instant)>,
     }
 
     impl Phase {
         pub fn new(stage: u8) -> Self {
             Self {
                 packed: AtomicU8::new(stage & PHASE_MASK),
-                detail: Mutex::new((String::new(), Instant::now())),
+                detail: Mutex::new((String::new(), None, Instant::now())),
             }
         }
 
@@ -67,9 +67,14 @@ pub mod phase {
 
         pub fn set_stage(&self, stage: u8) {
             super::update_packed(&self.packed, PHASE_MASK, stage);
+            self.clear_detail();
+        }
+
+        pub fn clear_detail(&self) {
             if let Ok(mut g) = self.detail.lock() {
                 g.0.clear();
-                g.1 = Instant::now();
+                g.1 = None;
+                g.2 = Instant::now();
             }
         }
 
@@ -80,10 +85,22 @@ pub mod phase {
         pub fn set_detail(&self, msg: impl Into<String>) {
             let next = msg.into();
             if let Ok(mut g) = self.detail.lock()
-                && g.0 != next
+                && (g.0 != next || g.1.is_some())
             {
                 g.0 = next;
-                g.1 = Instant::now();
+                g.1 = None;
+                g.2 = Instant::now();
+            }
+        }
+
+        pub fn set_step(&self, tool: &'static str, msg: impl Into<String>) {
+            let next = msg.into();
+            if let Ok(mut g) = self.detail.lock()
+                && (g.0 != next || g.1 != Some(tool))
+            {
+                g.0 = next;
+                g.1 = Some(tool);
+                g.2 = Instant::now();
             }
         }
 
@@ -93,8 +110,12 @@ pub mod phase {
             if msg.is_empty() {
                 return None;
             }
-            let secs = g.1.elapsed().as_secs();
-            Some(if secs >= 2 { format!("{msg} ({secs}s)…") } else { format!("{msg}…") })
+            let secs = g.2.elapsed().as_secs();
+            let base = if secs >= 2 { format!("{msg} ({secs}s)…") } else { format!("{msg}…") };
+            Some(match g.1 {
+                Some(t) => format!("{base} · [{t}]"),
+                None => base,
+            })
         }
     }
 
@@ -105,7 +126,7 @@ pub mod phase {
     pub fn backend_label(v: u8) -> Option<&'static str> {
         match v & BACKEND_MASK {
             BACKEND_SDM => Some("SDM"),
-            BACKEND_SDM_HLS => Some("SDM HLS"),
+            BACKEND_SDM_HLS => Some("HLS"),
             BACKEND_YTDLP => Some("yt-dlp"),
             _ => None,
         }
@@ -127,9 +148,9 @@ fn set_backend(phase: &phase::Phase, backend: u8) {
     phase.set_backend(backend);
 }
 
-fn set_detail(phase: Option<&phase::Phase>, msg: &str) {
+fn set_step(phase: Option<&phase::Phase>, tool: &'static str, msg: &str) {
     if let Some(p) = phase {
-        p.set_detail(msg);
+        p.set_step(tool, msg);
     }
 }
 
@@ -320,15 +341,15 @@ async fn ensure_tools(
     };
 
     if need_yt {
-        set_detail(Some(phase), "Downloading yt-dlp");
+        set_step(Some(phase), "SDM", "Installing yt-dlp");
         install_one(Tool::YtDlp, true).await?;
     }
     if need_deno {
-        set_detail(Some(phase), "Downloading deno");
+        set_step(Some(phase), "SDM", "Installing deno");
         install_one(Tool::Deno, false).await?;
     }
     if need_ff {
-        set_detail(Some(phase), "Downloading ffmpeg");
+        set_step(Some(phase), "SDM", "Installing ffmpeg");
         install_one(Tool::Ffmpeg, true).await?;
     }
 
@@ -574,7 +595,7 @@ fn fmt_duration_secs(secs: f64) -> String {
 
 fn proto_badge(formats: &[&FormatInfo]) -> String {
     if formats.iter().any(|f| matches!(f.protocol.as_deref(), Some("m3u8" | "m3u8_native"))) {
-        "SDM HLS".into()
+        "HLS".into()
     } else if formats.iter().all(|f| f.is_http_or_hls()) {
         "SDM".into()
     } else {
@@ -1049,18 +1070,32 @@ pub async fn inspect(
     cancel: &CancellationToken,
 ) -> engine::Result<Option<VideoInspection>> {
     let phase = phase::Phase::new(phase::EXTRACTING);
-    let (mut ytdlp, _) = match ensure_tools(client, false, &phase, cancel).await {
+    inspect_with_phase(client, url, cookies, headers, &phase, cancel).await
+}
+
+/// Inspect full video metadata (`yt-dlp -J`) while publishing live steps into `phase`.
+pub async fn inspect_with_phase(
+    client: &Client,
+    url: &str,
+    cookies: &str,
+    headers: &[(String, String)],
+    phase: &phase::Phase,
+    cancel: &CancellationToken,
+) -> engine::Result<Option<VideoInspection>> {
+    phase.set_stage(phase::EXTRACTING);
+    let (mut ytdlp, _) = match ensure_tools(client, false, phase, cancel).await {
         Ok(t) => t,
         Err(Error::External(m)) if m == "Paused" && cancel.is_cancelled() => return Ok(None),
         Err(e) => return Err(e),
     };
 
     let Some((_extract, raw, resolved)) =
-        run_ytdlp_json(client, &mut ytdlp, url, None, headers, cookies.trim(), Some(&phase), cancel).await?
+        run_ytdlp_json(client, &mut ytdlp, url, None, headers, cookies.trim(), Some(phase), cancel).await?
     else {
         return Ok(None);
     };
 
+    phase.set_step("SDM", "Parsing video formats");
     let mut info = parse_inspection(url, &raw)?;
     info.resolved_cookies = resolved;
     Ok(Some(info))
@@ -1307,38 +1342,45 @@ impl Drop for ProcessGroupGuard {
     }
 }
 
-fn extraction_step_from_stderr(line: &str) -> Option<&'static str> {
+fn extraction_step_from_stderr(line: &str) -> Option<(&'static str, &'static str)> {
     let l = line.trim();
     if l.is_empty() || l.starts_with("[debug]") || l.starts_with("ERROR:") {
         return None;
     }
     let low = l.to_ascii_lowercase();
     if low.contains("retrying (") {
-        return Some("Retrying connection");
+        return Some(("yt-dlp", "Retrying connection"));
     }
     if low.contains("extracting url:") {
-        return Some("Resolving video link");
+        return Some(("yt-dlp", "Resolving video link"));
+    }
+    if low.contains("extracting cookies") {
+        return Some(("yt-dlp", "Reading browser cookies"));
     }
     if low.contains("downloading webpage") {
-        return Some("Downloading video page");
+        return Some(("yt-dlp", "Fetching video page"));
     }
-    if low.contains("player api json") || low.contains("api json") {
-        return Some("Fetching player API");
+    if low.contains("player api json") || low.contains("api json") || low.contains("client config") {
+        return Some(("yt-dlp", "Fetching player API"));
     }
     if low.contains("downloading player ") {
-        return Some("Fetching player script");
+        return Some(("yt-dlp", "Fetching player script"));
     }
     if low.contains("solving js challenges") || low.contains("[jsc:") {
-        return Some("Solving stream signature");
+        let tool = if low.contains("deno") { "deno" } else { "yt-dlp" };
+        return Some((tool, "Solving stream signature"));
     }
     if low.contains("downloading m3u8 information") {
-        return Some("Reading stream manifest");
+        return Some(("yt-dlp", "Reading HLS manifest"));
+    }
+    if low.contains("downloading mpd manifest") {
+        return Some(("yt-dlp", "Reading DASH manifest"));
     }
     if low.contains("downloading subtitle") || low.contains("subtitles") {
-        return Some("Fetching subtitles");
+        return Some(("yt-dlp", "Fetching subtitles"));
     }
     if low.contains("downloading 1 format") || low.contains("downloading format") {
-        return Some("Preparing download streams");
+        return Some(("yt-dlp", "Preparing streams"));
     }
     None
 }
@@ -1352,7 +1394,7 @@ async fn run_ytdlp_json_once(
     phase: Option<&phase::Phase>,
     cancel: &CancellationToken,
 ) -> std::result::Result<Option<(Extract, Vec<u8>, String)>, String> {
-    set_detail(phase, "Checking network");
+    set_step(phase, "SDM", "Checking network");
     let force_ipv4 = prefer_ipv4_for_ytdlp(url).await;
     run_ytdlp_json_once_with_timeout(ytdlp, url, format_expr, headers, cookies, force_ipv4, Duration::from_secs(45), phase, cancel).await
 }
@@ -1368,7 +1410,7 @@ async fn run_ytdlp_json_once_with_timeout(
     phase: Option<&phase::Phase>,
     cancel: &CancellationToken,
 ) -> std::result::Result<Option<(Extract, Vec<u8>, String)>, String> {
-    set_detail(phase, "Starting video extractor");
+    set_step(phase, "yt-dlp", "Starting yt-dlp");
     let mut cmd = Command::new(ytdlp);
     cmd.args(["--dump-single-json", "--no-playlist", "--no-progress", "-v"]);
     if let Some(fmt) = format_expr {
@@ -1402,8 +1444,8 @@ async fn run_ytdlp_json_once_with_timeout(
                     while lr.read_until(b'\n', &mut raw).await.unwrap_or(0) > 0 {
                         let line = String::from_utf8_lossy(&raw).trim_end_matches(&['\r', '\n'][..]).to_string();
                         raw.clear();
-                        if let Some(step) = extraction_step_from_stderr(&line) {
-                            set_detail(phase, step);
+                        if let Some((tool, step)) = extraction_step_from_stderr(&line) {
+                            set_step(phase, tool, step);
                         }
                         lines.push(line);
                     }
@@ -1511,7 +1553,7 @@ async fn run_ytdlp_json(
         mark_browser_locked(&initial, &effective_err);
         evict_cached_cookie(&initial);
         locked_err = Some(effective_err);
-        set_detail(phase, "Keyring locked · trying without cookies");
+        set_step(phase, "yt-dlp", "Keyring locked · trying without cookies");
         match run_ytdlp_json_once(ytdlp, url, format_expr, headers, "", phase, cancel).await {
             Ok(Some((p2, r2, _))) => return Ok(Some((p2, r2, None))),
             Ok(None) => return Ok(None),
@@ -1538,7 +1580,7 @@ async fn run_ytdlp_json(
                 }
                 continue;
             }
-            set_detail(phase, &format!("Trying {name} cookies"));
+            set_step(phase, "yt-dlp", &format!("Reading {name} cookies"));
             match run_ytdlp_json_once(ytdlp, url, format_expr, headers, key, phase, cancel).await {
                 Ok(Some((p2, r2, _))) => {
                     cache_cookie_for_url(url, key);
@@ -2297,8 +2339,10 @@ async fn download_hls_track(
     headers: engine::HeaderMap,
     limiter: Arc<RateLimiter>,
     stats: Arc<Stats>,
+    phase: Option<&phase::Phase>,
     cancel: CancellationToken,
 ) -> engine::Result<Outcome> {
+    set_step(phase, "HLS", "Fetching HLS playlist");
     // Isolate worker teardown from caller's job token so segment failures don't report Paused.
     let cancel = cancel.child_token();
     let resp = tokio::select! {
@@ -2407,6 +2451,9 @@ async fn download_hls_track(
         });
     };
 
+    if let Some(p) = phase {
+        p.clear_detail();
+    }
     loop {
         while in_flight < workers && next_enqueue < total_items && next_enqueue.saturating_sub(next_write) < workers * 2 && !cancel.is_cancelled() {
             let idx = next_enqueue;
@@ -2548,6 +2595,7 @@ async fn download_track(
     headers: engine::HeaderMap,
     limiter: Arc<RateLimiter>,
     stats: Arc<Stats>,
+    phase: Option<&phase::Phase>,
     cancel: CancellationToken,
 ) -> engine::Result<Outcome> {
     if track_path.exists() && !with_suffix(&track_path, ".part").exists() {
@@ -2557,7 +2605,7 @@ async fn download_track(
         return Ok(Outcome::Done(track_path));
     }
     if matches!(protocol, Some("m3u8" | "m3u8_native")) {
-        return download_hls_track(client, url, resume_key.as_deref(), track_path, conns, headers, limiter, stats, cancel).await;
+        return download_hls_track(client, url, resume_key.as_deref(), track_path, conns, headers, limiter, stats, phase, cancel).await;
     }
     let req = engine::Request {
         filename: None,
@@ -2604,6 +2652,7 @@ async fn run_subprocess(
     cancel: &CancellationToken,
 ) -> engine::Result<Outcome> {
     set_backend(&phase, phase::BACKEND_YTDLP);
+    phase.set_step("yt-dlp", "Starting yt-dlp");
     // `yt-dlp -o` treats `%` as template syntax unless doubled.
     let out_tmpl: OsString = dest.to_string_lossy().replace('%', "%%").into();
     let info_path = with_suffix(dest, ".sdm-info.json");
@@ -2697,10 +2746,20 @@ async fn run_subprocess(
                     if !trimmed.is_empty() {
                         printed_path = Some(PathBuf::from(trimmed));
                     }
-                } else if l.starts_with("[Merger]") || l.starts_with("[Fixup") || l.starts_with("[ExtractAudio]") {
+                } else if l.starts_with("[Merger]") {
                     set_stage(&phase, phase::MERGING);
+                    phase.set_step("ffmpeg", "Merging video & audio");
+                    stats.set_progress(finished_bytes + cur_done, cum_received, 0);
+                } else if l.starts_with("[ExtractAudio]") {
+                    set_stage(&phase, phase::MERGING);
+                    phase.set_step("ffmpeg", "Extracting audio");
+                    stats.set_progress(finished_bytes + cur_done, cum_received, 0);
+                } else if l.starts_with("[Fixup") {
+                    set_stage(&phase, phase::MERGING);
+                    phase.set_step("ffmpeg", "Fixing container");
                     stats.set_progress(finished_bytes + cur_done, cum_received, 0);
                 } else if let Some((fmt, done, cur_total, cur_approx)) = parse_progress_line(l) {
+                    phase.clear_detail();
                     if !current_fmt.is_empty() && fmt != current_fmt {
                         finished_bytes += cur_done;
                         cur_done = 0;
@@ -2910,7 +2969,7 @@ async fn wait_cooldown(wait: Duration, phase: &phase::Phase, cancel: &Cancellati
             return true;
         }
         let secs = rem.as_secs() + u64::from(rem.subsec_millis() > 0);
-        phase.set_detail(format!("Site cooldown · retrying in {secs}s"));
+        phase.set_step("SDM", format!("Site cooldown · retrying in {secs}s"));
         let step = rem.min(Duration::from_millis(500));
         tokio::select! {
             biased;
@@ -3185,6 +3244,7 @@ async fn download_with_tools(
                     format_headers(&headers, v_fmt.http_headers.as_ref()),
                     limiter.clone(),
                     sv.clone(),
+                    Some(&phase),
                     cancel.clone(),
                 ),
                 download_track(
@@ -3197,6 +3257,7 @@ async fn download_with_tools(
                     format_headers(&headers, a_fmt.http_headers.as_ref()),
                     limiter.clone(),
                     sa.clone(),
+                    Some(&phase),
                     cancel.clone(),
                 ),
             );
@@ -3297,6 +3358,7 @@ async fn download_with_tools(
                 format_headers(&headers, s.http_headers.as_ref()),
                 limiter.clone(),
                 sub.clone(),
+                Some(&phase),
                 cancel.clone(),
             )
             .await;
@@ -3442,6 +3504,7 @@ async fn finish_mux(
     cancel: &CancellationToken,
 ) -> engine::Result<Outcome> {
     set_stage(phase, phase::MERGING);
+    phase.set_step("ffmpeg", if require_mux { "Merging video & audio" } else { "Embedding metadata & subtitles" });
     let has_thumb = prefs.embed_thumbnail && thumb_data.is_some() && container_supports_attached_pic(ext);
     let has_sub_embed = prefs.embed_subtitles && !sub_files.is_empty();
     let has_embeds = has_thumb || has_sub_embed || !chapters_arg.is_empty() || meta_arg.is_some();
@@ -3748,7 +3811,7 @@ mod tests {
         .await
         .unwrap();
         let Outcome::Done(path_hls) = out_hls else { panic!("expected Done") };
-        assert_eq!(phase_hls.backend_label(), Some("SDM HLS"));
+        assert_eq!(phase_hls.backend_label(), Some("HLS"));
         let got_hls = std::fs::read(&path_hls).unwrap();
         assert_eq!(&got_hls[..12], b"INITSEG0SEG1");
         assert_eq!(&got_hls[12..], part.as_slice());
@@ -3858,6 +3921,7 @@ mod tests {
             engine::HeaderMap::new(),
             RateLimiter::new(0),
             stats.clone(),
+            None,
             cancel,
         )
         .await
@@ -3877,6 +3941,7 @@ mod tests {
             engine::HeaderMap::new(),
             RateLimiter::new(0),
             stats_res,
+            None,
             CancellationToken::new(),
         )
         .await
@@ -3941,7 +4006,7 @@ mod tests {
 
         // Top quality should be 1080p Premium HLS, followed by 1080p H.264 HTTPS, then Audio-only tracks.
         assert_eq!(info.qualities[0].format_expr, "616+251");
-        assert_eq!(info.qualities[0].proto, "SDM HLS");
+        assert_eq!(info.qualities[0].proto, "HLS");
         assert_eq!(info.qualities[1].format_expr, "137+140");
         assert_eq!(info.qualities[1].proto, "SDM");
         assert!(info.qualities.iter().any(|q| q.label.starts_with("Audio only")));
@@ -4058,6 +4123,7 @@ mod tests {
             engine::HeaderMap::new(),
             RateLimiter::new(0),
             stats.clone(),
+            None,
             cancel,
         )
         .await
@@ -4100,6 +4166,7 @@ mod tests {
             engine::HeaderMap::new(),
             RateLimiter::new(0),
             sub.clone(),
+            None,
             CancellationToken::new(),
         )
         .await
@@ -4622,8 +4689,9 @@ exit 1
             panic!("expected timeout error from hung script");
         };
         assert!(msg.contains("timed out"), "unexpected error: {msg}");
-        assert_eq!(extraction_step_from_stderr("[youtube] rknT9TsPxG4: Downloading webpage"), Some("Downloading video page"));
-        assert_eq!(extraction_step_from_stderr("[youtube] [jsc:node] Solving JS challenges using node"), Some("Solving stream signature"));
+        assert_eq!(extraction_step_from_stderr("[youtube] rknT9TsPxG4: Downloading webpage"), Some(("yt-dlp", "Fetching video page")));
+        assert_eq!(extraction_step_from_stderr("[youtube] [jsc:deno] Solving JS challenges using deno"), Some(("deno", "Solving stream signature")));
+        assert_eq!(extraction_step_from_stderr("[youtube] [jsc:node] Solving JS challenges using node"), Some(("yt-dlp", "Solving stream signature")));
         assert!(phase.status_text().is_some());
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -4863,6 +4931,7 @@ exit 1
             engine::HeaderMap::new(),
             RateLimiter::new(0),
             Arc::new(Stats::default()),
+            None,
             parent_cancel.clone(),
         )
         .await;
