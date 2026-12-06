@@ -163,12 +163,6 @@ fn browser_extension_and_cli_requests() {
 
     // "show" (second launch of the app) is accepted
     assert!(request(&data, Message::new(Request::Show, Some(Source::Cli))).ok);
-
-    // the New Download dialog's choices don't change the defaults
-    let (folder, conns) = (ui.get_download_folder(), ui.get_default_conns());
-    ui.set_dialog_folder("/somewhere/else".into());
-    pump_for(50);
-    assert_eq!((ui.get_download_folder(), ui.get_default_conns()), (folder, conns));
 }
 
 fn echo() -> Handler {

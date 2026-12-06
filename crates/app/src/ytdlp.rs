@@ -662,8 +662,9 @@ fn pick_best_audio<'a>(audios: &[&'a FormatInfo], want_mp4: bool) -> Option<&'a 
         .max_by(|a, b| {
             let score = |f: &FormatInfo| {
                 let compat = usize::from(!want_mp4 || f.ext.as_deref() == Some("m4a") || is_mp4_codec(f.acodec.as_deref()));
+                let direct = usize::from(!matches!(f.protocol.as_deref(), Some("m3u8" | "m3u8_native")));
                 let br = f.abr.or(f.tbr).unwrap_or(0.0);
-                (compat, br.round() as u64, f.filesize.unwrap_or(0))
+                (compat, direct, br.round() as u64, f.filesize.unwrap_or(0))
             };
             score(a).cmp(&score(b))
         })
@@ -679,7 +680,7 @@ fn build_qualities(url: &str, extract: &Extract, raw_json: &[u8]) -> Vec<VideoQu
         .filter(|f| f.has_audio() && !f.has_video() && f.format_id.is_some() && f.is_http_or_hls())
         .collect();
 
-    let mut videos: Vec<&FormatInfo> = formats
+    let videos: Vec<&FormatInfo> = formats
         .iter()
         .filter(|f| {
             f.format_id.is_some()
@@ -689,32 +690,59 @@ fn build_qualities(url: &str, extract: &Extract, raw_json: &[u8]) -> Vec<VideoQu
         })
         .collect();
 
-    // Sort highest resolution -> premium note -> bitrate -> exact filesize.
-    videos.sort_by(|a, b| {
-        let key = |f: &FormatInfo| {
+    let is_premium = |f: &FormatInfo| f.format_note.as_deref().is_some_and(|n| n.to_ascii_lowercase().contains("premium"));
+    let is_hls_proto = |f: &FormatInfo| matches!(f.protocol.as_deref(), Some("m3u8" | "m3u8_native"));
+
+    // Collapse duplicate mirrors (HTTPS vs HLS, muxed vs video-only, low-fps variants) per
+    // (resolution, HFR >= 48fps, codec, premium), keeping the best candidate in each bucket.
+    let mut best_by_bucket: HashMap<(u32, bool, &'static str, bool), &FormatInfo> = HashMap::new();
+    let candidate_rank = |f: &FormatInfo| {
+        let fps = f.fps.map(|v| v.round() as u32).unwrap_or(0);
+        let br = f.tbr.unwrap_or(0.0).round() as u64;
+        let sz = f.filesize.unwrap_or(0);
+        (usize::from(!is_hls_proto(f)), usize::from(!f.has_audio()), fps, br, sz)
+    };
+    for v in videos {
+        let h = v.height.unwrap_or(0);
+        let fps = v.fps.map(|f| f.round() as u32).unwrap_or(0);
+        let high_fps = fps >= 48;
+        let vcodec = short_codec(v.vcodec.as_deref());
+        let prem = is_premium(v);
+        let bucket = (h, high_fps, vcodec, prem);
+        match best_by_bucket.entry(bucket) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(v);
+            }
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                if candidate_rank(v) > candidate_rank(*e.get()) {
+                    e.insert(v);
+                }
+            }
+        }
+    }
+
+    let mut deduped: Vec<&FormatInfo> = best_by_bucket.into_values().collect();
+    deduped.sort_by(|a, b| {
+        let display_rank = |f: &FormatInfo| {
             let h = f.height.unwrap_or(0);
-            let prem = usize::from(f.format_note.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("premium")));
+            let prem = usize::from(is_premium(f));
+            let high_fps = usize::from(f.fps.map(|v| v.round() as u32).unwrap_or(0) >= 48);
             let br = f.tbr.unwrap_or(0.0).round() as u64;
             let sz = f.filesize.unwrap_or(0);
-            (h, prem, br, sz)
+            (h, prem, high_fps, br, sz)
         };
-        key(b).cmp(&key(a))
+        display_rank(b).cmp(&display_rank(a))
     });
 
-    let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
-    for v in videos {
+    for v in deduped {
         let v_id = v.format_id.as_deref().unwrap();
         let h = v.height.unwrap_or(0);
         let fps = v.fps.map(|f| f.round() as u32).unwrap_or(0);
         let vcodec = short_codec(v.vcodec.as_deref());
-        let is_hls = matches!(v.protocol.as_deref(), Some("m3u8" | "m3u8_native"));
-        let prem = v.format_note.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("premium"));
+        let is_hls = is_hls_proto(v);
+        let prem = is_premium(v);
         let muxed = v.has_audio();
-
-        if !seen.insert((h, fps, vcodec, is_hls, prem, muxed)) {
-            continue;
-        }
 
         let want_mp4_audio = v.ext.as_deref() == Some("mp4") && is_mp4_codec(v.vcodec.as_deref()) && !is_hls;
         let pair_audio = (!muxed).then(|| pick_best_audio(&audios, want_mp4_audio)).flatten();
@@ -782,18 +810,22 @@ fn build_qualities(url: &str, extract: &Extract, raw_json: &[u8]) -> Vec<VideoQu
         });
     }
 
-    // Audio-only options (e.g. best Opus and best M4A when available).
+    // Audio-only options (e.g. best Opus and best AAC, preferring direct HTTPS over HLS).
     let mut audio_seen = std::collections::HashSet::new();
     let mut sorted_audios = audios;
     sorted_audios.sort_by(|a, b| {
-        let br = |f: &FormatInfo| (f.abr.or(f.tbr).unwrap_or(0.0).round() as u64, f.filesize.unwrap_or(0));
+        let br = |f: &FormatInfo| {
+            let direct = usize::from(!is_hls_proto(f));
+            (direct, f.abr.or(f.tbr).unwrap_or(0.0).round() as u64, f.filesize.unwrap_or(0))
+        };
         br(b).cmp(&br(a))
     });
     for a in sorted_audios {
         let Some(a_id) = a.format_id.as_deref() else { continue };
         let codec = short_codec(a.acodec.as_deref());
         let ext = a.ext.as_deref().unwrap_or("m4a");
-        if !audio_seen.insert((codec, ext)) {
+        let dedup_key = if codec.is_empty() { ext } else { codec };
+        if !audio_seen.insert(dedup_key) {
             continue;
         }
         let title_tag = if codec.is_empty() { ext.to_ascii_uppercase() } else { codec.to_string() };
@@ -5530,5 +5562,31 @@ exit 1
         assert_eq!(info.qualities[1].format_expr, "vod_hls+140");
         assert_eq!(info.qualities[1].size, format!("~{}", crate::format::fmt_size(5_000_000 + 1_000_000)));
         srv.abort();
+    }
+
+    #[test]
+    fn deduplicates_hls_mirrors_muxed_and_low_fps_variants() {
+        let json = r#"{
+            "title": "Dedup Check",
+            "webpage_url": "https://example.com/watch",
+            "extractor_key": "YouTube",
+            "duration": 200,
+            "formats": [
+                {"format_id": "234", "ext": "mp4", "acodec": "mp4a.40.2", "vcodec": "none", "abr": 130, "protocol": "m3u8_native", "url": "https://example.com/234.m3u8"},
+                {"format_id": "140", "ext": "m4a", "acodec": "mp4a.40.2", "vcodec": "none", "abr": 128, "filesize": 3200000, "protocol": "https", "url": "https://example.com/140.m4a"},
+                {"format_id": "270", "ext": "mp4", "vcodec": "avc1.640028", "acodec": "none", "width": 1920, "height": 1080, "fps": 25, "tbr": 2500, "protocol": "m3u8_native", "url": "https://example.com/270.m3u8"},
+                {"format_id": "137", "ext": "mp4", "vcodec": "avc1.640028", "acodec": "none", "width": 1920, "height": 1080, "fps": 25, "tbr": 2200, "filesize": 55000000, "protocol": "https", "url": "https://example.com/137.mp4"},
+                {"format_id": "248", "ext": "webm", "vcodec": "vp09.00.40.08", "acodec": "none", "width": 1920, "height": 1080, "fps": 25, "tbr": 1800, "filesize": 45000000, "protocol": "https", "url": "https://example.com/248.webm"},
+                {"format_id": "616", "ext": "mp4", "vcodec": "vp09.00.40.08", "acodec": "none", "width": 1920, "height": 1080, "fps": 25, "tbr": 3200, "format_note": "1080p Premium", "protocol": "m3u8_native", "url": "https://example.com/616.m3u8"},
+                {"format_id": "160", "ext": "mp4", "vcodec": "avc1.4d400c", "acodec": "none", "width": 256, "height": 144, "fps": 25, "tbr": 110, "filesize": 2800000, "protocol": "https", "url": "https://example.com/160.mp4"},
+                {"format_id": "160-low", "ext": "mp4", "vcodec": "avc1.4d400c", "acodec": "none", "width": 256, "height": 144, "fps": 13, "tbr": 90, "filesize": 2400000, "protocol": "https", "url": "https://example.com/160-low.mp4"},
+                {"format_id": "229", "ext": "mp4", "vcodec": "avc1.4d400c", "acodec": "none", "width": 256, "height": 144, "fps": 25, "tbr": 120, "protocol": "m3u8_native", "url": "https://example.com/229.m3u8"}
+            ]
+        }"#;
+        let info = parse_inspection("https://example.com/watch", json.as_bytes()).unwrap();
+        let exprs: Vec<&str> = info.qualities.iter().map(|q| q.format_expr.as_str()).collect();
+        assert_eq!(exprs, vec!["616+140", "137+140", "248+140", "160+140", "140"]);
+        assert_eq!(info.qualities[0].label, "1080p · Premium");
+        assert_eq!(info.qualities[4].label, "Audio only · AAC");
     }
 }

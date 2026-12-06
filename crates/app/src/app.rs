@@ -962,19 +962,14 @@ impl Ctl {
 
         let Some(ui) = self.ui.upgrade() else { return };
         ui.set_video_dialog_url(url.into());
-        if ui.get_video_dialog_folder().trim().is_empty() {
-            ui.set_video_dialog_folder(ui.get_download_folder());
-        }
         ui.set_video_dialog_loading(true);
         ui.set_video_dialog_status(phase.status_text().unwrap_or_default().into());
         ui.set_video_dialog_error(SharedString::new());
         ui.set_video_dialog_auth_required(false);
         ui.set_video_dialog_title(SharedString::new());
         ui.set_video_dialog_extractor(SharedString::new());
-        ui.set_video_dialog_stats_line(SharedString::new());
         ui.set_video_dialog_duration(SharedString::new());
         ui.set_video_dialog_live_badge(SharedString::new());
-        ui.set_video_dialog_playlist_note(SharedString::new());
         ui.set_video_dialog_thumbnail(slint::Image::default());
         ui.set_video_dialog_show_subtitles(false);
         ui.set_video_dialog_qualities(ModelRc::new(VecModel::default()));
@@ -1067,22 +1062,10 @@ impl Ctl {
         }
         let Some(state) = self.video_inspect.as_mut().filter(|s| s.seq == seq) else { return };
 
-        let stats_line = format!(
-            "{} format{} · {} manual subtitle{} · {} chapter{}",
-            info.qualities.len(),
-            if info.qualities.len() == 1 { "" } else { "s" },
-            info.subtitles.len(),
-            if info.subtitles.len() == 1 { "" } else { "s" },
-            info.chapters.len(),
-            if info.chapters.len() == 1 { "" } else { "s" },
-        );
-
         ui.set_video_dialog_title(info.title.as_str().into());
         ui.set_video_dialog_extractor(info.extractor.as_str().into());
-        ui.set_video_dialog_stats_line(stats_line.into());
         ui.set_video_dialog_duration(info.duration.as_str().into());
         ui.set_video_dialog_live_badge(info.live_badge.as_str().into());
-        ui.set_video_dialog_playlist_note(info.playlist_note.as_str().into());
 
         let q_model = VecModel::from(
             info.qualities
@@ -1156,20 +1139,6 @@ impl Ctl {
         }
     }
 
-    fn browse_video_folder(&self) {
-        let Some(ui) = self.ui.upgrade() else { return };
-        let start = ui.get_video_dialog_folder();
-        let w = self.ui.clone();
-        self.rt.spawn(async move {
-            let pick = rfd::AsyncFileDialog::new().set_title("Choose download folder").set_directory(start.as_str()).pick_folder().await;
-            let _ = w.upgrade_in_event_loop(move |ui| {
-                if let Some(f) = pick {
-                    ui.set_video_dialog_folder(f.path().to_string_lossy().as_ref().into());
-                }
-            });
-        });
-    }
-
     fn submit_video_dialog(&mut self) {
         self.video_inspect_timer.stop();
         let Some(ui) = self.ui.upgrade() else { return };
@@ -1194,12 +1163,7 @@ impl Ctl {
             }
         }
 
-        let dir_str = ui.get_video_dialog_folder();
-        let dir = if dir_str.trim().is_empty() {
-            PathBuf::from(ui.get_download_folder().as_str())
-        } else {
-            PathBuf::from(dir_str.as_str())
-        };
+        let dir = PathBuf::from(ui.get_download_folder().as_str());
         let conns = ui.get_default_conns().clamp(1, 32);
         let embed_thumb = true;
         let embed_chapters = !info.chapters_raw.is_empty();
@@ -1453,16 +1417,16 @@ impl Ctl {
         }
     }
 
-    fn browse_folder(&self, for_dialog: bool) {
+    fn browse_folder(&self) {
         let Some(ui) = self.ui.upgrade() else { return };
-        let start = if for_dialog { ui.get_dialog_folder() } else { ui.get_download_folder() };
+        let start = ui.get_download_folder();
         let w = self.ui.clone();
         self.rt.spawn(async move {
             let pick = rfd::AsyncFileDialog::new().set_title("Choose download folder").set_directory(start.as_str()).pick_folder().await;
             let _ = w.upgrade_in_event_loop(move |ui| {
                 if let Some(f) = pick {
                     let f: SharedString = f.path().to_string_lossy().as_ref().into();
-                    if for_dialog { ui.set_dialog_folder(f) } else { ui.set_download_folder(f) }
+                    ui.set_download_folder(f);
                 }
             });
         });
@@ -2216,12 +2180,11 @@ impl App {
 
         // ---- UI callbacks -------------------------------------------------------
         ui.on_check_video_url(|url| ytdlp::is_video_url(&url));
-        ui.on_add_advanced(|url, folder, quality| {
-            let dir = (!folder.trim().is_empty()).then(|| PathBuf::from(folder.as_str()));
+        ui.on_add_advanced(|url, quality| {
             CTL.with(|c| {
                 c.borrow()
                     .upgrade()
-                    .is_some_and(|rc| rc.borrow_mut().add_with_quality(&url, dir, None, Some(quality), Vec::new(), None) != Added::Invalid)
+                    .is_some_and(|rc| rc.borrow_mut().add_with_quality(&url, None, None, Some(quality), Vec::new(), None) != Added::Invalid)
             })
         });
         bind!(ui,
@@ -2234,14 +2197,13 @@ impl App {
             on_set_all_video_subtitles => |c, v| c.set_all_video_subtitles(v);
             on_submit_video_dialog => |c| c.submit_video_dialog();
             on_cancel_video_dialog => |c| c.cancel_video_dialog();
-            on_browse_video_folder => |c| c.browse_video_folder();
             on_paste_requested => |c| c.paste();
             on_toggle => |c, id| c.toggle(id);
             on_remove => |c, id| c.remove(id);
             on_open_folder => |c, id| c.open_folder(id);
             on_open_file => |c, id| c.open_file(id);
             on_copy_link => |c, id| c.copy_link(id);
-            on_browse_folder => |c, for_dialog| c.browse_folder(for_dialog);
+            on_browse_folder => |c| c.browse_folder();
             on_setup_extension => |c| c.setup_extension();
             on_limits_changed => |c| c.apply_limits();
             on_pause_all => |c| c.pause_all();

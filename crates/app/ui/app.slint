@@ -86,12 +86,10 @@ export component MainWindow inherits Window {
     in-out property <bool> dialog-open: false;
     in-out property <bool> uninstall-dialog-open: false;
     in-out property <string> dialog-url;
-    in-out property <string> dialog-folder;
     in-out property <int> dialog-quality: 0;
     in-out property <bool> dialog-is-video: false;
     in-out property <bool> video-dialog-open: false;
     in-out property <string> video-dialog-url;
-    in-out property <string> video-dialog-folder;
     in-out property <bool> video-dialog-loading: false;
     in-out property <string> video-dialog-status;
     in-out property <string> video-dialog-error;
@@ -100,10 +98,8 @@ export component MainWindow inherits Window {
     in-out property <int> video-dialog-selected-browser: 0;
     in-out property <string> video-dialog-title;
     in-out property <string> video-dialog-extractor;
-    in-out property <string> video-dialog-stats-line;
     in-out property <string> video-dialog-duration;
     in-out property <string> video-dialog-live-badge;
-    in-out property <string> video-dialog-playlist-note;
     in-out property <image> video-dialog-thumbnail;
     in-out property <[VideoQualityOption]> video-dialog-qualities;
     in-out property <int> video-dialog-selected-quality: 0;
@@ -130,7 +126,7 @@ export component MainWindow inherits Window {
     in property <string> update-badge: "Updating…";
 
     callback add-quick(string);
-    callback add-advanced(string, string, int) -> bool;
+    callback add-advanced(string, int) -> bool;
     callback check-video-url(string) -> bool;
     callback link-edited(string);
     callback inspect-video(string);
@@ -140,7 +136,6 @@ export component MainWindow inherits Window {
     callback set-all-video-subtitles(bool);
     callback submit-video-dialog();
     callback cancel-video-dialog();
-    callback browse-video-folder();
     callback check-tool-update(int);
     callback apply-tool-update(int);
     callback check-all-tools();
@@ -151,8 +146,7 @@ export component MainWindow inherits Window {
     callback open-folder(int);
     callback copy-link(int);
     callback remove(int);
-    /// Pick a folder for the New Download dialog (true) or the default folder (false).
-    callback browse-folder(bool);
+    callback browse-folder();
     callback open-file(int);
     callback settings-changed();
     callback limits-changed();
@@ -210,7 +204,6 @@ export component MainWindow inherits Window {
     /// The New Download dialog starts from the defaults; its choices apply to that download only.
     function open-dialog() {
         root.dialog-url = root.link-text;
-        root.dialog-folder = root.download-folder;
         root.dialog-quality = 0;
         root.dialog-is-video = root.check-video-url(root.dialog-url);
         root.dialog-open = true;
@@ -415,7 +408,7 @@ export component MainWindow inherits Window {
                             update-state: root.update-state;
                             update-progress: root.update-progress;
                             update-badge: root.update-badge;
-                            browse => { root.browse-folder(false); }
+                            browse => { root.browse-folder(); }
                             theme-changed(i) => { root.settings-changed(); }
                             check-tool-update(i) => { root.check-tool-update(i); }
                             apply-tool-update(i) => { root.apply-tool-update(i); }
@@ -463,21 +456,18 @@ export component MainWindow inherits Window {
         x: 0; y: 0; width: root.width; height: root.height;
         open <=> root.dialog-open;
         url <=> root.dialog-url;
-        folder <=> root.dialog-folder;
         quality <=> root.dialog-quality;
         is-video <=> root.dialog-is-video;
         close => { root.dialog-open = false; }
-        browse => { root.browse-folder(true); }
         inspect-video(u) => { root.dialog-open = false; root.inspect-video(u); }
         url-edited(u) => { root.dialog-is-video = root.check-video-url(u); }
-        submit(u, f, q) => { if (root.add-advanced(u, f, q)) { root.dialog-open = false; } }
+        submit(u, q) => { if (root.add-advanced(u, q)) { root.dialog-open = false; } }
     }
 
     VideoDialog {
         x: 0; y: 0; width: root.width; height: root.height;
         open <=> root.video-dialog-open;
         url <=> root.video-dialog-url;
-        folder <=> root.video-dialog-folder;
         loading: root.video-dialog-loading;
         status-text: root.video-dialog-status;
         error: root.video-dialog-error;
@@ -486,10 +476,8 @@ export component MainWindow inherits Window {
         selected-browser <=> root.video-dialog-selected-browser;
         title: root.video-dialog-title;
         extractor: root.video-dialog-extractor;
-        stats-line: root.video-dialog-stats-line;
         duration: root.video-dialog-duration;
         live-badge: root.video-dialog-live-badge;
-        playlist-note: root.video-dialog-playlist-note;
         thumbnail: root.video-dialog-thumbnail;
         qualities: root.video-dialog-qualities;
         selected-quality <=> root.video-dialog-selected-quality;
@@ -500,7 +488,6 @@ export component MainWindow inherits Window {
         refetch(u) => { root.inspect-video(u); }
         retry-with-browser(i) => { root.retry-video-with-browser(i); }
         pick-cookies-file => { root.pick-video-cookies-file(); }
-        browse => { root.browse-video-folder(); }
         toggle-subtitle(i) => { root.toggle-video-subtitle(i); }
         set-all-subtitles(v) => { root.set-all-video-subtitles(v); }
         submit => { root.submit-video-dialog(); }
