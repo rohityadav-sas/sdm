@@ -1768,7 +1768,7 @@ impl Ctl {
                     match res {
                         Ok(()) => c.set_update(UpdateState::Updated, &format!("Updated to v{}! Restart to apply.", info.latest)),
                         Err(e) => {
-                            c.set_update(UpdateState::Failed, &format!("Update failed: {e}"));
+                            c.set_update(UpdateState::Failed, &e);
                             c.toast(&format!("Update failed: {e}"));
                         }
                     }

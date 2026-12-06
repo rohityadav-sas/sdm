@@ -277,7 +277,7 @@ export component PreferencesPage inherits Rectangle {
                 title: "Software update";
                 value: root.update-status;
                 progress: root.update-state == UpdateState.updating ? root.update-progress : -1;
-                height: root.update-state == UpdateState.updating ? 68px : 56px;
+                min-height: root.update-state == UpdateState.updating ? 68px : 56px;
                 divider: true;
                 if root.update-state == UpdateState.idle : Button { text: "Check for Updates"; clicked => { root.check-update(); } }
                 if root.update-state == UpdateState.checking : Text { text: "Checking…"; color: Theme.dim; font-size: 13px; vertical-alignment: center; }

@@ -88,12 +88,17 @@ async fn check_from(client: &engine::Client, repo_base: &str, current: &str) -> 
     if is_newer {
         let name = asset_name().context("No builds for this platform")?;
         let base = repo_base.trim_end_matches('/');
-        let sums_url = format!("{base}/releases/download/{tag}/SHA256SUMS");
-        let (sums, _) = crate::tools::fetch_text_with_modified(client, &sums_url)
-            .await
-            .map_err(|e| anyhow::anyhow!(e))?;
-        sha256 = crate::tools::parse_sha256_sums(&sums, &name)
-            .with_context(|| format!("SHA256SUMS has no entry for {name}"))?;
+        sha256 = match crate::tools::fetch_github_asset_digest(client, base, &tag, &name).await {
+            Some((digest, _)) => digest,
+            None => {
+                let sums_url = format!("{base}/releases/download/{tag}/SHA256SUMS");
+                let (sums, _) = crate::tools::fetch_text_with_modified(client, &sums_url)
+                    .await
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                crate::tools::parse_sha256_sums(&sums, &name)
+                    .with_context(|| format!("SHA256SUMS has no entry for {name}"))?
+            }
+        };
         url = format!("{base}/releases/download/{tag}/{name}");
     }
     Ok(UpdateInfo { latest, is_newer, url, sha256 })
@@ -311,7 +316,8 @@ pub async fn apply_with_progress(client: &engine::Client, info: &UpdateInfo, pro
             swapped
         }
         Ok(engine::Outcome::Paused) => Err(anyhow::anyhow!("cancelled")),
-        Err(e) => Err(anyhow::Error::new(e).context("Download failed")),
+        Err(engine::Error::Network(ref req)) => Err(anyhow::anyhow!("{}", crate::tools::friendly_request_error(req))),
+        Err(e) => Err(anyhow::anyhow!("{e}")),
     };
     engine::discard(&tmp);
     res

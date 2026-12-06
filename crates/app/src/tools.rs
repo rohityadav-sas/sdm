@@ -392,6 +392,47 @@ fn parse_http_date_ymd(hdr: &str) -> Option<String> {
     Some(format!("{year:04}-{month:02}-{day:02}"))
 }
 
+pub(crate) fn parse_expanded_assets_digest(html: &str, asset: &str) -> Option<(String, Option<String>)> {
+    let needle = format!("/{asset}\"");
+    let pos = html.find(&needle)?;
+    let row_start = html[..pos].rfind("<li").unwrap_or(pos);
+    let row_end = html[pos..].find("</li>").map_or(html.len(), |n| pos + n);
+    let row = &html[row_start..row_end];
+
+    let sha_pos = row.find("sha256:")?;
+    let tail = row.get(sha_pos + 7..)?;
+    let hex: String = tail.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+    if hex.len() != 64 {
+        return None;
+    }
+    let sha256 = hex.to_ascii_lowercase();
+
+    let date = row.find("datetime=\"").and_then(|dp| {
+        let d = row.get(dp + 10..dp + 20)?;
+        let b = d.as_bytes();
+        (b.len() == 10
+            && b[4] == b'-'
+            && b[7] == b'-'
+            && b.iter().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit()))
+        .then(|| d.to_string())
+    });
+    Some((sha256, date))
+}
+
+/// Resolve an asset's SHA-256 (and optional `YYYY-MM-DD` date) straight from GitHub's
+/// `releases/expanded_assets/<tag>` fragment so update checks never depend on the
+/// release-assets CDN being reachable.
+pub(crate) async fn fetch_github_asset_digest(
+    client: &Client,
+    repo_base: &str,
+    tag: &str,
+    asset: &str,
+) -> Option<(String, Option<String>)> {
+    let url = format!("{}/releases/expanded_assets/{tag}", repo_base.trim_end_matches('/'));
+    let (html, _) = fetch_text_with_modified(client, &url).await.ok()?;
+    parse_expanded_assets_digest(&html, asset)
+}
+
 pub(crate) async fn fetch_text_with_modified(client: &Client, url: &str) -> Result<(String, Option<String>), String> {
     let resp = request_with_retry(|| tokio::time::timeout(Duration::from_secs(15), client.get(url).send())).await?;
     let resp = resp.error_for_status().map_err(|e| friendly_request_error(&e))?;
@@ -450,10 +491,15 @@ async fn check_tool_with_sources(client: &Client, dir: &Path, tool: Tool, src: &
             if installed && installed_version.as_deref().is_some_and(|v| normalize_version(v) == normalize_version(&tag)) {
                 (tag, url, stored_sha, ArchiveKind::RawExecutable, true)
             } else {
-                let sums_url = format!("{}/releases/download/{tag}/SHA2-256SUMS", src.ytdlp_repo);
-                let (sums, _) = fetch_text_with_modified(client, &sums_url).await?;
-                let sha256 = parse_sha256_sums(&sums, asset)
-                    .ok_or_else(|| format!("SHA2-256SUMS has no entry for {asset}"))?;
+                let sha256 = match fetch_github_asset_digest(client, &src.ytdlp_repo, &tag, asset).await {
+                    Some((digest, _)) => digest,
+                    None => {
+                        let sums_url = format!("{}/releases/download/{tag}/SHA2-256SUMS", src.ytdlp_repo);
+                        let (sums, _) = fetch_text_with_modified(client, &sums_url).await?;
+                        parse_sha256_sums(&sums, asset)
+                            .ok_or_else(|| format!("SHA2-256SUMS has no entry for {asset}"))?
+                    }
+                };
                 (tag, url, sha256, ArchiveKind::RawExecutable, false)
             }
         }
@@ -497,25 +543,30 @@ async fn check_tool_with_sources(client: &Client, dir: &Path, tool: Tool, src: &
             let (asset, archive) = ffmpeg_asset();
             let sums_url = format!("{}/releases/latest/download/checksums.sha256", src.ffmpeg_builds_repo);
             let url = format!("{}/releases/latest/download/{asset}", src.ffmpeg_builds_repo);
-            let head_modified = if installed && installed_version.is_some() {
-                head_with_retry(client, &sums_url, 12)
-                    .await
-                    .ok()
-                    .filter(|r| r.status().is_success())
-                    .and_then(|r| r.headers().get("last-modified")?.to_str().ok().and_then(parse_http_date_ymd))
-            } else {
-                None
-            };
-            if let (Some(cur), Some(m)) = (&installed_version, &head_modified)
-                && cur == m
-            {
-                (cur.clone(), url, stored_sha, archive, true)
-            } else {
-                let (sums, modified) = fetch_text_with_modified(client, &sums_url).await?;
-                let sha256 = parse_sha256_sums(&sums, asset)
-                    .ok_or_else(|| format!("checksums.sha256 has no entry for {asset}"))?;
-                let ver = modified.unwrap_or_else(|| sha256[..8].to_string());
+            if let Some((sha256, date)) = fetch_github_asset_digest(client, &src.ffmpeg_builds_repo, "latest", asset).await {
+                let ver = date.unwrap_or_else(|| sha256[..8].to_string());
                 (ver, url, sha256, archive, false)
+            } else {
+                let head_modified = if installed && installed_version.is_some() {
+                    head_with_retry(client, &sums_url, 12)
+                        .await
+                        .ok()
+                        .filter(|r| r.status().is_success())
+                        .and_then(|r| r.headers().get("last-modified")?.to_str().ok().and_then(parse_http_date_ymd))
+                } else {
+                    None
+                };
+                if let (Some(cur), Some(m)) = (&installed_version, &head_modified)
+                    && cur == m
+                {
+                    (cur.clone(), url, stored_sha, archive, true)
+                } else {
+                    let (sums, modified) = fetch_text_with_modified(client, &sums_url).await?;
+                    let sha256 = parse_sha256_sums(&sums, asset)
+                        .ok_or_else(|| format!("checksums.sha256 has no entry for {asset}"))?;
+                    let ver = modified.unwrap_or_else(|| sha256[..8].to_string());
+                    (ver, url, sha256, archive, false)
+                }
             }
         }
         Tool::Deno => {
@@ -526,9 +577,14 @@ async fn check_tool_with_sources(client: &Client, dir: &Path, tool: Tool, src: &
             if installed && installed_version.as_deref().is_some_and(|v| normalize_version(v) == ver) {
                 (ver, url, stored_sha, ArchiveKind::Zip, true)
             } else {
-                let sum_url = format!("{}/releases/download/{tag}/{asset}.sha256sum", src.deno_repo);
-                let (sum_txt, _) = fetch_text_with_modified(client, &sum_url).await?;
-                let sha256 = parse_single_sha256(&sum_txt).ok_or_else(|| format!("Invalid checksum for {asset}"))?;
+                let sha256 = match fetch_github_asset_digest(client, &src.deno_repo, &tag, asset).await {
+                    Some((digest, _)) => digest,
+                    None => {
+                        let sum_url = format!("{}/releases/download/{tag}/{asset}.sha256sum", src.deno_repo);
+                        let (sum_txt, _) = fetch_text_with_modified(client, &sum_url).await?;
+                        parse_single_sha256(&sum_txt).ok_or_else(|| format!("Invalid checksum for {asset}"))?
+                    }
+                };
                 (ver, url, sha256, ArchiveKind::Zip, false)
             }
         }
@@ -1207,6 +1263,62 @@ mod tests {
         assert!(!err.contains("error sending request for url"), "raw reqwest error leaked: {err}");
         assert!(!err.contains(&format!("http://{addr}")), "internal URL leaked: {err}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn expanded_assets_resolves_digests_without_checksum_asset_downloads() {
+        let dir = temp_dir("expanded-assets");
+        let client = engine::client().unwrap();
+
+        let yt_asset = ytdlp_asset_name();
+        let (ff_asset, _) = ffmpeg_asset();
+        let yt_sha = "1".repeat(64);
+        let ff_sha = "2".repeat(64);
+        let ff_other_sha = "3".repeat(64);
+
+        // Include a decoy suffix row first (`/{ff_asset}.sha256`) to verify exact asset matching.
+        let ff_html = format!(
+            r#"<ul>
+                <li class="Box-row"><a href="/ff/releases/download/latest/{ff_asset}.sha256">{ff_asset}.sha256</a><span>sha256:{ff_other_sha}</span><relative-time datetime="2026-12-01T00:00:00Z"></relative-time></li>
+                <li class="Box-row"><a href="/ff/releases/download/latest/{ff_asset}">{ff_asset}</a><span>sha256:{ff_sha}</span><relative-time datetime="2026-12-06T22:08:23Z"></relative-time></li>
+            </ul>"#
+        );
+        let yt_html = format!(
+            r#"<ul>
+                <li class="Box-row"><a href="/yt/releases/download/2026.12.06/{yt_asset}">{yt_asset}</a><span>sha256:{yt_sha}</span></li>
+            </ul>"#
+        );
+        assert_eq!(parse_expanded_assets_digest(&ff_html, ff_asset), Some((ff_sha.clone(), Some("2026-12-06".into()))));
+        assert_eq!(parse_expanded_assets_digest(&yt_html, yt_asset), Some((yt_sha.clone(), None)));
+
+        let (base, srv) = serve_mock(vec![
+            ("/yt/releases/latest".into(), 302, vec![("Location".into(), "/yt/releases/tag/2026.12.06".into())], vec![]),
+            ("/yt/releases/expanded_assets/2026.12.06".into(), 200, vec![], yt_html.into_bytes()),
+            ("/ff/releases/expanded_assets/latest".into(), 200, vec![], ff_html.into_bytes()),
+        ])
+        .await;
+
+        let src = Sources {
+            ytdlp_repo: format!("{base}/yt"),
+            ffmpeg_builds_repo: format!("{base}/ff"),
+            ffmpeg_macos_redirect: String::new(),
+            deno_repo: format!("{base}/deno"),
+        };
+
+        // Neither SHA2-256SUMS nor checksums.sha256 is served (404), yet both succeed from expanded_assets.
+        let yt = check_tool_with_sources(&client, &dir, Tool::YtDlp, &src).await.unwrap();
+        assert!(yt.is_newer);
+        assert_eq!(yt.sha256, yt_sha);
+
+        if !cfg!(target_os = "macos") {
+            let ff = check_tool_with_sources(&client, &dir, Tool::Ffmpeg, &src).await.unwrap();
+            assert!(ff.is_newer);
+            assert_eq!(ff.sha256, ff_sha);
+            assert_eq!(ff.latest_version, "2026-12-06");
+        }
+
+        srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
