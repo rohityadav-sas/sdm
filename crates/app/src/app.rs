@@ -1363,7 +1363,12 @@ impl Ctl {
     fn open_folder(&self, id: i32) {
         let Some(it) = self.idx(id).map(|i| &self.items[i]) else { return };
         let dir = it.path.as_ref().and_then(|p| p.parent()).unwrap_or(&it.dir);
-        if dir.exists() { sys::open(dir) } else { self.toast("That folder doesn't exist yet") }
+        if dir.exists() {
+            self.toast("Opening folder…");
+            sys::open(dir);
+        } else {
+            self.toast("That folder doesn't exist yet");
+        }
     }
 
     fn open_file(&self, id: i32) {
@@ -1413,6 +1418,7 @@ impl Ctl {
         if let Some(ui) = self.ui.upgrade() {
             let dir = PathBuf::from(ui.get_download_folder().as_str());
             let _ = std::fs::create_dir_all(&dir);
+            self.toast("Opening folder…");
             sys::open(&dir);
         }
     }
@@ -1722,7 +1728,7 @@ impl Ctl {
                 self.toast("SDM is up to date");
             }
             Err(e) => {
-                self.set_update(UpdateState::Failed, &format!("Check failed: {e}"));
+                self.set_update(UpdateState::Failed, &e);
                 self.toast(&format!("Update check failed: {e}"));
             }
         }
@@ -1909,7 +1915,7 @@ impl Ctl {
             }
             Err(e) => {
                 self.tools[idx].state = ToolState::Failed;
-                self.tools[idx].status = format!("Check failed: {e}");
+                self.tools[idx].status = e.clone();
                 self.toast(&format!("{} check failed: {e}", tool.display_name()));
             }
         }
@@ -1978,7 +1984,7 @@ impl Ctl {
             }
             Err(e) => {
                 self.tools[idx].state = ToolState::Failed;
-                self.tools[idx].status = format!("Setup failed: {e}");
+                self.tools[idx].status = e.clone();
                 self.tools[idx].progress_val = 0.0;
                 self.toast(&format!("{} setup failed: {e}", tool.display_name()));
             }

@@ -7,7 +7,7 @@
 
 use crate::store;
 use crate::update::{self, UpdateProgress};
-use engine::{CancellationToken, Client, Outcome, Target};
+use engine::{CancellationToken, Client, HttpError, HttpResponse, Outcome, Target};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -237,27 +237,105 @@ fn deno_asset_name() -> &'static str {
     }
 }
 
+pub(crate) fn friendly_request_error(e: &HttpError) -> String {
+    if e.is_timeout() {
+        "Connection timed out".into()
+    } else if e.is_connect() {
+        "Could not connect — check your internet".into()
+    } else if let Some(s) = e.status() {
+        match s.as_u16() {
+            403 | 429 => "Rate limited — try again later".into(),
+            404 => "Release not found".into(),
+            500..=599 => format!("Server unavailable (HTTP {})", s.as_u16()),
+            c => format!("Server returned HTTP {c}"),
+        }
+    } else {
+        "Network error — check your connection".into()
+    }
+}
+
+fn no_redirect_http_client(fallback: &Client) -> &Client {
+    static NO_REDIR: OnceLock<Option<Client>> = OnceLock::new();
+    NO_REDIR.get_or_init(|| engine::no_redirect_client().ok()).as_ref().unwrap_or(fallback)
+}
+
+async fn request_with_retry<F, Fut>(op: F) -> Result<HttpResponse, String>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<Result<HttpResponse, HttpError>, tokio::time::error::Elapsed>>,
+{
+    const BACKOFFS_MS: [u64; 3] = [0, 250, 750];
+    let mut last_err = String::new();
+    for (attempt, delay) in BACKOFFS_MS.iter().enumerate() {
+        if *delay > 0 {
+            tokio::time::sleep(Duration::from_millis(*delay)).await;
+        }
+        match op().await {
+            Ok(Ok(resp)) => {
+                if resp.status().is_server_error() && attempt + 1 < BACKOFFS_MS.len() {
+                    last_err = format!("Server unavailable (HTTP {})", resp.status().as_u16());
+                    continue;
+                }
+                return Ok(resp);
+            }
+            Ok(Err(e)) => {
+                let retryable = e.is_timeout() || e.is_connect() || e.is_request();
+                last_err = friendly_request_error(&e);
+                if !retryable || attempt + 1 == BACKOFFS_MS.len() {
+                    return Err(last_err);
+                }
+            }
+            Err(_) => {
+                last_err = "Connection timed out".into();
+                if attempt + 1 == BACKOFFS_MS.len() {
+                    return Err(last_err);
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+pub(crate) async fn head_with_retry(client: &Client, url: &str, timeout_secs: u64) -> Result<HttpResponse, String> {
+    request_with_retry(|| tokio::time::timeout(Duration::from_secs(timeout_secs), client.head(url).send())).await
+}
+
 pub(crate) async fn resolve_github_latest_tag(client: &Client, repo_base: &str) -> Result<String, String> {
     let latest_url = format!("{repo_base}/releases/latest");
-    let resp = match tokio::time::timeout(Duration::from_secs(15), client.head(&latest_url).send()).await {
-        Ok(Ok(r)) if r.status().is_success() => r,
-        Ok(Ok(r)) if r.status() == engine::StatusCode::NOT_FOUND => {
+    let nr = no_redirect_http_client(client);
+    let mut resp = head_with_retry(nr, &latest_url, 12).await?;
+    if resp.status() == engine::StatusCode::METHOD_NOT_ALLOWED || resp.status() == engine::StatusCode::FORBIDDEN {
+        resp = request_with_retry(|| {
+            tokio::time::timeout(Duration::from_secs(12), nr.get(&latest_url).header("range", "bytes=0-0").send())
+        })
+        .await?;
+    }
+    if resp.status() == engine::StatusCode::NOT_FOUND {
+        return Err("No published releases yet".into());
+    }
+    if resp.status().is_redirection() {
+        let loc = resp
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().trim_end_matches('/'))
+            .ok_or_else(|| "No published releases yet".to_string())?;
+        if !loc.contains("/releases/tag/") {
             return Err("No published releases yet".into());
         }
-        _ => {
-            let r = tokio::time::timeout(
-                Duration::from_secs(15),
-                client.get(&latest_url).header("range", "bytes=0-0").send(),
-            )
-            .await
-            .map_err(|_| "Timed out resolving latest release".to_string())?
-            .map_err(|e| format!("Could not reach GitHub: {e}"))?;
-            if r.status() == engine::StatusCode::NOT_FOUND {
-                return Err("No published releases yet".into());
-            }
-            r.error_for_status().map_err(|e| format!("Failed checking latest release: {e}"))?
-        }
-    };
+        return loc
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty() && *s != "latest")
+            .map(str::to_string)
+            .ok_or_else(|| format!("Unexpected release redirect: {loc}"));
+    }
+    if !resp.status().is_success() {
+        return Err(match resp.error_for_status() {
+            Ok(_) => "Unexpected release check response".into(),
+            Err(e) => friendly_request_error(&e),
+        });
+    }
     let final_url = resp.url().as_str().trim_end_matches('/');
     if !final_url.contains("/releases/tag/") {
         return Err("No published releases yet".into());
@@ -267,7 +345,7 @@ pub(crate) async fn resolve_github_latest_tag(client: &Client, repo_base: &str) 
         .next()
         .filter(|s| !s.is_empty() && *s != "latest")
         .map(str::to_string)
-        .ok_or_else(|| format!("Unexpected release redirect URL: {final_url}"))
+        .ok_or_else(|| "Unexpected release redirect URL".into())
 }
 
 pub(crate) fn parse_sha256_sums(body: &str, asset: &str) -> Option<String> {
@@ -314,22 +392,18 @@ fn parse_http_date_ymd(hdr: &str) -> Option<String> {
     Some(format!("{year:04}-{month:02}-{day:02}"))
 }
 
-async fn fetch_text_with_modified(client: &Client, url: &str) -> Result<(String, Option<String>), String> {
-    let resp = tokio::time::timeout(Duration::from_secs(20), client.get(url).send())
-        .await
-        .map_err(|_| format!("Timed out fetching {url}"))?
-        .map_err(|e| format!("Request failed: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("Server returned error: {e}"))?;
+pub(crate) async fn fetch_text_with_modified(client: &Client, url: &str) -> Result<(String, Option<String>), String> {
+    let resp = request_with_retry(|| tokio::time::timeout(Duration::from_secs(15), client.get(url).send())).await?;
+    let resp = resp.error_for_status().map_err(|e| friendly_request_error(&e))?;
     let modified = resp
         .headers()
         .get("last-modified")
         .and_then(|v| v.to_str().ok())
         .and_then(parse_http_date_ymd);
-    let text = tokio::time::timeout(Duration::from_secs(20), resp.text())
+    let text = tokio::time::timeout(Duration::from_secs(15), resp.text())
         .await
-        .map_err(|_| "Timed out reading checksum file".to_string())?
-        .map_err(|e| format!("Failed reading response: {e}"))?;
+        .map_err(|_| "Connection timed out".to_string())?
+        .map_err(|e| friendly_request_error(&e))?;
     Ok((text, modified))
 }
 
@@ -366,28 +440,44 @@ async fn check_tool_with_sources(client: &Client, dir: &Path, tool: Tool, src: &
     let meta = if installed { read_manifest_in(dir).remove(tool.id()) } else { None };
     let installed_version = meta.as_ref().map(|m| m.version.clone()).filter(|v| !v.is_empty());
 
-    let (latest_version, url, sha256, archive) = match tool {
+    let stored_sha = meta.as_ref().map(|m| m.sha256.clone()).unwrap_or_default();
+
+    let (latest_version, url, sha256, archive, fast_up_to_date) = match tool {
         Tool::YtDlp => {
             let tag = resolve_github_latest_tag(client, &src.ytdlp_repo).await?;
             let asset = ytdlp_asset_name();
-            let sums_url = format!("{}/releases/download/{tag}/SHA2-256SUMS", src.ytdlp_repo);
-            let (sums, _) = fetch_text_with_modified(client, &sums_url).await?;
-            let sha256 = parse_sha256_sums(&sums, asset)
-                .ok_or_else(|| format!("SHA2-256SUMS has no entry for {asset}"))?;
             let url = format!("{}/releases/download/{tag}/{asset}", src.ytdlp_repo);
-            (tag, url, sha256, ArchiveKind::RawExecutable)
+            if installed && installed_version.as_deref().is_some_and(|v| normalize_version(v) == normalize_version(&tag)) {
+                (tag, url, stored_sha, ArchiveKind::RawExecutable, true)
+            } else {
+                let sums_url = format!("{}/releases/download/{tag}/SHA2-256SUMS", src.ytdlp_repo);
+                let (sums, _) = fetch_text_with_modified(client, &sums_url).await?;
+                let sha256 = parse_sha256_sums(&sums, asset)
+                    .ok_or_else(|| format!("SHA2-256SUMS has no entry for {asset}"))?;
+                (tag, url, sha256, ArchiveKind::RawExecutable, false)
+            }
         }
         Tool::Ffmpeg if cfg!(target_os = "macos") => {
-            let resp = tokio::time::timeout(
-                Duration::from_secs(20),
-                client.get(&src.ffmpeg_macos_redirect).header("range", "bytes=0-0").send(),
-            )
-            .await
-            .map_err(|_| "Timed out resolving macOS ffmpeg build".to_string())?
-            .map_err(|e| format!("Failed resolving macOS ffmpeg: {e}"))?
-            .error_for_status()
-            .map_err(|e| format!("macOS ffmpeg lookup error: {e}"))?;
-            let final_url = resp.url().as_str().to_string();
+            let nr = no_redirect_http_client(client);
+            let mut resp = head_with_retry(nr, &src.ffmpeg_macos_redirect, 15).await?;
+            if resp.status() == engine::StatusCode::METHOD_NOT_ALLOWED || resp.status() == engine::StatusCode::FORBIDDEN {
+                resp = request_with_retry(|| {
+                    tokio::time::timeout(
+                        Duration::from_secs(15),
+                        nr.get(&src.ffmpeg_macos_redirect).header("range", "bytes=0-0").send(),
+                    )
+                })
+                .await?;
+            }
+            let final_url = if resp.status().is_redirection() {
+                resp.headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.trim().to_string())
+                    .ok_or_else(|| "Could not resolve macOS ffmpeg build".to_string())?
+            } else {
+                resp.error_for_status().map_err(|e| friendly_request_error(&e))?.url().as_str().to_string()
+            };
             let ver = final_url
                 .rsplit('/')
                 .nth(1)
@@ -395,33 +485,58 @@ async fn check_tool_with_sources(client: &Client, dir: &Path, tool: Tool, src: &
                 .filter(|v| !v.is_empty())
                 .unwrap_or("latest")
                 .to_string();
-            let (sum_txt, _) = fetch_text_with_modified(client, &format!("{final_url}.sha256")).await?;
-            let sha256 = parse_single_sha256(&sum_txt).ok_or_else(|| "Invalid macOS ffmpeg checksum".to_string())?;
-            (ver, final_url, sha256, ArchiveKind::Zip)
+            if installed && installed_version.as_deref().is_some_and(|v| normalize_version(v) == normalize_version(&ver)) {
+                (ver, final_url, stored_sha, ArchiveKind::Zip, true)
+            } else {
+                let (sum_txt, _) = fetch_text_with_modified(client, &format!("{final_url}.sha256")).await?;
+                let sha256 = parse_single_sha256(&sum_txt).ok_or_else(|| "Invalid macOS ffmpeg checksum".to_string())?;
+                (ver, final_url, sha256, ArchiveKind::Zip, false)
+            }
         }
         Tool::Ffmpeg => {
             let (asset, archive) = ffmpeg_asset();
             let sums_url = format!("{}/releases/latest/download/checksums.sha256", src.ffmpeg_builds_repo);
-            let (sums, modified) = fetch_text_with_modified(client, &sums_url).await?;
-            let sha256 = parse_sha256_sums(&sums, asset)
-                .ok_or_else(|| format!("checksums.sha256 has no entry for {asset}"))?;
-            let ver = modified.unwrap_or_else(|| sha256[..8].to_string());
             let url = format!("{}/releases/latest/download/{asset}", src.ffmpeg_builds_repo);
-            (ver, url, sha256, archive)
+            let head_modified = if installed && installed_version.is_some() {
+                head_with_retry(client, &sums_url, 12)
+                    .await
+                    .ok()
+                    .filter(|r| r.status().is_success())
+                    .and_then(|r| r.headers().get("last-modified")?.to_str().ok().and_then(parse_http_date_ymd))
+            } else {
+                None
+            };
+            if let (Some(cur), Some(m)) = (&installed_version, &head_modified)
+                && cur == m
+            {
+                (cur.clone(), url, stored_sha, archive, true)
+            } else {
+                let (sums, modified) = fetch_text_with_modified(client, &sums_url).await?;
+                let sha256 = parse_sha256_sums(&sums, asset)
+                    .ok_or_else(|| format!("checksums.sha256 has no entry for {asset}"))?;
+                let ver = modified.unwrap_or_else(|| sha256[..8].to_string());
+                (ver, url, sha256, archive, false)
+            }
         }
         Tool::Deno => {
             let tag = resolve_github_latest_tag(client, &src.deno_repo).await?;
             let ver = normalize_version(&tag).to_string();
             let asset = deno_asset_name();
-            let sum_url = format!("{}/releases/download/{tag}/{asset}.sha256sum", src.deno_repo);
-            let (sum_txt, _) = fetch_text_with_modified(client, &sum_url).await?;
-            let sha256 = parse_single_sha256(&sum_txt).ok_or_else(|| format!("Invalid checksum for {asset}"))?;
             let url = format!("{}/releases/download/{tag}/{asset}", src.deno_repo);
-            (ver, url, sha256, ArchiveKind::Zip)
+            if installed && installed_version.as_deref().is_some_and(|v| normalize_version(v) == ver) {
+                (ver, url, stored_sha, ArchiveKind::Zip, true)
+            } else {
+                let sum_url = format!("{}/releases/download/{tag}/{asset}.sha256sum", src.deno_repo);
+                let (sum_txt, _) = fetch_text_with_modified(client, &sum_url).await?;
+                let sha256 = parse_single_sha256(&sum_txt).ok_or_else(|| format!("Invalid checksum for {asset}"))?;
+                (ver, url, sha256, ArchiveKind::Zip, false)
+            }
         }
     };
 
-    let is_newer = if !installed {
+    let is_newer = if fast_up_to_date {
+        false
+    } else if !installed {
         true
     } else if let Some(m) = &meta {
         !m.sha256.eq_ignore_ascii_case(&sha256)
@@ -597,7 +712,10 @@ pub async fn install_or_update_in(
     )
     .await
     .map_err(|_| format!("Timed out downloading {}", info.tool.display_name()))?
-    .map_err(|e| format!("Failed downloading {}: {e}", info.tool.display_name()))?;
+    .map_err(|e| match e {
+        engine::Error::Network(ref req) => friendly_request_error(req),
+        other => format!("Download failed: {other}"),
+    })?;
 
     let downloaded = match outcome {
         Outcome::Done(p) => p,
@@ -956,6 +1074,139 @@ mod tests {
         assert_eq!(std::fs::read(&yt_path).unwrap(), raw_bin);
 
         srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn up_to_date_checks_skip_checksum_downloads_and_retry_transient_errors() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = temp_dir("fast-check");
+        let client = engine::client().unwrap();
+        let cancel = CancellationToken::new();
+
+        let raw_bin = b"#!/bin/sh\necho yt-dlp\n".to_vec();
+        let raw_sha = sha256_bytes(&raw_bin);
+        let yt_asset = ytdlp_asset_name();
+        let deno_asset = deno_asset_name();
+        let (ff_asset, ff_archive) = ffmpeg_asset();
+        let deno_zip = make_zip(&[(Tool::Deno.exe_name(), b"deno-bin")]);
+        let deno_sha = sha256_bytes(&deno_zip);
+        let ff_payload = match ff_archive {
+            ArchiveKind::Zip => make_zip(&[(Tool::Ffmpeg.exe_name(), b"ff-bin")]),
+            ArchiveKind::TarXz => make_tar_xz(&[(Tool::Ffmpeg.exe_name(), b"ff-bin")]),
+            ArchiveKind::RawExecutable => b"ff-bin".to_vec(),
+        };
+        let ff_sha = sha256_bytes(&ff_payload);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let checksum_gets = Arc::new(AtomicUsize::new(0));
+        let tag_hits = Arc::new(AtomicUsize::new(0));
+        let (cg_srv, th_srv) = (checksum_gets.clone(), tag_hits.clone());
+        let yt_sums = format!("{raw_sha}  {yt_asset}\n");
+        let ff_sums = format!("{ff_sha}  {ff_asset}\n");
+        let deno_sum = format!("{deno_sha}  {deno_asset}\n");
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let (cg, th) = (cg_srv.clone(), th_srv.clone());
+                let (yt_sums, ff_sums, deno_sum) = (yt_sums.clone(), ff_sums.clone(), deno_sum.clone());
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = sock.read(&mut buf).await else { return };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut line = req.lines().next().unwrap_or("").split_whitespace();
+                    let method = line.next().unwrap_or("GET");
+                    let path = line.next().unwrap_or("/");
+                    match path {
+                        "/yt/releases/latest" => {
+                            if th.fetch_add(1, Ordering::SeqCst) == 0 {
+                                let _ = sock.write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                            } else {
+                                let _ = sock.write_all(b"HTTP/1.1 302 Found\r\nLocation: /yt/releases/tag/2026.12.06\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                            }
+                        }
+                        "/deno/releases/latest" => {
+                            let _ = sock.write_all(b"HTTP/1.1 302 Found\r\nLocation: /deno/releases/tag/v2.9.9\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                        }
+                        "/yt/releases/download/2026.12.06/SHA2-256SUMS" => {
+                            if method != "HEAD" {
+                                cg.fetch_add(1, Ordering::SeqCst);
+                            }
+                            let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", yt_sums.len()).as_bytes()).await;
+                            if method != "HEAD" {
+                                let _ = sock.write_all(yt_sums.as_bytes()).await;
+                            }
+                        }
+                        p if p == format!("/deno/releases/download/v2.9.9/{deno_asset}.sha256sum") => {
+                            if method != "HEAD" {
+                                cg.fetch_add(1, Ordering::SeqCst);
+                            }
+                            let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", deno_sum.len()).as_bytes()).await;
+                            if method != "HEAD" {
+                                let _ = sock.write_all(deno_sum.as_bytes()).await;
+                            }
+                        }
+                        "/ff/releases/latest/download/checksums.sha256" => {
+                            if method != "HEAD" {
+                                cg.fetch_add(1, Ordering::SeqCst);
+                            }
+                            let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\nLast-Modified: Sun, 06 Dec 2026 10:00:00 GMT\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", ff_sums.len()).as_bytes()).await;
+                            if method != "HEAD" {
+                                let _ = sock.write_all(ff_sums.as_bytes()).await;
+                            }
+                        }
+                        _ => {
+                            let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let src = Sources {
+            ytdlp_repo: format!("http://{addr}/yt"),
+            ffmpeg_builds_repo: format!("http://{addr}/ff"),
+            ffmpeg_macos_redirect: String::new(),
+            deno_repo: format!("http://{addr}/deno"),
+        };
+
+        // Pre-seed installed binaries + matching metadata at latest versions.
+        std::fs::write(dir.join(Tool::YtDlp.exe_name()), &raw_bin).unwrap();
+        std::fs::write(dir.join(Tool::Deno.exe_name()), b"deno-bin").unwrap();
+        std::fs::write(dir.join(Tool::Ffmpeg.exe_name()), b"ff-bin").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for t in Tool::ALL {
+                let mut p = std::fs::metadata(dir.join(t.exe_name())).unwrap().permissions();
+                p.set_mode(0o755);
+                std::fs::set_permissions(dir.join(t.exe_name()), p).unwrap();
+            }
+        }
+        write_meta_in(&dir, Tool::YtDlp, ToolMeta { version: "2026.12.06".into(), sha256: raw_sha.clone() }).unwrap();
+        write_meta_in(&dir, Tool::Deno, ToolMeta { version: "2.9.9".into(), sha256: deno_sha.clone() }).unwrap();
+        write_meta_in(&dir, Tool::Ffmpeg, ToolMeta { version: "2026-12-06".into(), sha256: ff_sha.clone() }).unwrap();
+
+        // yt-dlp first request returns 503 and retries automatically; all 3 rechecks skip checksum GETs.
+        let yt = check_tool_with_sources(&client, &dir, Tool::YtDlp, &src).await.unwrap();
+        assert!(!yt.is_newer);
+        let deno = check_tool_with_sources(&client, &dir, Tool::Deno, &src).await.unwrap();
+        assert!(!deno.is_newer);
+        if !cfg!(target_os = "macos") {
+            let ff = check_tool_with_sources(&client, &dir, Tool::Ffmpeg, &src).await.unwrap();
+            assert!(!ff.is_newer);
+        }
+        assert_eq!(checksum_gets.load(Ordering::SeqCst), 0, "up-to-date checks must not GET checksum bodies");
+
+        // Closed port produces clean human error without raw reqwest URL debug text.
+        srv.abort();
+        drop(cancel);
+        let err = check_tool_with_sources(&client, &dir, Tool::YtDlp, &src).await.unwrap_err();
+        assert!(!err.contains("error sending request for url"), "raw reqwest error leaked: {err}");
+        assert!(!err.contains(&format!("http://{addr}")), "internal URL leaked: {err}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

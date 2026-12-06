@@ -16,7 +16,7 @@ pub use error::Error;
 pub use limiter::RateLimiter;
 pub use probe::{name_from_url, sanitize};
 pub use reqwest::header::HeaderMap;
-pub use reqwest::{Client, StatusCode, Url};
+pub use reqwest::{Client, Error as HttpError, Response as HttpResponse, StatusCode, Url};
 pub use state::{discard, saved_progress};
 pub use tokio_util::sync::CancellationToken;
 
@@ -38,6 +38,17 @@ pub fn client() -> reqwest::Result<Client> {
         .read_timeout(Duration::from_secs(15))
         .tcp_keepalive(Duration::from_secs(10))
         .pool_max_idle_per_host(32)
+        .build()
+}
+
+/// Client that stops on the first HTTP redirect so GitHub `/releases/latest` checks resolve in 1 RTT.
+pub fn no_redirect_client() -> reqwest::Result<Client> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(format!("Mozilla/5.0 (compatible; SDM/{}; {})", env!("CARGO_PKG_VERSION"), std::env::consts::OS))
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(15))
         .build()
 }
 

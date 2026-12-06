@@ -110,11 +110,12 @@ export component AddDialog inherits Rectangle {
 export component Toast inherits Rectangle {
     in-out property <string> message;
     in-out property <bool> shown: false;
+    in property <length> max-w: 560px;
 
     property <float> p: root.shown ? 1.0 : 0.0;
     animate p { duration: 220ms; easing: ease-out; }
     visible: root.p > 0.001;
-    width: msg.preferred-width + 40px;
+    width: min(msg.preferred-width + 40px, root.max-w);
     height: 44px;
 
     Rectangle {
@@ -125,7 +126,17 @@ export component Toast inherits Rectangle {
         drop-shadow-blur: 14px;
         drop-shadow-color: #00000066;
         drop-shadow-offset-y: 4px;
-        msg := Text { width: parent.width; height: parent.height; text: root.message; color: #ffffff; font-size: 14px; horizontal-alignment: center; vertical-alignment: center; }
+        msg := Text {
+            x: 20px;
+            width: parent.width - 40px;
+            height: parent.height;
+            text: root.message;
+            color: #ffffff;
+            font-size: 14px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
     }
 
     Timer {

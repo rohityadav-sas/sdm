@@ -181,6 +181,7 @@ export component MainWindow inherits Window {
 
     property <[string]> titles: ["All Downloads", "Active", "Completed", "Paused", "Preferences", "Browser Extension"];
     property <[string]> empty-titles: ["No Downloads", "Nothing Active", "Nothing Completed", "Nothing Paused"];
+    property <bool> any-update-available: root.update-state == UpdateState.available || root.update-state == UpdateState.updated || root.tools-any-available;
 
     public function show-toast(msg: string) {
         toast.message = msg;
@@ -321,6 +322,16 @@ export component MainWindow inherits Window {
                             drag => { root.begin-drag(); }
                             toggle-max => { root.toggle-maximize(); }
                             close => { root.close-window(); }
+                            if root.any-update-available : VerticalLayout {
+                                alignment: center;
+                                IconButton {
+                                    icon: @image-url("icons/download.svg");
+                                    tint: Theme.accent;
+                                    hover-tint: Theme.accent-text;
+                                    tip: "Updates Available";
+                                    clicked => { root.page = 4; }
+                                }
+                            }
                             VerticalLayout { alignment: center; IconButton { icon: @image-url("icons/folder.svg"); tip: "Open Download Folder"; clicked => { root.open-download-folder(); } } }
                             MenuButton {
                                 icon: @image-url("icons/more.svg");
@@ -518,6 +529,7 @@ export component MainWindow inherits Window {
     toast := Toast {
         x: (root.width - self.width) / 2;
         y: root.height - 44px - 28px;
+        max-w: root.width - 48px;
     }
 
     if TipState.shown && TipState.text != "" : Rectangle {

@@ -89,14 +89,9 @@ async fn check_from(client: &engine::Client, repo_base: &str, current: &str) -> 
         let name = asset_name().context("No builds for this platform")?;
         let base = repo_base.trim_end_matches('/');
         let sums_url = format!("{base}/releases/download/{tag}/SHA256SUMS");
-        let resp = tokio::time::timeout(Duration::from_secs(20), client.get(&sums_url).send())
+        let (sums, _) = crate::tools::fetch_text_with_modified(client, &sums_url)
             .await
-            .context("Could not reach GitHub")?
-            .context("Could not reach GitHub")?;
-        if resp.status() == engine::StatusCode::NOT_FOUND {
-            anyhow::bail!("The release has no SHA256SUMS");
-        }
-        let sums = resp.error_for_status()?.text().await?;
+            .map_err(|e| anyhow::anyhow!(e))?;
         sha256 = crate::tools::parse_sha256_sums(&sums, &name)
             .with_context(|| format!("SHA256SUMS has no entry for {name}"))?;
         url = format!("{base}/releases/download/{tag}/{name}");
@@ -338,13 +333,13 @@ fn verify_and_swap(file: &Path, sha256: &str, progress: Option<&UpdateProgress>)
     self_replace::self_replace(file).context("Could not replace the executable")
 }
 
-/// Has a day passed since the last background check?
+/// Have 6 hours passed since the last background check?
 pub fn should_check_background(data_dir: &Path) -> bool {
     std::fs::metadata(data_dir.join(".last_update_check"))
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.elapsed().ok())
-        .is_none_or(|e| e >= Duration::from_secs(24 * 3600))
+        .is_none_or(|e| e >= Duration::from_secs(6 * 3600))
 }
 
 pub fn touch_update_check(data_dir: &Path) {
