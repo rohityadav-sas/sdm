@@ -111,11 +111,7 @@ pub mod phase {
                 return None;
             }
             let secs = g.2.elapsed().as_secs();
-            let base = if secs >= 2 { format!("{msg} ({secs}s)…") } else { format!("{msg}…") };
-            Some(match g.1 {
-                Some(t) => format!("{base} · [{t}]"),
-                None => base,
-            })
+            Some(if secs >= 2 { format!("{msg} ({secs}s)…") } else { format!("{msg}…") })
         }
     }
 
@@ -341,15 +337,15 @@ async fn ensure_tools(
     };
 
     if need_yt {
-        set_step(Some(phase), "SDM", "Installing yt-dlp");
+        set_step(Some(phase), "SDM", "Setting up video tools");
         install_one(Tool::YtDlp, true).await?;
     }
     if need_deno {
-        set_step(Some(phase), "SDM", "Installing deno");
+        set_step(Some(phase), "SDM", "Setting up video tools");
         install_one(Tool::Deno, false).await?;
     }
     if need_ff {
-        set_step(Some(phase), "SDM", "Installing ffmpeg");
+        set_step(Some(phase), "SDM", "Setting up video tools");
         install_one(Tool::Ffmpeg, true).await?;
     }
 
@@ -393,6 +389,8 @@ impl FormatInfo {
     }
     fn size_hint(&self) -> Option<(u64, bool)> {
         if let Some(exact) = self.filesize {
+            Some((exact, false))
+        } else if let Some(exact) = self.url.as_deref().and_then(youtube_clen) {
             Some((exact, false))
         } else {
             self.filesize_approx.map(|est| (est, true))
@@ -480,6 +478,7 @@ pub struct VideoInspection {
     pub title: String,
     pub extractor: String,
     pub duration: String,
+    pub duration_secs: Option<f64>,
     pub artist: Option<String>,
     pub thumbnail_url: Option<String>,
     pub playlist_note: String,
@@ -603,19 +602,57 @@ fn proto_badge(formats: &[&FormatInfo]) -> String {
     }
 }
 
-fn format_size_label(formats: &[&FormatInfo]) -> String {
-    let hints: Vec<Option<(u64, bool)>> = formats.iter().map(|f| f.size_hint()).collect();
-    if hints.iter().all(Option::is_some) {
-        let sum: u64 = hints.iter().flatten().map(|(s, _)| *s).sum();
-        let approx = hints.iter().flatten().any(|(_, a)| *a);
-        return if approx { format!("~{}", crate::format::fmt_size(sum)) } else { crate::format::fmt_size(sum) };
+pub fn is_english_lang(lang: &str) -> bool {
+    let l = lang.trim().to_ascii_lowercase();
+    l == "en"
+        || l.starts_with("en-")
+        || l.starts_with("en_")
+        || l == "eng"
+        || l.starts_with("eng-")
+        || l.starts_with("eng_")
+}
+
+fn resolve_format_size(
+    f: &FormatInfo,
+    duration: Option<f64>,
+    overrides: &HashMap<String, (u64, bool)>,
+) -> Option<(u64, bool)> {
+    f.url
+        .as_deref()
+        .and_then(|u| overrides.get(u).copied())
+        .or_else(|| f.size_hint())
+        .or_else(|| {
+            let dur = duration.filter(|&d| d > 0.0)?;
+            let br = f.tbr.or(f.abr).filter(|&b| b > 0.0)?;
+            let bytes = ((br * 1000.0 / 8.0) * dur).round() as u64;
+            (bytes > 0).then_some((bytes, true))
+        })
+}
+
+fn format_size_with_overrides(
+    formats: &[&FormatInfo],
+    duration: Option<f64>,
+    overrides: &HashMap<String, (u64, bool)>,
+) -> String {
+    let mut total: u64 = 0;
+    let mut approx = false;
+    for f in formats {
+        let Some((sz, is_approx)) = resolve_format_size(f, duration, overrides) else {
+            return "Size unknown".into();
+        };
+        total = total.saturating_add(sz);
+        approx |= is_approx;
     }
-    let tbr_sum: f64 = formats.iter().filter_map(|f| f.tbr).sum();
-    if tbr_sum > 0.0 {
-        format!("~{} kbps", tbr_sum.round() as u64)
+    if approx {
+        format!("~{}", crate::format::fmt_size(total))
     } else {
-        "Size unknown".into()
+        crate::format::fmt_size(total)
     }
+}
+
+fn format_size_label(formats: &[&FormatInfo], duration: Option<f64>) -> String {
+    static EMPTY: std::sync::OnceLock<HashMap<String, (u64, bool)>> = std::sync::OnceLock::new();
+    format_size_with_overrides(formats, duration, EMPTY.get_or_init(HashMap::new))
 }
 
 fn pick_best_audio<'a>(audios: &[&'a FormatInfo], want_mp4: bool) -> Option<&'a FormatInfo> {
@@ -716,7 +753,7 @@ fn build_qualities(url: &str, extract: &Extract, raw_json: &[u8]) -> Vec<VideoQu
                 single: None,
                 raw_json: (*raw_arc).clone(),
             };
-            (format!("{v_id}+{a_id}"), format_size_label(&[v, a]), proto_badge(&[v, a]), ext, Some(Arc::new(pre)))
+            (format!("{v_id}+{a_id}"), format_size_label(&[v, a], extract.duration), proto_badge(&[v, a]), ext, Some(Arc::new(pre)))
         } else {
             let ext = v.ext.clone().unwrap_or_else(|| "mp4".into());
             detail_parts.push(ext.to_ascii_uppercase());
@@ -731,7 +768,7 @@ fn build_qualities(url: &str, extract: &Extract, raw_json: &[u8]) -> Vec<VideoQu
                 single: Some((*v).clone()),
                 raw_json: (*raw_arc).clone(),
             };
-            (v_id.to_string(), format_size_label(&[v]), proto_badge(&[v]), ext, Some(Arc::new(pre)))
+            (v_id.to_string(), format_size_label(&[v], extract.duration), proto_badge(&[v]), ext, Some(Arc::new(pre)))
         };
 
         out.push(VideoQualityEntry {
@@ -772,7 +809,7 @@ fn build_qualities(url: &str, extract: &Extract, raw_json: &[u8]) -> Vec<VideoQu
         out.push(VideoQualityEntry {
             label: format!("Audio only · {title_tag}"),
             detail: format!("{br_text}{}", ext.to_ascii_uppercase()),
-            size: format_size_label(&[a]),
+            size: format_size_label(&[a], extract.duration),
             proto: proto_badge(&[a]),
             ext: ext.to_string(),
             format_expr: a_id.to_string(),
@@ -802,7 +839,7 @@ fn build_qualities(url: &str, extract: &Extract, raw_json: &[u8]) -> Vec<VideoQu
         out.push(VideoQualityEntry {
             label: "Best available".into(),
             detail: ext.to_ascii_uppercase(),
-            size: format_size_label(&[&single_fmt]),
+            size: format_size_label(&[&single_fmt], extract.duration),
             proto: proto_badge(&[&single_fmt]),
             ext: ext.clone(),
             format_expr: Quality::Best.format_expr().into(),
@@ -844,7 +881,15 @@ fn build_subtitles(extract: &Extract) -> Vec<VideoSubtitleEntry> {
         out.push(VideoSubtitleEntry { lang: lang.clone(), name, exts, srt_url, vtt_url });
     }
     out.sort_by(|a, b| {
-        let rank = |l: &str| if l == "en" { 0 } else if l.starts_with("en-") || l.starts_with("en_") { 1 } else { 2 };
+        let rank = |l: &str| {
+            if l.eq_ignore_ascii_case("en") || l.eq_ignore_ascii_case("eng") {
+                0
+            } else if is_english_lang(l) {
+                1
+            } else {
+                2
+            }
+        };
         (rank(&a.lang), a.name.to_ascii_lowercase(), a.lang.clone()).cmp(&(rank(&b.lang), b.name.to_ascii_lowercase(), b.lang.clone()))
     });
     out
@@ -891,7 +936,7 @@ pub fn parse_inspection(url: &str, raw_json: &[u8]) -> engine::Result<VideoInspe
         .or_else(|| extract.duration.map(fmt_duration_secs))
         .unwrap_or_else(|| if is_live { "LIVE".into() } else { String::new() });
     let playlist_note = if url.contains("list=") || url.contains("/playlist") {
-        "Playlist URL — single video (--no-playlist)".into()
+        "Single video from playlist".into()
     } else {
         String::new()
     };
@@ -905,6 +950,7 @@ pub fn parse_inspection(url: &str, raw_json: &[u8]) -> engine::Result<VideoInspe
         title,
         extractor,
         duration,
+        duration_secs: extract.duration.filter(|&d| d > 0.0),
         artist,
         thumbnail_url: extract.thumbnail,
         playlist_note,
@@ -1073,6 +1119,173 @@ pub async fn inspect(
     inspect_with_phase(client, url, cookies, headers, &phase, cancel).await
 }
 
+async fn probe_hls_stream_size(
+    client: &Client,
+    m3u8_url: &str,
+    headers: engine::HeaderMap,
+    cancel: &CancellationToken,
+) -> Option<(u64, bool)> {
+    let base = engine::Url::parse(m3u8_url).ok()?;
+    let mut resp = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return None,
+        r = tokio::time::timeout(Duration::from_millis(1500), client.get(m3u8_url).headers(headers.clone()).send()) => r.ok()?.ok()?,
+    };
+    if !resp.status().is_success() {
+        return None;
+    }
+
+    let mut buf = Vec::with_capacity(4096);
+    let mut scan_pos = 0usize;
+    let mut checked_first_seg = false;
+    while buf.len() < 256 * 1024 {
+        let chunk = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return None,
+            c = tokio::time::timeout(Duration::from_millis(1200), resp.chunk()) => c.ok()?.ok()?,
+        };
+        let Some(c) = chunk else { break };
+        buf.extend_from_slice(&c);
+
+        // Scan newly arrived complete lines for the first segment URL. If it carries
+        // YouTube `clen=`, return immediately without downloading the rest of the playlist.
+        while !checked_first_seg
+            && let Some(rel_nl) = buf[scan_pos..].iter().position(|&b| b == b'\n')
+        {
+            let line = String::from_utf8_lossy(&buf[scan_pos..scan_pos + rel_nl]);
+            let trimmed = line.trim();
+            scan_pos += rel_nl + 1;
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            checked_first_seg = true;
+            if let Ok(seg_url) = base.join(trimmed)
+                && let Some(clen) = youtube_clen(seg_url.as_str())
+            {
+                return Some((clen, false));
+            }
+            break;
+        }
+    }
+
+    let text = String::from_utf8_lossy(&buf);
+    let manifest = parse_hls_manifest(m3u8_url, &text)?;
+    let mid = &manifest.segments[manifest.segments.len() / 2];
+    if let Some(clen) = youtube_clen(&mid.url) {
+        return Some((clen, false));
+    }
+    let head_resp = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return None,
+        r = tokio::time::timeout(Duration::from_millis(1200), client.head(&mid.url).headers(headers).send()) => r.ok()?.ok()?,
+    };
+    let seg_len = head_resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)?;
+    let est = if mid.secs > 0.0 && manifest.total_secs > 0.0 {
+        ((seg_len as f64 / mid.secs) * manifest.total_secs).round() as u64
+    } else {
+        seg_len.saturating_mul(manifest.segments.len() as u64)
+    };
+    (est > 0).then_some((est, true))
+}
+
+async fn enrich_inspection_sizes(
+    client: &Client,
+    headers: &[(String, String)],
+    info: &mut VideoInspection,
+    cancel: &CancellationToken,
+) {
+    let mut pending: Vec<(String, engine::HeaderMap)> = Vec::new();
+    let mut seen_urls = std::collections::HashSet::new();
+    let collect_fmt = |f: &FormatInfo, seen: &mut std::collections::HashSet<String>, out: &mut Vec<(String, engine::HeaderMap)>| {
+        if !matches!(f.protocol.as_deref(), Some("m3u8" | "m3u8_native")) || f.filesize.is_some() {
+            return;
+        }
+        let Some(u) = f.url.as_deref() else { return };
+        if youtube_clen(u).is_some() || !seen.insert(u.to_string()) {
+            return;
+        }
+        out.push((u.to_string(), format_headers(headers, f.http_headers.as_ref())));
+    };
+
+    for q in &info.qualities {
+        if let Some(ref pre) = q.pre_extract {
+            for t in &pre.tracks {
+                collect_fmt(t, &mut seen_urls, &mut pending);
+            }
+            if let Some(ref s) = pre.single {
+                collect_fmt(s, &mut seen_urls, &mut pending);
+            }
+        }
+    }
+    if pending.is_empty() {
+        return;
+    }
+
+    let mut overrides: HashMap<String, (u64, bool)> = HashMap::new();
+    let mut iter = pending.into_iter();
+    let mut set = JoinSet::new();
+    for _ in 0..10 {
+        let Some((u, h)) = iter.next() else { break };
+        let (cl, tok) = (client.clone(), cancel.clone());
+        set.spawn(async move { probe_hls_stream_size(&cl, &u, h, &tok).await.map(|v| (u, v)) });
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(2000);
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            _ = tokio::time::sleep_until(deadline) => break,
+            joined = set.join_next() => {
+                match joined {
+                    Some(Ok(Some((u, val)))) => { overrides.insert(u, val); }
+                    Some(_) => {}
+                    None => break,
+                }
+                if let Some((u, h)) = iter.next() {
+                    let (cl, tok) = (client.clone(), cancel.clone());
+                    set.spawn(async move { probe_hls_stream_size(&cl, &u, h, &tok).await.map(|v| (u, v)) });
+                }
+            }
+        }
+    }
+    if overrides.is_empty() {
+        return;
+    }
+
+    let dur = info.duration_secs;
+    for q in &mut info.qualities {
+        let Some(pre_arc) = q.pre_extract.as_mut() else { continue };
+        let pre = Arc::make_mut(pre_arc);
+        let apply = |f: &mut FormatInfo| {
+            if let Some(u) = f.url.as_deref()
+                && let Some(&(sz, approx)) = overrides.get(u)
+            {
+                if approx {
+                    f.filesize_approx = Some(sz);
+                } else {
+                    f.filesize = Some(sz);
+                }
+            }
+        };
+        for t in &mut pre.tracks {
+            apply(t);
+        }
+        if let Some(ref mut s) = pre.single {
+            apply(s);
+        }
+        if let Some(ref s) = pre.single {
+            q.size = format_size_with_overrides(&[s], dur, &overrides);
+        } else if !pre.tracks.is_empty() {
+            let refs: Vec<&FormatInfo> = pre.tracks.iter().collect();
+            q.size = format_size_with_overrides(&refs, dur, &overrides);
+        }
+    }
+}
+
 /// Inspect full video metadata (`yt-dlp -J`) while publishing live steps into `phase`.
 pub async fn inspect_with_phase(
     client: &Client,
@@ -1095,9 +1308,11 @@ pub async fn inspect_with_phase(
         return Ok(None);
     };
 
-    phase.set_step("SDM", "Parsing video formats");
+    phase.set_detail("Parsing video formats");
     let mut info = parse_inspection(url, &raw)?;
     info.resolved_cookies = resolved;
+    phase.set_detail("Checking stream sizes");
+    enrich_inspection_sizes(client, headers, &mut info, cancel).await;
     Ok(Some(info))
 }
 
@@ -1361,20 +1576,17 @@ fn extraction_step_from_stderr(line: &str) -> Option<(&'static str, &'static str
         return Some(("yt-dlp", "Fetching video page"));
     }
     if low.contains("player api json") || low.contains("api json") || low.contains("client config") {
-        return Some(("yt-dlp", "Fetching player API"));
+        return Some(("yt-dlp", "Fetching video metadata"));
     }
     if low.contains("downloading player ") {
-        return Some(("yt-dlp", "Fetching player script"));
+        return Some(("yt-dlp", "Fetching stream script"));
     }
     if low.contains("solving js challenges") || low.contains("[jsc:") {
         let tool = if low.contains("deno") { "deno" } else { "yt-dlp" };
         return Some((tool, "Solving stream signature"));
     }
-    if low.contains("downloading m3u8 information") {
-        return Some(("yt-dlp", "Reading HLS manifest"));
-    }
-    if low.contains("downloading mpd manifest") {
-        return Some(("yt-dlp", "Reading DASH manifest"));
+    if low.contains("downloading m3u8 information") || low.contains("downloading mpd manifest") {
+        return Some(("yt-dlp", "Reading stream manifest"));
     }
     if low.contains("downloading subtitle") || low.contains("subtitles") {
         return Some(("yt-dlp", "Fetching subtitles"));
@@ -1410,7 +1622,7 @@ async fn run_ytdlp_json_once_with_timeout(
     phase: Option<&phase::Phase>,
     cancel: &CancellationToken,
 ) -> std::result::Result<Option<(Extract, Vec<u8>, String)>, String> {
-    set_step(phase, "yt-dlp", "Starting yt-dlp");
+    set_step(phase, "yt-dlp", "Starting video extractor");
     let mut cmd = Command::new(ytdlp);
     cmd.args(["--dump-single-json", "--no-playlist", "--no-progress", "-v"]);
     if let Some(fmt) = format_expr {
@@ -2042,12 +2254,35 @@ fn youtube_clen(url: &str) -> Option<u64> {
     if !engine::Url::parse(url).ok()?.host_str()?.ends_with(".googlevideo.com") {
         return None;
     }
-    let url = url.replace("%3D", "=").replace("%3d", "=");
     // `sgovp` holds the video source's parameters (`sgoap` is the audio's).
-    let params = url.split_once("/sgovp/").map_or(url.as_str(), |(_, rest)| rest);
-    let (_, value) = params.split_once("clen=")?;
-    let end = value.find(|c: char| !c.is_ascii_digit()).unwrap_or(value.len());
-    value[..end].parse().ok().filter(|&n| n > 0)
+    let params = url.split_once("/sgovp/").map_or(url, |(_, rest)| rest);
+    let b = params.as_bytes();
+    let mut i = 0;
+    while i + 5 <= b.len() {
+        if &b[i..i + 4] == b"clen" {
+            let after = if b[i + 4] == b'=' {
+                Some(i + 5)
+            } else if i + 7 <= b.len() && b[i + 4..i + 7].eq_ignore_ascii_case(b"%3d") {
+                Some(i + 7)
+            } else {
+                None
+            };
+            if let Some(start) = after {
+                let mut end = start;
+                while end < b.len() && b[end].is_ascii_digit() {
+                    end += 1;
+                }
+                if end > start
+                    && let Ok(n) = params[start..end].parse::<u64>()
+                    && n > 0
+                {
+                    return Some(n);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 async fn fetch_hls_segment(
@@ -2342,7 +2577,7 @@ async fn download_hls_track(
     phase: Option<&phase::Phase>,
     cancel: CancellationToken,
 ) -> engine::Result<Outcome> {
-    set_step(phase, "HLS", "Fetching HLS playlist");
+    set_step(phase, "HLS", "Loading stream playlist");
     // Isolate worker teardown from caller's job token so segment failures don't report Paused.
     let cancel = cancel.child_token();
     let resp = tokio::select! {
@@ -2652,7 +2887,7 @@ async fn run_subprocess(
     cancel: &CancellationToken,
 ) -> engine::Result<Outcome> {
     set_backend(&phase, phase::BACKEND_YTDLP);
-    phase.set_step("yt-dlp", "Starting yt-dlp");
+    phase.set_step("yt-dlp", "Starting download");
     // `yt-dlp -o` treats `%` as template syntax unless doubled.
     let out_tmpl: OsString = dest.to_string_lossy().replace('%', "%%").into();
     let info_path = with_suffix(dest, ".sdm-info.json");
@@ -2756,7 +2991,7 @@ async fn run_subprocess(
                     stats.set_progress(finished_bytes + cur_done, cum_received, 0);
                 } else if l.starts_with("[Fixup") {
                     set_stage(&phase, phase::MERGING);
-                    phase.set_step("ffmpeg", "Fixing container");
+                    phase.set_step("ffmpeg", "Finalizing file");
                     stats.set_progress(finished_bytes + cur_done, cum_received, 0);
                 } else if let Some((fmt, done, cur_total, cur_approx)) = parse_progress_line(l) {
                     phase.clear_detail();
@@ -3504,7 +3739,7 @@ async fn finish_mux(
     cancel: &CancellationToken,
 ) -> engine::Result<Outcome> {
     set_stage(phase, phase::MERGING);
-    phase.set_step("ffmpeg", if require_mux { "Merging video & audio" } else { "Embedding metadata & subtitles" });
+    phase.set_step("ffmpeg", if require_mux { "Merging video & audio" } else { "Embedding subtitles & chapters" });
     let has_thumb = prefs.embed_thumbnail && thumb_data.is_some() && container_supports_attached_pic(ext);
     let has_sub_embed = prefs.embed_subtitles && !sub_files.is_empty();
     let has_embeds = has_thumb || has_sub_embed || !chapters_arg.is_empty() || meta_arg.is_some();
@@ -4007,9 +4242,12 @@ mod tests {
         // Top quality should be 1080p Premium HLS, followed by 1080p H.264 HTTPS, then Audio-only tracks.
         assert_eq!(info.qualities[0].format_expr, "616+251");
         assert_eq!(info.qualities[0].proto, "HLS");
+        assert!(!info.qualities[0].size.contains("kbps"));
+        assert!(info.qualities[0].size.starts_with('~'));
         assert_eq!(info.qualities[1].format_expr, "137+140");
         assert_eq!(info.qualities[1].proto, "SDM");
         assert!(info.qualities.iter().any(|q| q.label.starts_with("Audio only")));
+        assert!(info.qualities.iter().all(|q| !q.size.contains("kbps")));
 
         // Only manual subtitles (`en`, `ja`) must appear — never `automatic_captions` (`fr`) or `live_chat`.
         let sub_langs: Vec<&str> = info.subtitles.iter().map(|s| s.lang.as_str()).collect();
@@ -5181,5 +5419,116 @@ exit 1
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn size_estimation_english_detection_and_clean_status_text() {
+        for tag in ["en", "EN", "en-US", "en-GB", "en_orig", "eng", "en-live"] {
+            assert!(is_english_lang(tag), "expected English for {tag:?}");
+        }
+        for tag in ["", "es", "fr", "ja", "eo", "english-ish", "de-AT"] {
+            assert!(!is_english_lang(tag), "did not expect English for {tag:?}");
+        }
+
+        let ph = phase::Phase::new(phase::EXTRACTING);
+        ph.set_step("yt-dlp", "Fetching video metadata");
+        let txt = ph.status_text().unwrap();
+        assert!(txt.starts_with("Fetching video metadata"));
+        assert!(!txt.contains('['));
+        assert!(!txt.contains("yt-dlp"));
+
+        let missing_size_json = r#"{
+            "title": "Unknown Size Clip",
+            "webpage_url": "https://example.com/clip",
+            "extractor_key": "Generic",
+            "formats": [
+                {"format_id": "v1", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "width": 1280, "height": 720, "protocol": "https", "url": "https://example.com/v1.mp4"}
+            ]
+        }"#;
+        let info = parse_inspection("https://example.com/clip", missing_size_json.as_bytes()).unwrap();
+        assert_eq!(info.qualities[0].size, "Size unknown");
+    }
+
+    #[tokio::test]
+    async fn enrich_inspection_sizes_probes_hls_clen_and_generic_head() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let yt_playlist = {
+            let mut s = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:5\n");
+            s.push_str("#EXTINF:5.0,\nhttps://rr1---sn-test.googlevideo.com/seg0/clen%3D12000000/range/0-999\n");
+            for i in 1..40 {
+                s.push_str(&format!("#EXTINF:5.0,\nhttps://rr1---sn-test.googlevideo.com/seg{i}/clen%3D12000000\n"));
+            }
+            s.push_str("#EXT-X-ENDLIST\n");
+            s
+        };
+        let vod_playlist = {
+            let mut s = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:2\n");
+            for i in 0..10 {
+                s.push_str(&format!("#EXTINF:2.0,\nhttp://{addr}/seg{i}.ts\n"));
+            }
+            s.push_str("#EXT-X-ENDLIST\n");
+            s
+        };
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let yt = yt_playlist.clone();
+                let vod = vod_playlist.clone();
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 4096];
+                    let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let resp = if method == "GET" && path == "/yt.m3u8" {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{yt}",
+                            yt.len()
+                        )
+                    } else if method == "GET" && path == "/vod.m3u8" {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{vod}",
+                            vod.len()
+                        )
+                    } else if method == "HEAD" && path.starts_with("/seg") {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 500000\r\nConnection: close\r\n\r\n".to_string()
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let json = format!(
+            r#"{{
+                "title": "HLS Size Probe",
+                "webpage_url": "https://example.com/watch",
+                "extractor_key": "Test",
+                "duration": 20,
+                "formats": [
+                    {{"format_id": "140", "ext": "m4a", "acodec": "mp4a.40.2", "vcodec": "none", "abr": 128, "filesize": 1000000, "protocol": "https", "url": "http://{addr}/audio.m4a"}},
+                    {{"format_id": "yt_hls", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "width": 1920, "height": 1080, "fps": 30, "tbr": 3000, "protocol": "m3u8_native", "url": "http://{addr}/yt.m3u8"}},
+                    {{"format_id": "vod_hls", "ext": "mp4", "vcodec": "vp09", "acodec": "none", "width": 1280, "height": 720, "fps": 30, "tbr": 1000, "protocol": "m3u8", "url": "http://{addr}/vod.m3u8"}}
+                ]
+            }}"#
+        );
+        let mut info = parse_inspection("https://example.com/watch", json.as_bytes()).unwrap();
+        let client = engine::client().unwrap();
+        let cancel = CancellationToken::new();
+        enrich_inspection_sizes(&client, &[], &mut info, &cancel).await;
+
+        assert_eq!(info.qualities[0].format_expr, "yt_hls+140");
+        assert_eq!(info.qualities[0].size, crate::format::fmt_size(12_000_000 + 1_000_000));
+        assert_eq!(info.qualities[1].format_expr, "vod_hls+140");
+        assert_eq!(info.qualities[1].size, format!("~{}", crate::format::fmt_size(5_000_000 + 1_000_000)));
+        srv.abort();
     }
 }

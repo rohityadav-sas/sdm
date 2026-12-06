@@ -167,7 +167,6 @@ fn browser_extension_and_cli_requests() {
     // the New Download dialog's choices don't change the defaults
     let (folder, conns) = (ui.get_download_folder(), ui.get_default_conns());
     ui.set_dialog_folder("/somewhere/else".into());
-    ui.set_dialog_conns(3);
     pump_for(50);
     assert_eq!((ui.get_download_folder(), ui.get_default_conns()), (folder, conns));
 }

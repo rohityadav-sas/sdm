@@ -1,16 +1,15 @@
 import { Theme } from "theme.slint";
-import { IconButton, Button, Entry, ConnSlider, Segmented, Card, Toggle, ProgressBar } from "components.slint";
-import { VideoQualityOption, VideoSubtitleItem, VideoChapterItem, ToolItem, ToolState } from "types.slint";
+import { IconButton, Button, Entry, Segmented, Card, Toggle, ProgressBar } from "components.slint";
+import { VideoQualityOption, VideoSubtitleItem, ToolItem, ToolState } from "types.slint";
 
 /// "New download" dialog.
 export component AddDialog inherits Rectangle {
     in-out property <bool> open: false;
     in-out property <string> url;
     in-out property <string> folder;
-    in-out property <int> conns: 16;
     in-out property <int> quality: 0;
     in-out property <bool> is-video: false;
-    callback submit(string, string, int, int);
+    callback submit(string, string, int);
     callback url-edited(string);
     callback browse();
     callback inspect-video(string);
@@ -73,7 +72,7 @@ export component AddDialog inherits Rectangle {
                     text <=> root.url;
                     placeholder: "Link";
                     icon: @image-url("icons/link.svg");
-                    accepted(t) => { root.submit(root.url, root.folder, root.conns, root.quality); }
+                    accepted(t) => { root.submit(root.url, root.folder, root.quality); }
                 }
 
                 Card {
@@ -109,22 +108,6 @@ export component AddDialog inherits Rectangle {
                                 }
                             }
                         }
-                        Rectangle { height: 1px; background: Theme.separator; }
-                        Rectangle {
-                            height: 78px;
-                            VerticalLayout {
-                                padding-left: 16px;
-                                padding-right: 16px;
-                                padding-top: 12px;
-                                padding-bottom: 8px;
-                                spacing: 2px;
-                                HorizontalLayout {
-                                    Text { text: "Connections"; color: Theme.fg; font-size: 15px; horizontal-stretch: 1; }
-                                    Text { text: root.conns + ""; color: Theme.dim; font-size: 15px; }
-                                }
-                                ConnSlider { value <=> root.conns; }
-                            }
-                        }
                     }
                 }
 
@@ -134,7 +117,7 @@ export component AddDialog inherits Rectangle {
                     if root.is-video : Button { text: "All Video Info…"; clicked => { root.inspect-video(root.url); } }
                     if root.is-video : Rectangle { horizontal-stretch: 1; }
                     Button { text: "Cancel"; clicked => { root.close(); } }
-                    Button { text: "Download"; suggested: true; clicked => { root.submit(root.url, root.folder, root.conns, root.quality); } }
+                    Button { text: "Download"; suggested: true; clicked => { root.submit(root.url, root.folder, root.quality); } }
                 }
             }
         }
@@ -175,7 +158,6 @@ export component VideoDialog inherits Rectangle {
     in-out property <bool> open: false;
     in-out property <string> url;
     in-out property <string> folder;
-    in-out property <int> conns: 16;
     in property <bool> loading: false;
     in property <string> status-text;
     in property <string> error;
@@ -189,15 +171,10 @@ export component VideoDialog inherits Rectangle {
     in property <string> live-badge;
     in property <string> playlist-note;
     in property <image> thumbnail;
-    in property <bool> has-thumbnail: false;
     in property <[VideoQualityOption]> qualities;
     in-out property <int> selected-quality: 0;
     in property <[VideoSubtitleItem]> subtitles;
-    in-out property <int> sub-mode: 0; // 0 = Embed, 1 = Save SRT, 2 = Save VTT
-    in property <[VideoChapterItem]> chapters;
-    in-out property <bool> embed-thumbnail: false;
-    in-out property <bool> embed-chapters: false;
-    in-out property <bool> embed-metadata: true;
+    in property <bool> show-subtitles: false;
     in-out property <int> tab: 0;
 
     callback close();
@@ -294,7 +271,7 @@ export component VideoDialog inherits Rectangle {
                         }
                         if root.title != "" : Text { text: root.title; color: Theme.fg; font-size: 14px; font-weight: 700; horizontal-alignment: center; wrap: word-wrap; }
                         Text {
-                            text: root.status-text != "" ? root.status-text : "Starting yt-dlp… · [yt-dlp]";
+                            text: root.status-text != "" ? root.status-text : "Loading video info…";
                             color: Theme.dim;
                             font-size: 13px;
                             horizontal-alignment: center;
@@ -410,11 +387,10 @@ export component VideoDialog inherits Rectangle {
                         }
                     }
 
-                    Segmented {
+                    if root.show-subtitles : Segmented {
                         options: [
                             "Quality (" + root.qualities.length + ")",
-                            "Subtitles (" + root.subtitles.length + ")",
-                            "Chapters & Embeds (" + root.chapters.length + ")"
+                            "Subtitles (" + root.subtitles.length + ")"
                         ];
                         current <=> root.tab;
                     }
@@ -423,7 +399,7 @@ export component VideoDialog inherits Rectangle {
                         vertical-stretch: 1;
                         clip: true;
 
-                        if root.tab == 0 : VerticalLayout {
+                        if !root.show-subtitles || root.tab == 0 : VerticalLayout {
                             Flickable {
                                 vertical-stretch: 1;
                                 content-height: qlist.preferred-height;
@@ -453,16 +429,6 @@ export component VideoDialog inherits Rectangle {
                                                 Text { text: q.label; color: Theme.fg; font-size: 13px; font-weight: root.selected-quality == i ? 700 : 500; overflow: elide; }
                                                 Text { text: q.detail; color: Theme.dim; font-size: 12px; overflow: elide; }
                                             }
-                                            VerticalLayout {
-                                                alignment: center;
-                                                Rectangle {
-                                                    width: ptxt.preferred-width + 12px;
-                                                    height: 20px;
-                                                    border-radius: 5px;
-                                                    background: Theme.control;
-                                                    ptxt := Text { text: q.proto; color: Theme.dim; font-size: 11px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
-                                                }
-                                            }
                                             Text { text: q.size; color: Theme.fg; font-size: 13px; font-weight: 600; vertical-alignment: center; min-width: 68px; horizontal-alignment: right; }
                                         }
                                         qta := TouchArea { clicked => { root.selected-quality = i; } }
@@ -483,27 +449,11 @@ export component VideoDialog inherits Rectangle {
                                     Text { text: root.folder; color: Theme.dim; font-size: 12px; overflow: elide; }
                                 }
                                 VerticalLayout { alignment: center; Button { text: "Choose…"; clicked => { root.browse(); } } }
-                                Rectangle { width: 1px; background: Theme.separator; }
-                                VerticalLayout {
-                                    width: 150px;
-                                    alignment: center;
-                                    HorizontalLayout {
-                                        Text { text: "Connections"; color: Theme.fg; font-size: 12px; horizontal-stretch: 1; }
-                                        Text { text: root.conns + ""; color: Theme.dim; font-size: 12px; }
-                                    }
-                                    ConnSlider { value <=> root.conns; }
-                                }
                             }
                         }
 
-                        if root.tab == 1 : VerticalLayout {
-                            if root.subtitles.length == 0 : VerticalLayout {
-                                vertical-stretch: 1;
-                                alignment: center;
-                                padding: 24px;
-                                Text { text: "No subtitles available"; color: Theme.fg; font-size: 14px; font-weight: 600; horizontal-alignment: center; }
-                            }
-                            if root.subtitles.length > 0 : HorizontalLayout {
+                        if root.show-subtitles && root.tab == 1 : VerticalLayout {
+                            HorizontalLayout {
                                 padding: 10px;
                                 padding-left: 14px;
                                 padding-right: 14px;
@@ -511,10 +461,9 @@ export component VideoDialog inherits Rectangle {
                                 Button { text: "All"; clicked => { root.set-all-subtitles(true); } }
                                 Button { text: "Clear"; clicked => { root.set-all-subtitles(false); } }
                                 Rectangle { horizontal-stretch: 1; }
-                                Segmented { width: 220px; height: 30px; options: ["Embed", "Save .srt", "Save .vtt"]; current <=> root.sub-mode; }
                             }
-                            if root.subtitles.length > 0 : Rectangle { height: 1px; background: Theme.separator; }
-                            if root.subtitles.length > 0 : Flickable {
+                            Rectangle { height: 1px; background: Theme.separator; }
+                            Flickable {
                                 vertical-stretch: 1;
                                 content-height: slist.preferred-height;
                                 slist := VerticalLayout {
@@ -541,56 +490,6 @@ export component VideoDialog inherits Rectangle {
                                             Text { text: s.exts; color: Theme.dim; font-size: 12px; vertical-alignment: center; }
                                         }
                                         sta := TouchArea { clicked => { root.toggle-subtitle(i); } }
-                                    }
-                                }
-                            }
-                        }
-
-                        if root.tab == 2 : VerticalLayout {
-                            HorizontalLayout {
-                                padding: 10px;
-                                padding-left: 14px;
-                                padding-right: 14px;
-                                spacing: 14px;
-                                if root.has-thumbnail : HorizontalLayout {
-                                    spacing: 8px;
-                                    VerticalLayout { alignment: center; Text { text: "Embed thumbnail"; color: Theme.fg; font-size: 13px; } }
-                                    VerticalLayout { alignment: center; Toggle { checked <=> root.embed-thumbnail; } }
-                                }
-                                if root.chapters.length > 0 : HorizontalLayout {
-                                    spacing: 8px;
-                                    VerticalLayout { alignment: center; Text { text: "Embed chapters (" + root.chapters.length + ")"; color: Theme.fg; font-size: 13px; } }
-                                    VerticalLayout { alignment: center; Toggle { checked <=> root.embed-chapters; } }
-                                }
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    VerticalLayout { alignment: center; Text { text: "Embed title & artist"; color: Theme.fg; font-size: 13px; } }
-                                    VerticalLayout { alignment: center; Toggle { checked <=> root.embed-metadata; } }
-                                }
-                            }
-                            Rectangle { height: 1px; background: Theme.separator; }
-                            if root.chapters.length == 0 : VerticalLayout {
-                                vertical-stretch: 1;
-                                alignment: center;
-                                padding: 20px;
-                                Text { text: "No chapters in this video"; color: Theme.dim; font-size: 13px; horizontal-alignment: center; }
-                            }
-                            if root.chapters.length > 0 : Flickable {
-                                vertical-stretch: 1;
-                                content-height: clist.preferred-height;
-                                clist := VerticalLayout {
-                                    for c[i] in root.chapters : Rectangle {
-                                        min-height: 34px;
-                                        if i > 0 : Rectangle { y: 0; height: 1px; background: Theme.separator; }
-                                        HorizontalLayout {
-                                            padding-left: 14px;
-                                            padding-right: 14px;
-                                            padding-top: 7px;
-                                            padding-bottom: 7px;
-                                            spacing: 12px;
-                                            Text { text: c.time; color: Theme.accent; font-size: 12px; font-weight: 700; min-width: 52px; vertical-alignment: center; }
-                                            Text { text: c.title; color: Theme.fg; font-size: 13px; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
-                                        }
                                     }
                                 }
                             }

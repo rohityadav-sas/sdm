@@ -10,8 +10,8 @@
 use crate::format::*;
 use crate::store::{self, Saved, Settings};
 use crate::{
-    DownloadItem, ExtState, MainWindow, ResizeDir, Status, Theme, ToolItem, ToolState, UpdateState, VideoChapterItem,
-    VideoQualityOption, VideoSubtitleItem, install, ipc, sys, tools, update, ytdlp,
+    DownloadItem, ExtState, MainWindow, ResizeDir, Status, Theme, ToolItem, ToolState, UpdateState, VideoQualityOption,
+    VideoSubtitleItem, install, ipc, sys, tools, update, ytdlp,
 };
 use engine::{CancellationToken, Outcome, RateLimiter, Stats, Target};
 use slint::winit_030::{WinitWindowAccessor, winit};
@@ -91,8 +91,6 @@ struct Item {
     /// Cookies / referer from the browser (needed again to resume).
     headers: Vec<(String, String)>,
     state: State,
-    /// Temporary diagnostic tag (`SDM`, `HLS`, or `yt-dlp`) shown in row detail.
-    backend: Option<&'static str>,
     speed: f64,
     samples: VecDeque<(Instant, u64)>,
     notify_capture: bool,
@@ -194,67 +192,52 @@ impl Item {
         }
     }
 
-    fn refresh_backend(&mut self) {
-        if let Some(job) = self.job()
-            && let Some(p) = &job.phase
-            && let Some(label) = p.backend_label()
-        {
-            self.backend = Some(label);
-        }
-    }
-
     fn row(&self) -> DownloadItem {
         let progress = if self.total == 0 { 0.0 } else { (self.done as f32 / self.total as f32).min(1.0) };
         let percent = fmt_percent(progress);
         let status = self.status();
-        let with_backend = |s: String| match self.backend {
-            Some(b) => format!("{s} · [{b}]"),
-            None => s,
-        };
         let (speed, detail) = match (&self.state, status) {
             (State::Running(job), Status::Downloading) => {
                 match job.phase.as_ref().map(|p| p.stage()) {
                     Some(ytdlp::phase::INSTALLING) => (
                         String::new(),
-                        job.phase.as_ref().and_then(|p| p.status_text()).unwrap_or_else(|| "Installing video tools… · [SDM]".into()),
+                        job.phase.as_ref().and_then(|p| p.status_text()).unwrap_or_else(|| "Setting up video tools…".into()),
                     ),
                     Some(ytdlp::phase::EXTRACTING) => (
                         String::new(),
-                        job.phase.as_ref().and_then(|p| p.status_text()).unwrap_or_else(|| "Fetching video info… · [yt-dlp]".into()),
+                        job.phase.as_ref().and_then(|p| p.status_text()).unwrap_or_else(|| "Fetching video info…".into()),
                     ),
                     Some(ytdlp::phase::MERGING) => (
                         String::new(),
-                        job.phase.as_ref().and_then(|p| p.status_text()).unwrap_or_else(|| "Merging media… · [ffmpeg]".into()),
+                        job.phase.as_ref().and_then(|p| p.status_text()).unwrap_or_else(|| "Finalizing file…".into()),
                     ),
                     _ => {
                         let detail = if job.pausing {
-                            with_backend("Pausing…".into())
+                            "Pausing…".into()
                         } else if job.stats.connections() == 0 && self.speed < 1.0 {
                             if let Some(live) = job.phase.as_ref().and_then(|p| p.status_text()) {
                                 live
                             } else {
                                 let secs = job.started_at.elapsed().as_secs();
-                                let base = if secs >= 2 { format!("Connecting ({secs}s)…") } else { "Connecting…".into() };
-                                with_backend(base)
+                                if secs >= 2 { format!("Connecting ({secs}s)…") } else { "Connecting…".into() }
                             }
                         } else {
                             let n = job.stats.connections().max(1);
                             let conns = if n == 1 { "1 connection".to_string() } else { format!("{n} connections") };
-                            let base = if self.total > 0 && self.speed > 1.0 {
+                            if self.total > 0 && self.speed > 1.0 {
                                 format!("{conns} · {}", fmt_eta((self.total.saturating_sub(self.done) as f64 / self.speed) as u64))
                             } else {
                                 conns
-                            };
-                            with_backend(base)
+                            }
                         };
                         (fmt_speed(self.speed), detail)
                     }
                 }
             }
             (State::Queued, _) => (String::new(), "Queued".into()),
-            (State::Done { at }, _) => (String::new(), with_backend(format!("Finished {}", fmt_ago(now_secs().saturating_sub(*at))))),
+            (State::Done { at }, _) => (String::new(), format!("Finished {}", fmt_ago(now_secs().saturating_sub(*at)))),
             (State::Failed(e), _) => (String::new(), e.clone()),
-            _ => (String::new(), with_backend(format!("Paused at {percent}"))),
+            _ => (String::new(), format!("Paused at {percent}")),
         };
         let displayed_done = if self.approx && self.total > 0 { self.done.min(self.total) } else { self.done };
         DownloadItem {
@@ -323,7 +306,6 @@ impl Item {
             video_pre_extract: None,
             video_thumb: None,
             state: if s.complete { State::Done { at: s.finished.unwrap_or_else(now_secs) } } else { State::Paused },
-            backend: None,
             url: s.url,
             headers: s.headers,
             speed: 0.0,
@@ -695,7 +677,6 @@ impl Ctl {
                 finished
             })
         };
-        it.backend = if it.video_quality.is_none() { Some("SDM") } else { None };
         it.state = State::Running(Job { stats, cancel, phase, handle, pausing: false, resume: false, started_at: Instant::now() });
         it.reset_speed();
         self.ensure_tick();
@@ -717,7 +698,6 @@ impl Ctl {
         // Ignore results of tasks this item no longer runs (removed and re-added, shut down, ...).
         let Some(job) = it.job().filter(|j| Arc::ptr_eq(&j.stats, stats)) else { return };
         let resume = job.pausing && job.resume;
-        it.refresh_backend();
         let captured = it.absorb(stats);
         it.notify_capture = false;
         it.reset_speed();
@@ -781,7 +761,6 @@ impl Ctl {
             }
             resolved |= unnamed && it.path.is_some();
             it.update_speed(now, stats.received(), pausing);
-            it.refresh_backend();
             self.sync_row(i);
         }
         for name in captured {
@@ -898,7 +877,6 @@ impl Ctl {
             video_thumb: None,
             headers,
             state: State::Queued,
-            backend: None,
             speed: 0.0,
             samples: VecDeque::new(),
             notify_capture: false,
@@ -972,7 +950,7 @@ impl Ctl {
         self.video_seq += 1;
         let seq = self.video_seq;
         let phase = Arc::new(ytdlp::phase::Phase::new(ytdlp::phase::EXTRACTING));
-        phase.set_step("yt-dlp", "Starting yt-dlp");
+        phase.set_step("video", "Fetching video info");
         let cancel = CancellationToken::new();
         self.video_inspect = Some(VideoDialogState {
             seq,
@@ -987,9 +965,6 @@ impl Ctl {
         if ui.get_video_dialog_folder().trim().is_empty() {
             ui.set_video_dialog_folder(ui.get_download_folder());
         }
-        if ui.get_video_dialog_conns() <= 0 {
-            ui.set_video_dialog_conns(ui.get_default_conns());
-        }
         ui.set_video_dialog_loading(true);
         ui.set_video_dialog_status(phase.status_text().unwrap_or_default().into());
         ui.set_video_dialog_error(SharedString::new());
@@ -1001,15 +976,10 @@ impl Ctl {
         ui.set_video_dialog_live_badge(SharedString::new());
         ui.set_video_dialog_playlist_note(SharedString::new());
         ui.set_video_dialog_thumbnail(slint::Image::default());
-        ui.set_video_dialog_has_thumbnail(false);
+        ui.set_video_dialog_show_subtitles(false);
         ui.set_video_dialog_qualities(ModelRc::new(VecModel::default()));
         ui.set_video_dialog_subtitles(ModelRc::new(VecModel::default()));
-        ui.set_video_dialog_chapters(ModelRc::new(VecModel::default()));
         ui.set_video_dialog_selected_quality(0);
-        ui.set_video_dialog_sub_mode(0);
-        ui.set_video_dialog_embed_thumbnail(false);
-        ui.set_video_dialog_embed_chapters(false);
-        ui.set_video_dialog_embed_metadata(true);
         ui.set_video_dialog_tab(0);
         ui.set_video_dialog_open(true);
 
@@ -1113,8 +1083,6 @@ impl Ctl {
         ui.set_video_dialog_duration(info.duration.as_str().into());
         ui.set_video_dialog_live_badge(info.live_badge.as_str().into());
         ui.set_video_dialog_playlist_note(info.playlist_note.as_str().into());
-        ui.set_video_dialog_has_thumbnail(info.thumbnail_url.is_some() || state.thumb.is_some());
-        ui.set_video_dialog_embed_chapters(!info.chapters.is_empty());
 
         let q_model = VecModel::from(
             info.qualities
@@ -1123,30 +1091,14 @@ impl Ctl {
                     label: q.label.as_str().into(),
                     detail: q.detail.as_str().into(),
                     size: q.size.as_str().into(),
-                    proto: q.proto.as_str().into(),
                 })
                 .collect::<Vec<_>>(),
         );
-        let s_model = VecModel::from(
-            info.subtitles
-                .iter()
-                .map(|s| VideoSubtitleItem {
-                    lang: s.lang.as_str().into(),
-                    name: s.name.as_str().into(),
-                    exts: s.exts.as_str().into(),
-                    selected: false,
-                })
-                .collect::<Vec<_>>(),
-        );
-        let c_model = VecModel::from(
-            info.chapters
-                .iter()
-                .map(|c| VideoChapterItem { time: c.time.as_str().into(), title: c.title.as_str().into() })
-                .collect::<Vec<_>>(),
-        );
+        let (sub_rows, show_subtitles) = build_subtitle_rows(&info.subtitles);
+        let s_model = VecModel::from(sub_rows);
+        ui.set_video_dialog_show_subtitles(show_subtitles);
         ui.set_video_dialog_qualities(ModelRc::new(q_model));
         ui.set_video_dialog_subtitles(ModelRc::new(s_model));
-        ui.set_video_dialog_chapters(ModelRc::new(c_model));
 
         let need_thumb = state.thumb.is_none();
         let thumb_url = info.thumbnail_url.clone();
@@ -1166,7 +1118,6 @@ impl Ctl {
         if let Some(ui) = self.ui.upgrade() {
             let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&thumb.rgba, thumb.width, thumb.height);
             ui.set_video_dialog_thumbnail(slint::Image::from_rgba8(buf));
-            ui.set_video_dialog_has_thumbnail(true);
         }
         state.thumb = Some(thumb);
     }
@@ -1227,18 +1178,12 @@ impl Ctl {
         let q_idx = (ui.get_video_dialog_selected_quality().max(0) as usize).min(info.qualities.len().saturating_sub(1));
         let Some(q) = info.qualities.get(q_idx) else { return };
 
-        let sub_mode = ui.get_video_dialog_sub_mode(); // 0 = Embed, 1 = Save SRT, 2 = Save VTT
-        let embed_subs = sub_mode == 0;
-        let sub_fmt_is_vtt = sub_mode == 2;
+        let embed_subs = true;
         let subs_model = ui.get_video_dialog_subtitles();
         let mut selected_subs = Vec::new();
         for (idx, sub_entry) in info.subtitles.iter().enumerate() {
             if subs_model.row_data(idx).is_some_and(|r| r.selected) {
-                let picked = if sub_fmt_is_vtt {
-                    sub_entry.vtt_url.as_ref().map(|u| ("vtt", u)).or_else(|| sub_entry.srt_url.as_ref().map(|u| ("srt", u)))
-                } else {
-                    sub_entry.srt_url.as_ref().map(|u| ("srt", u)).or_else(|| sub_entry.vtt_url.as_ref().map(|u| ("vtt", u)))
-                };
+                let picked = sub_entry.srt_url.as_ref().map(|u| ("srt", u)).or_else(|| sub_entry.vtt_url.as_ref().map(|u| ("vtt", u)));
                 if let Some((ext, url)) = picked {
                     selected_subs.push(ytdlp::SubtitleDownload {
                         lang: sub_entry.lang.clone(),
@@ -1255,24 +1200,19 @@ impl Ctl {
         } else {
             PathBuf::from(dir_str.as_str())
         };
-        let conns = ui.get_video_dialog_conns().clamp(1, 32);
-        let embed_thumb = ui.get_video_dialog_embed_thumbnail();
-        let embed_chapters = ui.get_video_dialog_embed_chapters();
-        let embed_meta = ui.get_video_dialog_embed_metadata();
+        let conns = ui.get_default_conns().clamp(1, 32);
+        let embed_thumb = true;
+        let embed_chapters = !info.chapters_raw.is_empty();
         // Prefer fetching full-resolution `thumbnail_url` during download over the 480x360 preview thumbnail.
-        let thumb = if info.thumbnail_url.is_some() {
-            None
-        } else {
-            embed_thumb.then(|| state.thumb).flatten()
-        };
+        let thumb = if info.thumbnail_url.is_some() { None } else { state.thumb };
         let prefs = ytdlp::VideoPrefs {
             subtitles: selected_subs,
             embed_subtitles: embed_subs,
             embed_thumbnail: embed_thumb,
-            thumbnail_url: embed_thumb.then(|| info.thumbnail_url.clone()).flatten(),
+            thumbnail_url: info.thumbnail_url.clone(),
             embed_chapters,
-            chapters: if embed_chapters { info.chapters_raw } else { Vec::new() },
-            embed_metadata: embed_meta.then(|| (info.title.clone(), info.artist.clone())),
+            chapters: info.chapters_raw,
+            embed_metadata: None,
             cookies: info
                 .resolved_cookies
                 .or_else(|| ytdlp::cached_cookie_for_url(&info.url))
@@ -1320,7 +1260,6 @@ impl Ctl {
             video_thumb: thumb,
             headers: Vec::new(),
             state: State::Queued,
-            backend: None,
             speed: 0.0,
             samples: VecDeque::new(),
             notify_capture: false,
@@ -2277,12 +2216,12 @@ impl App {
 
         // ---- UI callbacks -------------------------------------------------------
         ui.on_check_video_url(|url| ytdlp::is_video_url(&url));
-        ui.on_add_advanced(|url, folder, conns, quality| {
+        ui.on_add_advanced(|url, folder, quality| {
             let dir = (!folder.trim().is_empty()).then(|| PathBuf::from(folder.as_str()));
             CTL.with(|c| {
                 c.borrow()
                     .upgrade()
-                    .is_some_and(|rc| rc.borrow_mut().add_with_quality(&url, dir, Some(conns), Some(quality), Vec::new(), None) != Added::Invalid)
+                    .is_some_and(|rc| rc.borrow_mut().add_with_quality(&url, dir, None, Some(quality), Vec::new(), None) != Added::Invalid)
             })
         });
         bind!(ui,
@@ -2395,6 +2334,24 @@ impl App {
     }
 }
 
+/// Builds UI subtitle rows, pre-selecting English (or the first track if no English track exists).
+/// The subtitle chooser tab is hidden when no non-English tracks exist.
+fn build_subtitle_rows(subs: &[ytdlp::VideoSubtitleEntry]) -> (Vec<VideoSubtitleItem>, bool) {
+    let show_chooser = subs.iter().any(|s| !ytdlp::is_english_lang(&s.lang));
+    let default_idx = subs.iter().position(|s| ytdlp::is_english_lang(&s.lang)).unwrap_or(0);
+    let rows = subs
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| VideoSubtitleItem {
+            lang: s.lang.as_str().into(),
+            name: s.name.as_str().into(),
+            exts: s.exts.as_str().into(),
+            selected: idx == default_idx,
+        })
+        .collect();
+    (rows, show_chooser)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2417,7 +2374,6 @@ mod tests {
             video_thumb: None,
             headers: Vec::new(),
             state: State::Queued,
-            backend: None,
             speed: 0.0,
             samples: VecDeque::new(),
             notify_capture: false,
@@ -2530,22 +2486,17 @@ mod tests {
     }
 
     #[test]
-    fn row_detail_shows_backend_tag() {
+    fn row_detail_shows_live_status_without_tool_tags() {
         let mut it = test_item();
-        it.backend = Some("HLS");
         it.state = State::Done { at: now_secs() };
-        assert!(it.row().detail.ends_with("· [HLS]"));
-
-        it.backend = Some("yt-dlp");
-        it.state = State::Paused;
-        assert!(it.row().detail.contains("[yt-dlp]"));
-
-        it.backend = None;
         assert!(!it.row().detail.contains('['));
 
-        // Running video phases surface the active tool and live step cleanly.
+        it.state = State::Paused;
+        assert!(!it.row().detail.contains('['));
+
+        // Running video phases surface clean live steps without external tool names.
         let phase = Arc::new(ytdlp::phase::Phase::new(ytdlp::phase::INSTALLING));
-        phase.set_step("SDM", "Installing yt-dlp");
+        phase.set_step("tools", "Setting up video tools");
         it.state = State::Running(Job {
             stats: Arc::new(Stats::default()),
             cancel: CancellationToken::new(),
@@ -2555,23 +2506,52 @@ mod tests {
             resume: false,
             started_at: Instant::now(),
         });
-        assert_eq!(it.row().detail, "Installing yt-dlp… · [SDM]");
+        assert_eq!(it.row().detail, "Setting up video tools…");
 
         phase.set_stage(ytdlp::phase::EXTRACTING);
-        phase.set_step("deno", "Solving stream signature");
-        assert_eq!(it.row().detail, "Solving stream signature… · [deno]");
+        phase.set_step("stream", "Solving stream signature");
+        assert_eq!(it.row().detail, "Solving stream signature…");
 
         phase.set_stage(ytdlp::phase::MERGING);
-        phase.set_step("ffmpeg", "Merging video & audio");
-        assert_eq!(it.row().detail, "Merging video & audio… · [ffmpeg]");
+        phase.set_step("merge", "Finalizing file");
+        assert_eq!(it.row().detail, "Finalizing file…");
 
         phase.set_stage(ytdlp::phase::IDLE);
-        phase.set_step("HLS", "Fetching HLS playlist");
-        assert_eq!(it.row().detail, "Fetching HLS playlist… · [HLS]");
+        phase.set_step("playlist", "Fetching stream playlist");
+        assert_eq!(it.row().detail, "Fetching stream playlist…");
 
         phase.clear_detail();
-        it.backend = Some("HLS");
-        assert_eq!(it.row().detail, "Connecting… · [HLS]");
+        assert_eq!(it.row().detail, "Connecting…");
+    }
+
+    #[test]
+    fn smart_subtitle_rows_auto_select_and_hide_chooser_when_english_only() {
+        let sub = |lang: &str, name: &str| ytdlp::VideoSubtitleEntry {
+            lang: lang.into(),
+            name: name.into(),
+            exts: "srt".into(),
+            srt_url: Some(format!("https://example.com/{lang}.srt")),
+            vtt_url: None,
+        };
+
+        let (empty, show_empty) = build_subtitle_rows(&[]);
+        assert!(empty.is_empty());
+        assert!(!show_empty);
+
+        let (en_only, show_en) = build_subtitle_rows(&[sub("en", "English"), sub("en-US", "English (US)")]);
+        assert!(!show_en);
+        assert!(en_only[0].selected);
+        assert!(!en_only[1].selected);
+
+        let (mixed, show_mixed) = build_subtitle_rows(&[sub("es", "Spanish"), sub("en", "English")]);
+        assert!(show_mixed);
+        assert!(!mixed[0].selected);
+        assert!(mixed[1].selected);
+
+        let (non_en_only, show_non_en) = build_subtitle_rows(&[sub("ja", "Japanese"), sub("fr", "French")]);
+        assert!(show_non_en);
+        assert!(non_en_only[0].selected);
+        assert!(!non_en_only[1].selected);
     }
 
     #[test]
