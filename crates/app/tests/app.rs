@@ -38,7 +38,7 @@ fn full_flow() {
     // ---------------- first run -------------------------------------------
     {
         let ui = MainWindow::new().unwrap();
-        let app = App::install(&ui, Config { data_dir: data.clone(), ipc: false }).unwrap();
+        let app = App::install(&ui, Config { data_dir: data.to_path_buf(), ipc: false }).unwrap();
         ui.show().unwrap();
         win.dispatch_event(WindowEvent::WindowActiveChanged(true));
         ui.set_download_folder(dl.to_string_lossy().into_owned().into());
@@ -170,7 +170,7 @@ fn full_flow() {
         let hist = store::load_history(&data);
         assert!(hist.iter().any(|h| h.name == "data.bin" && h.complete));
         let ui = MainWindow::new().unwrap();
-        let _app = App::install(&ui, Config { data_dir: data.clone(), ipc: false }).unwrap();
+        let _app = App::install(&ui, Config { data_dir: data.to_path_buf(), ipc: false }).unwrap();
         ui.show().unwrap();
         let names: Vec<String> = ui.get_downloads().iter().map(|d| d.name.to_string()).collect();
         assert!(names.contains(&"data.bin".to_string()), "{names:?}");
@@ -191,7 +191,7 @@ fn full_flow() {
     {
         let fresh = tmp("app-tools-prompt");
         let ui = MainWindow::new().unwrap();
-        let app = App::install(&ui, Config { data_dir: fresh.clone(), ipc: true }).unwrap();
+        let app = App::install(&ui, Config { data_dir: fresh.to_path_buf(), ipc: true }).unwrap();
         ui.show().unwrap();
         pump_for(100);
         assert!(ui.get_tools_dialog_open(), "missing tools on first run should prompt setup dialog");
@@ -207,7 +207,7 @@ fn full_flow() {
         pump_for(500);
 
         let ui2 = MainWindow::new().unwrap();
-        let _app2 = App::install(&ui2, Config { data_dir: fresh.clone(), ipc: true }).unwrap();
+        let _app2 = App::install(&ui2, Config { data_dir: fresh.to_path_buf(), ipc: true }).unwrap();
         ui2.show().unwrap();
         pump_for(100);
         assert!(!ui2.get_tools_dialog_open(), "dismissed setup dialog must not reopen on next start");

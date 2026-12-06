@@ -127,7 +127,7 @@ fn background_downloads_bulk_actions_and_sparkline() {
         std::fs::write(data2.join("downloads.json"), b"[{\"id\": 1, \"url\": ").unwrap();
         std::fs::write(data2.join("settings.json"), b"\x00\x01 not json").unwrap();
         let ui = MainWindow::new().unwrap();
-        let _app = App::install(&ui, Config { data_dir: data2.clone(), ipc: false }).unwrap();
+        let _app = App::install(&ui, Config { data_dir: data2.to_path_buf(), ipc: false }).unwrap();
         assert_eq!(ui.get_downloads().row_count(), 0);
         assert_eq!(ui.get_default_conns(), 16, "falls back to defaults");
         // and a newly added download works normally afterwards

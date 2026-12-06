@@ -15,11 +15,32 @@ fn every_ms(ms: u64) -> u64 {
     65536 * 1000 / ms
 }
 
-fn tmp(name: &str) -> PathBuf {
+struct TempDir(PathBuf);
+
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for TempDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn tmp(name: &str) -> TempDir {
     let d = std::env::temp_dir().join(format!("sdm-test-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    d
+    TempDir(d)
 }
 
 fn req(srv: &Server, dir: &Path, conns: usize) -> Request {
@@ -88,7 +109,8 @@ async fn multi_connection_download_is_byte_exact() {
 #[tokio::test]
 async fn thirty_two_connections() {
     let srv = serve(named(40_000_000));
-    let out = fetch(&srv, &tmp("c32"), 32).await;
+    let dir = tmp("c32");
+    let out = fetch(&srv, &dir, 32).await;
     assert_eq!(std::fs::read(&out).unwrap(), expected(40_000_000));
     assert!(srv.hits() >= 32);
 }
@@ -96,7 +118,8 @@ async fn thirty_two_connections() {
 #[tokio::test]
 async fn connections_above_32_are_clamped() {
     let srv = serve(named(40_000_000));
-    let out = fetch(&srv, &tmp("c99"), 99).await;
+    let dir = tmp("c99");
+    let out = fetch(&srv, &dir, 99).await;
     assert_eq!(std::fs::read(&out).unwrap(), expected(40_000_000));
     assert!(srv.hits() <= 32 + 40, "no more than 32 at a time");
 }
@@ -104,7 +127,8 @@ async fn connections_above_32_are_clamped() {
 #[tokio::test]
 async fn idle_workers_steal_from_slow_segment() {
     let srv = serve(Cfg { bps: every_ms(30), slow_first_only: true, ..named(8_000_000) });
-    let out = fetch(&srv, &tmp("steal"), 4).await;
+    let dir = tmp("steal");
+    let out = fetch(&srv, &dir, 4).await;
     assert_eq!(std::fs::read(&out).unwrap(), expected(8_000_000));
     // 4 initial segments + at least 2 steals from the slow one
     assert!(srv.hits() >= 6, "hits = {}", srv.hits());
@@ -141,7 +165,8 @@ async fn pause_then_resume_one_connection() {
 #[tokio::test]
 async fn survives_dropped_connections() {
     let srv = serve(Cfg { drop_every: 3, ..named(10_000_000) });
-    let out = fetch(&srv, &tmp("flaky"), 4).await;
+    let dir = tmp("flaky");
+    let out = fetch(&srv, &dir, 4).await;
     assert_eq!(std::fs::read(&out).unwrap(), expected(10_000_000));
 }
 
@@ -149,7 +174,8 @@ async fn survives_dropped_connections() {
 async fn small_files_retry_too() {
     // Every response bigger than 200 KB is cut halfway: a small file must keep resuming.
     let srv = serve(Cfg { drop_every: 1, ..named(500_000) });
-    let out = fetch(&srv, &tmp("small-retry"), 8).await;
+    let dir = tmp("small-retry");
+    let out = fetch(&srv, &dir, 8).await;
     assert_eq!(std::fs::read(&out).unwrap(), expected(500_000));
     assert!(srv.hits() >= 3, "retried {} times", srv.hits());
 }
@@ -157,7 +183,8 @@ async fn small_files_retry_too() {
 #[tokio::test]
 async fn no_range_support_falls_back_to_one_connection() {
     let srv = serve(Cfg { ranges: false, ..named(5_000_000) });
-    let out = fetch(&srv, &tmp("norange"), 16).await;
+    let dir = tmp("norange");
+    let out = fetch(&srv, &dir, 16).await;
     assert_eq!(std::fs::read(&out).unwrap(), expected(5_000_000));
     assert_eq!(srv.hits(), 1, "streams the probe's response instead of asking twice");
 }
@@ -185,7 +212,8 @@ async fn explicit_target_file() {
 #[tokio::test]
 async fn pause_is_instant_while_server_is_slow_to_answer() {
     let srv = serve(Cfg { header_delay_ms: 10_000, ..named(8_000_000) });
-    let r = req(&srv, &tmp("slowhdr"), 8);
+    let dir = tmp("slowhdr");
+    let r = req(&srv, &dir, 8);
     let token = CancellationToken::new();
     let t = token.clone();
     tokio::spawn(async move {
@@ -202,7 +230,8 @@ async fn pause_is_instant_while_server_is_slow_to_answer() {
 async fn backs_off_when_server_limits_connections() {
     let srv = serve(Cfg { bps: every_ms(20), max_active: 3, retry_after: 1, ..named(8_000_000) });
     let started = Instant::now();
-    let out = fetch(&srv, &tmp("busy"), 12).await;
+    let dir = tmp("busy");
+    let out = fetch(&srv, &dir, 12).await;
     assert_eq!(std::fs::read(&out).unwrap(), expected(8_000_000));
     assert!(srv.stats.rejected.load(SeqCst) > 0, "the server should have pushed back");
     assert!(srv.stats.peak.load(SeqCst) <= 3);
@@ -212,7 +241,8 @@ async fn backs_off_when_server_limits_connections() {
 #[tokio::test]
 async fn speed_limit_is_respected() {
     let srv = serve(named(6_000_000));
-    let r = Request { limiter: Some(RateLimiter::new(2_000_000)), ..req(&srv, &tmp("limit"), 8) };
+    let dir = tmp("limit");
+    let r = Request { limiter: Some(RateLimiter::new(2_000_000)), ..req(&srv, &dir, 8) };
     let started = Instant::now();
     let out = fetch_req(&r).await.unwrap();
     let took = started.elapsed();
@@ -225,7 +255,8 @@ async fn speed_limit_is_respected() {
 async fn speed_limit_can_be_lifted_while_running() {
     let srv = serve(named(4_000_000));
     let lim = RateLimiter::new(400_000); // would take ~10 s
-    let r = Request { limiter: Some(lim.clone()), ..req(&srv, &tmp("lift"), 4) };
+    let dir = tmp("lift");
+    let r = Request { limiter: Some(lim.clone()), ..req(&srv, &dir, 4) };
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(600)).await;
         lim.set_rate(0);
@@ -249,10 +280,12 @@ async fn refuses_files_bigger_than_free_disk_space() {
 #[tokio::test]
 async fn sends_custom_headers() {
     let srv = serve(Cfg { require: Some(("X-SDM-Test".into(), "yes".into())), ..named(3_000_000) });
-    let e = fetch_req(&req(&srv, &tmp("hdr-no"), 8)).await.unwrap_err();
+    let dir_no = tmp("hdr-no");
+    let e = fetch_req(&req(&srv, &dir_no, 8)).await.unwrap_err();
     assert!(matches!(e, Error::Http(s) if s.as_u16() == 403), "{e}");
 
-    let r = Request { headers: header_map([("X-SDM-Test", "yes"), ("bad header", "x")]), ..req(&srv, &tmp("hdr-yes"), 4) };
+    let dir_yes = tmp("hdr-yes");
+    let r = Request { headers: header_map([("X-SDM-Test", "yes"), ("bad header", "x")]), ..req(&srv, &dir_yes, 4) };
     let out = fetch_req(&r).await.unwrap();
     assert_eq!(std::fs::read(&out).unwrap(), expected(3_000_000));
 }
@@ -260,7 +293,8 @@ async fn sends_custom_headers() {
 #[tokio::test]
 async fn empty_file_downloads_instead_of_failing_on_416() {
     let srv = serve(Cfg::new(0));
-    let out = fetch(&srv, &tmp("empty"), 8).await;
+    let dir = tmp("empty");
+    let out = fetch(&srv, &dir, 8).await;
     assert_eq!(std::fs::metadata(&out).unwrap().len(), 0);
     assert_eq!(out.file_name().unwrap(), "x", "named after the URL: a 416 reply carries no file name");
 }
@@ -371,7 +405,7 @@ async fn recovers_from_stalled_tail_connection() {
     let dir = tmp("stall-tail");
     let r = Request {
         connections: 4,
-        ..Request::new(format!("http://{addr}/stall.bin"), Target::Dir(dir.clone()))
+        ..Request::new(format!("http://{addr}/stall.bin"), Target::Dir(dir.to_path_buf()))
     };
     let started = Instant::now();
     let out = fetch_req(&r).await.unwrap();
@@ -448,7 +482,7 @@ async fn recovers_from_trickling_tail_connection() {
     let dir = tmp("trickle-tail");
     let r = Request {
         connections: 4,
-        ..Request::new(format!("http://{addr}/trickle.bin"), Target::Dir(dir.clone()))
+        ..Request::new(format!("http://{addr}/trickle.bin"), Target::Dir(dir.to_path_buf()))
     };
     let started = Instant::now();
     let out = fetch_req(&r).await.unwrap();
@@ -548,7 +582,7 @@ async fn probe_retries_transient_503() {
     });
 
     let dir = tmp("probe-503");
-    let out = fetch_req(&Request::new(format!("http://{addr}/item.bin"), Target::Dir(dir))).await.unwrap();
+    let out = fetch_req(&Request::new(format!("http://{addr}/item.bin"), Target::Dir(dir.to_path_buf()))).await.unwrap();
     assert_eq!(std::fs::read(&out).unwrap(), body);
     assert!(hits.load(SeqCst) >= 2);
 }
@@ -653,7 +687,7 @@ async fn transient_connect_errors_preserve_pool() {
     });
 
     let dir = tmp("transient-drop");
-    let r = Request { connections: 4, ..Request::new(format!("http://{addr}/file.bin"), Target::Dir(dir)) };
+    let r = Request { connections: 4, ..Request::new(format!("http://{addr}/file.bin"), Target::Dir(dir.to_path_buf())) };
     let out = fetch_req(&r).await.unwrap();
     assert_eq!(std::fs::read(&out).unwrap(), *body);
     assert!(
@@ -706,7 +740,7 @@ async fn mid_download_file_changed_preserves_partial_for_resume() {
     });
 
     let dir = tmp("ifrange-keep");
-    let r = Request { connections: 2, ..Request::new(format!("http://{addr}/clip.bin"), Target::Dir(dir.clone())) };
+    let r = Request { connections: 2, ..Request::new(format!("http://{addr}/clip.bin"), Target::Dir(dir.to_path_buf())) };
     let err = fetch_req(&r).await.unwrap_err();
     assert!(matches!(err, Error::FileChanged), "expected FileChanged, got {err}");
     assert!(!no_partials(&dir), "partial .part and .part.json must survive for re-validation");

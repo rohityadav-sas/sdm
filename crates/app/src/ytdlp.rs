@@ -1457,7 +1457,7 @@ fn filtered_cli_headers(headers: &[(String, String)]) -> Vec<(&str, &str)> {
         .collect()
 }
 
-fn temp_netscape_cookies(url: &str, headers: &[(String, String)]) -> Option<tempfile::TempPath> {
+fn temp_netscape_cookies_in(url: &str, headers: &[(String, String)], dir: Option<&Path>) -> Option<tempfile::TempPath> {
     let cookie_val = headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
@@ -1475,9 +1475,19 @@ fn temp_netscape_cookies(url: &str, headers: &[(String, String)]) -> Option<temp
         }
         text.push_str(&format!(".{host}\tTRUE\t/\t{secure}\t0\t{name}\t{val}\n"));
     }
-    let mut file = tempfile::Builder::new().prefix("sdm-cookies-").suffix(".txt").tempfile().ok()?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("sdm-cookies-").suffix(".txt");
+    let mut file = match dir {
+        Some(d) => builder.tempfile_in(d).ok()?,
+        None => builder.tempfile().ok()?,
+    };
     std::io::Write::write_all(&mut file, text.as_bytes()).ok()?;
     Some(file.into_temp_path())
+}
+
+#[cfg(test)]
+fn temp_netscape_cookies(url: &str, headers: &[(String, String)]) -> Option<tempfile::TempPath> {
+    temp_netscape_cookies_in(url, headers, None)
 }
 
 /// Detect dual-stack networks with blackholed IPv6 so `yt-dlp` (which tries every AAAA record
@@ -1539,8 +1549,79 @@ async fn prefer_ipv4_for_ytdlp(url: &str) -> bool {
     force_v4
 }
 
-fn apply_ytdlp_common(cmd: &mut Command, url: &str, headers: &[(String, String)], cookies: &str, force_ipv4: bool) -> Option<tempfile::TempPath> {
+struct YtdlpRunGuard {
+    _cookie: Option<tempfile::TempPath>,
+    tmp_dir: Option<PathBuf>,
+}
+
+impl Drop for YtdlpRunGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.tmp_dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Allocates an isolated, auto-cleaned scratch directory next to `ytdlp` (on the data volume,
+/// avoiding cramped `/tmp` tmpfs quotas and sweeping stale `run-*` dirs from crashed runs).
+fn prepare_ytdlp_tmp_dir(ytdlp: &Path) -> Option<PathBuf> {
+    use std::sync::atomic::AtomicU64;
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    static SWEEP_ONCE: std::sync::Once = std::sync::Once::new();
+
+    let candidates = [
+        ytdlp.parent().map(|p| p.join(".tmp")),
+        Some(crate::tools::managed_tools_dir().join(".tmp")),
+    ];
+    let mut chosen_base = None;
+    for cand in candidates.into_iter().flatten() {
+        if std::fs::create_dir_all(&cand).is_ok() {
+            chosen_base = Some(cand);
+            break;
+        }
+    }
+    let base = chosen_base?;
+
+    SWEEP_ONCE.call_once(|| {
+        let Ok(entries) = std::fs::read_dir(&base) else { return };
+        let now = std::time::SystemTime::now();
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let name_ok = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("run-"));
+            if !name_ok || !p.is_dir() {
+                continue;
+            }
+            let stale = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|mt| now.duration_since(mt).ok())
+                .is_some_and(|age| age > Duration::from_secs(3600));
+            if stale {
+                let _ = std::fs::remove_dir_all(p);
+            }
+        }
+    });
+
+    let id = SEQ.fetch_add(1, Relaxed);
+    let run_dir = base.join(format!("run-{}-{id}", std::process::id()));
+    std::fs::create_dir_all(&run_dir).ok()?;
+    Some(run_dir)
+}
+
+fn apply_ytdlp_common(
+    cmd: &mut Command,
+    ytdlp: &Path,
+    url: &str,
+    headers: &[(String, String)],
+    cookies: &str,
+    force_ipv4: bool,
+) -> YtdlpRunGuard {
     set_process_group(cmd);
+    let tmp_dir = prepare_ytdlp_tmp_dir(ytdlp);
+    if let Some(ref d) = tmp_dir {
+        cmd.env("TMPDIR", d).env("TEMP", d).env("TMP", d);
+    }
     cmd.args(["--ignore-config", "--encoding", "utf-8", "--socket-timeout", "15"]);
     if force_ipv4 {
         cmd.arg("-4");
@@ -1557,14 +1638,14 @@ fn apply_ytdlp_common(cmd: &mut Command, url: &str, headers: &[(String, String)]
         }
     } else if !c.is_empty() {
         cmd.args(["--cookies-from-browser", c]);
-    } else if let Some(guard) = temp_netscape_cookies(url, headers) {
+    } else if let Some(guard) = temp_netscape_cookies_in(url, headers, tmp_dir.as_deref()) {
         cmd.arg("--cookies").arg(&*guard);
         cookie_guard = Some(guard);
     }
     for (k, v) in filtered_cli_headers(headers) {
         cmd.args(["--add-header", &format!("{k}: {v}")]);
     }
-    cookie_guard
+    YtdlpRunGuard { _cookie: cookie_guard, tmp_dir }
 }
 
 fn set_process_group(cmd: &mut Command) {
@@ -1661,7 +1742,7 @@ async fn run_ytdlp_json_once_with_timeout(
         cmd.args(["-f", fmt]);
     }
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-    let _cookie_guard = apply_ytdlp_common(&mut cmd, url, headers, cookies, force_ipv4);
+    let _run_guard = apply_ytdlp_common(&mut cmd, ytdlp, url, headers, cookies, force_ipv4);
     cmd.arg("--").arg(url);
 
     let mut child = cmd.spawn().map_err(|e| format!("failed to run yt-dlp: {e}"))?;
@@ -1670,7 +1751,11 @@ async fn run_ytdlp_json_once_with_timeout(
     let stderr = child.stderr.take();
     let (stdout_bytes, stderr_lines, status) = tokio::select! {
         biased;
-        _ = cancel.cancelled() => return Ok(None),
+        _ = cancel.cancelled() => {
+            drop(group_guard);
+            let _ = child.wait().await;
+            return Ok(None);
+        }
         res = tokio::time::timeout(timeout, async {
             let out_fut = async {
                 let mut buf = Vec::new();
@@ -1705,7 +1790,11 @@ async fn run_ytdlp_json_once_with_timeout(
                 group_guard.0 = None;
                 inner?
             }
-            Err(_) => return Err("yt-dlp timed out while fetching video info".into()),
+            Err(_) => {
+                drop(group_guard);
+                let _ = child.wait().await;
+                return Err("yt-dlp timed out while fetching video info".into());
+            }
         }
     };
     let stderr_str = stderr_lines.join("\n");
@@ -2953,7 +3042,7 @@ async fn run_subprocess(
         cmd.args(["--limit-rate", &rate.to_string()]);
     }
     let force_ipv4 = prefer_ipv4_for_ytdlp(url).await;
-    let _cookie_guard = apply_ytdlp_common(&mut cmd, url, headers, cookies, force_ipv4);
+    let _run_guard = apply_ytdlp_common(&mut cmd, ytdlp, url, headers, cookies, force_ipv4);
     cmd.arg("-o").arg(out_tmpl);
     if has_info_file {
         cmd.arg("--load-info-json").arg(&info_path);
@@ -2999,6 +3088,8 @@ async fn run_subprocess(
             biased;
             _ = cancel.cancelled() => {
                 err_task.abort();
+                drop(group_guard);
+                let _ = child.wait().await;
                 return Ok(Outcome::Paused);
             }
             r = stdout_reader.read_until(b'\n', &mut line_buf) => r,
@@ -3054,6 +3145,8 @@ async fn run_subprocess(
         biased;
         _ = cancel.cancelled() => {
             err_task.abort();
+            drop(group_guard);
+            let _ = child.wait().await;
             return Ok(Outcome::Paused);
         }
         s = child.wait() => {
@@ -5588,5 +5681,74 @@ exit 1
         assert_eq!(exprs, vec!["616+140", "137+140", "248+140", "160+140", "140"]);
         assert_eq!(info.qualities[0].label, "1080p · Premium");
         assert_eq!(info.qualities[4].label, "Audio only · AAC");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ytdlp_subprocess_uses_isolated_tmp_dir_and_cleans_up_after_exit_and_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("sdm-yt-tmp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let ok_script = root.join("yt-dlp-ok");
+        std::fs::write(
+            &ok_script,
+            "#!/bin/sh\nmkdir -p \"$TMPDIR/_MEI_test\"\necho 'data' > \"$TMPDIR/_MEI_test/x\"\nprintf '{\"title\":\"OK\",\"TMP\":\"%s\"}\n' \"$TMPDIR\"\n",
+        )
+        .unwrap();
+        let mut p1 = std::fs::metadata(&ok_script).unwrap().permissions();
+        p1.set_mode(0o755);
+        std::fs::set_permissions(&ok_script, p1).unwrap();
+
+        let cancel = CancellationToken::new();
+        let (_ext, raw, _) = run_ytdlp_json_once_with_timeout(
+            &ok_script,
+            "https://127.0.0.1/ok",
+            None,
+            &[],
+            "",
+            false,
+            Duration::from_secs(5),
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        let used_tmp = parsed["TMP"].as_str().unwrap();
+        let expected_base = root.join(".tmp");
+        assert!(used_tmp.starts_with(expected_base.to_str().unwrap()), "expected TMPDIR under {expected_base:?}, got {used_tmp}");
+        let leftover: Vec<_> = std::fs::read_dir(&expected_base).unwrap().flatten().collect();
+        assert!(leftover.is_empty(), "run dir must be removed on completion: {leftover:?}");
+
+        let hang_script = root.join("yt-dlp-hang");
+        std::fs::write(&hang_script, "#!/bin/sh\nmkdir -p \"$TMPDIR/_MEI_hang\"\nsleep 10\n").unwrap();
+        let mut p2 = std::fs::metadata(&hang_script).unwrap().permissions();
+        p2.set_mode(0o755);
+        std::fs::set_permissions(&hang_script, p2).unwrap();
+
+        let Err(err) = run_ytdlp_json_once_with_timeout(
+            &hang_script,
+            "https://127.0.0.1/hang",
+            None,
+            &[],
+            "",
+            false,
+            Duration::from_millis(120),
+            None,
+            &cancel,
+        )
+        .await
+        else {
+            panic!("expected timeout error");
+        };
+        assert!(err.contains("timed out"), "{err}");
+        let leftover_after_timeout: Vec<_> = std::fs::read_dir(&expected_base).unwrap().flatten().collect();
+        assert!(leftover_after_timeout.is_empty(), "run dir must be removed on timeout: {leftover_after_timeout:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

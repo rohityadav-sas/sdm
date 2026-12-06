@@ -40,13 +40,13 @@ fn browser_extension_and_cli_requests() {
     let site = testkit::serve(Cfg { require: Some(("Cookie".into(), "sid=42".into())), ..Cfg::new(3_000_000) });
 
     let ui = MainWindow::new().unwrap();
-    let _app = App::install(&ui, Config { data_dir: data.clone(), ipc: true }).unwrap();
+    let _app = App::install(&ui, Config { data_dir: data.to_path_buf(), ipc: true }).unwrap();
     ui.show().unwrap();
     ui.set_download_folder(dl.to_string_lossy().as_ref().into());
 
     // a second instance for the same data dir is refused
     let ui2 = MainWindow::new().unwrap();
-    let e = App::install(&ui2, Config { data_dir: data.clone(), ipc: true }).err().expect("only one instance");
+    let e = App::install(&ui2, Config { data_dir: data.to_path_buf(), ipc: true }).err().expect("only one instance");
     assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse);
 
     // connection check from the extension popup
@@ -221,7 +221,7 @@ mod interprocess_free {
 #[test]
 fn ensure_running_launches_then_waits() {
     let dir = tmp("ipc-launch");
-    let d2 = dir.clone();
+    let d2 = dir.to_path_buf();
     let mut keep = None;
     let r = ipc::ensure_running(
         &dir,
@@ -234,7 +234,8 @@ fn ensure_running_launches_then_waits() {
     assert!(r.is_ok());
     drop(keep);
     // a failing launch is reported immediately
-    let r = ipc::ensure_running(&tmp("ipc-launch-fail"), || Err(std::io::Error::other("no such app")), Duration::from_secs(3));
+    let fail_dir = tmp("ipc-launch-fail");
+    let r = ipc::ensure_running(&fail_dir, || Err(std::io::Error::other("no such app")), Duration::from_secs(3));
     assert!(r.is_err());
 }
 
