@@ -50,9 +50,12 @@ impl RateLimiter {
         let wait = {
             let mut next = self.next.lock().unwrap();
             let now = Instant::now();
-            let start = (*next).max(now);
+            // Permit a tiny (25 ms) catch-up window so OS sleep overshoot and
+            // handler wakeups cannot accumulate permanent downward drift.
+            let floor = now.checked_sub(Duration::from_millis(25)).unwrap_or(now);
+            let start = (*next).max(floor);
             *next = start + Duration::from_secs_f64(n as f64 / rate as f64);
-            start - now
+            start.saturating_duration_since(now)
         };
         if !wait.is_zero() {
             tokio::select! {
@@ -81,5 +84,24 @@ mod tests {
 
         let cap_50m = RateLimiter::new(50 << 20);
         assert_eq!(cap_50m.slice_len(256 * 1024), 65_536);
+    }
+
+    #[tokio::test]
+    async fn acquire_holds_target_rate_accurately_under_jitter() {
+        let rate = 512 * 1024;
+        let lim = RateLimiter::new(rate);
+        let slice = lim.slice_len(64 * 1024);
+        let started = Instant::now();
+        let mut total = 0usize;
+        // 48 slices of 8 KiB = 384 KiB (~0.75s at 512 KiB/s), with 2 ms simulated work per slice.
+        for _ in 0..48 {
+            lim.acquire(slice).await;
+            total += slice;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let elapsed = started.elapsed().as_secs_f64();
+        let actual_rate = total as f64 / elapsed;
+        let err_ratio = (actual_rate - rate as f64).abs() / rate as f64;
+        assert!(err_ratio < 0.05, "expected ~{} B/s, got {:.1} B/s (err={:.2}%)", rate, actual_rate, err_ratio * 100.0);
     }
 }

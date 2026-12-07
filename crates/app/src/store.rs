@@ -5,10 +5,6 @@ use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-fn default_bg_indicator() -> i32 {
-    3
-}
-
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Settings {
     pub download_folder: String,
@@ -21,9 +17,6 @@ pub struct Settings {
     pub notifications: bool,
     /// Keep downloading after the window is closed.
     pub keep_running: bool,
-    /// Background top bar / tray indicator: 0 = Off, 1 = %, 2 = Speed, 3 = % + Speed
-    #[serde(default = "default_bg_indicator")]
-    pub bg_indicator: i32,
     /// Last window size in logical pixels (0 = default).
     pub window_width: i32,
     pub window_height: i32,
@@ -50,7 +43,6 @@ impl Default for Settings {
             clipboard: true,
             notifications: true,
             keep_running: true,
-            bg_indicator: 3,
             window_width: 0,
             window_height: 0,
             video_quality: 0,

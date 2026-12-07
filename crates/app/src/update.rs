@@ -468,12 +468,12 @@ mod tests {
         let s1 = tracker.snapshot(t0 + Duration::from_secs(1));
         assert_eq!(s1.badge, "40%");
         assert!((s1.fraction - 0.4).abs() < 0.01);
-        assert!(s1.status.contains("4.0 MB of 10.0 MB"), "status={}", s1.status);
+        assert!(s1.status.contains("4.00 MB of 10.00 MB"), "status={}", s1.status);
         assert!(s1.status.contains("left"), "expected ETA in status={}", s1.status);
 
         // 5 seconds with no new bytes triggers the Waiting for connection state.
         let s2 = tracker.snapshot(t0 + Duration::from_secs(7));
-        assert!(s2.status.starts_with("Waiting for connection… 4.0 MB of 10.0 MB"), "status={}", s2.status);
+        assert!(s2.status.starts_with("Waiting for connection… 4.00 MB of 10.00 MB"), "status={}", s2.status);
 
         p.set_stage(STAGE_VERIFYING);
         let s3 = tracker.snapshot(t0 + Duration::from_secs(7));

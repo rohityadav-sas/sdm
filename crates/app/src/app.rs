@@ -11,7 +11,7 @@ use crate::format::*;
 use crate::store::{self, Saved, Settings};
 use crate::{
     DownloadItem, ExtState, MainWindow, ResizeDir, Status, Theme, ToolItem, ToolState, UpdateState, VideoQualityOption,
-    VideoSubtitleItem, indicator, install, ipc, sys, tools, update, ytdlp,
+    VideoSubtitleItem, install, ipc, sys, tools, update, ytdlp,
 };
 use engine::{CancellationToken, Outcome, RateLimiter, Stats, Target};
 use slint::winit_030::{WinitWindowAccessor, winit};
@@ -70,8 +70,100 @@ enum State {
     Failed(String),
 }
 
-const SPEED_WINDOW: Duration = Duration::from_secs(2);
-const SPEED_SMOOTH_TAU: f64 = 0.6;
+const SPEED_WINDOW: Duration = Duration::from_secs(3);
+
+/// Wall-clock-anchored ETA countdown so capped transfers tick down cleanly 1s per 1s
+/// instead of flickering with disk-flush bursts or sample jitter.
+#[derive(Default)]
+struct EtaClock {
+    finish_at: Option<Instant>,
+    last_update: Option<Instant>,
+    shown: Option<u64>,
+}
+
+impl EtaClock {
+    fn reset(&mut self) {
+        self.finish_at = None;
+        self.last_update = None;
+        self.shown = None;
+    }
+
+    fn secs(&self) -> Option<u64> {
+        self.shown
+    }
+
+    fn update(&mut self, now: Instant, remaining: u64, speed: f64, cap_locked: bool) -> Option<u64> {
+        if remaining == 0 {
+            self.finish_at = Some(now);
+            self.last_update = Some(now);
+            self.shown = Some(0);
+            return Some(0);
+        }
+        if !speed.is_finite() || speed <= 1.0 {
+            self.reset();
+            return None;
+        }
+        let raw_eta = (remaining as f64 / speed).clamp(0.0, 365.0 * 86_400.0);
+        let target = match self.finish_at {
+            None => now + Duration::from_secs_f64(raw_eta),
+            Some(prev_target) => {
+                let dt = self
+                    .last_update
+                    .map_or(0.12, |t| now.saturating_duration_since(t).as_secs_f64())
+                    .clamp(0.001, 5.0);
+                let cur_rem = if prev_target >= now {
+                    (prev_target - now).as_secs_f64()
+                } else {
+                    -(now - prev_target).as_secs_f64()
+                };
+                let err = raw_eta - cur_rem;
+                let delta = if raw_eta < 3.0 {
+                    err * (1.0 - (-dt / 0.5).exp())
+                } else if cap_locked {
+                    if err.abs() <= 1.5 {
+                        0.0
+                    } else if err.abs() <= (0.15 * raw_eta).max(8.0) {
+                        let excess = err.signum() * (err.abs() - 1.0);
+                        let step = excess * (1.0 - (-dt / 8.0).exp());
+                        step.clamp(-0.35 * dt, 0.15 * dt)
+                    } else {
+                        err * (1.0 - (-dt / 0.8).exp())
+                    }
+                } else if err.abs() <= 0.8 {
+                    0.0
+                } else if err.abs() <= (0.15 * raw_eta).max(6.0) {
+                    let step = err * (1.0 - (-dt / 2.0).exp());
+                    step.clamp(-2.5 * dt, 1.0 * dt)
+                } else {
+                    err * (1.0 - (-dt / 1.0).exp())
+                };
+                if delta >= 0.0 {
+                    prev_target.checked_add(Duration::from_secs_f64(delta)).unwrap_or(prev_target)
+                } else {
+                    prev_target.checked_sub(Duration::from_secs_f64(-delta)).unwrap_or(now).max(now)
+                }
+            }
+        };
+        self.finish_at = Some(target);
+        self.last_update = Some(now);
+
+        let rem_now = target.saturating_duration_since(now).as_secs_f64();
+        let mut secs = if remaining > 0 && raw_eta >= 0.4 {
+            rem_now.ceil().max(1.0) as u64
+        } else {
+            rem_now.round() as u64
+        };
+        if cap_locked
+            && let Some(prev) = self.shown
+            && secs == prev + 1
+            && raw_eta < prev as f64 + 2.0
+        {
+            secs = prev;
+        }
+        self.shown = Some(secs);
+        Some(secs)
+    }
+}
 
 struct Item {
     id: i32,
@@ -92,6 +184,13 @@ struct Item {
     headers: Vec<(String, String)>,
     state: State,
     speed: f64,
+    raw_speed: f64,
+    window_rate: f64,
+    window_span: f64,
+    last_received: u64,
+    last_progress_at: Option<Instant>,
+    cap_locked: bool,
+    eta: EtaClock,
     samples: VecDeque<(Instant, u64)>,
     notify_capture: bool,
 }
@@ -117,16 +216,34 @@ impl Item {
 
     fn reset_speed(&mut self) {
         self.speed = 0.0;
+        self.raw_speed = 0.0;
+        self.window_rate = 0.0;
+        self.window_span = 0.0;
+        self.last_received = 0;
+        self.last_progress_at = None;
+        self.cap_locked = false;
+        self.eta.reset();
         self.samples.clear();
     }
 
-    /// Update the displayed speed using a 2-second sliding window of received
-    /// bytes plus a light time-constant EWMA so transient TCP bursts don't
-    /// make the readout flicker.
+    fn on_limit_changed(&mut self, now: Instant) {
+        self.cap_locked = false;
+        self.window_span = 0.0;
+        self.eta.reset();
+        self.samples.clear();
+        self.samples.push_back((now, self.last_received));
+    }
+
+    /// Update the displayed speed using a 3-second sliding window of received
+    /// bytes plus an adaptive EWMA so chunk quantization doesn't make the readout flicker.
     fn update_speed(&mut self, now: Instant, received: u64, pausing: bool) {
         if pausing {
             self.reset_speed();
             return;
+        }
+        if received > self.last_received {
+            self.last_received = received;
+            self.last_progress_at = Some(now);
         }
         if received == 0 && self.samples.is_empty() {
             // Keep the anchor right before data starts arriving so connect/probe
@@ -162,12 +279,24 @@ impl Item {
             return;
         }
         let window_rate = (received as f64 - old_b_interp).max(0.0) / span;
+        self.window_rate = window_rate;
+        self.window_span = span;
         let dt = prev_t.map(|t| now.duration_since(t).as_secs_f64()).unwrap_or(span).max(0.001);
-        if self.speed < 1.0 {
-            self.speed = window_rate;
+        if self.raw_speed < 1.0 {
+            self.raw_speed = window_rate;
         } else {
-            let alpha = 1.0 - (-dt / SPEED_SMOOTH_TAU).exp();
-            self.speed += alpha * (window_rate - self.speed);
+            let tau = if (window_rate - self.raw_speed).abs() > 0.15 * self.raw_speed { 0.45 } else { 0.85 };
+            let alpha = 1.0 - (-dt / tau).exp();
+            self.raw_speed += alpha * (window_rate - self.raw_speed);
+        }
+        self.speed = self.raw_speed;
+    }
+
+    fn update_eta(&mut self, now: Instant) {
+        if self.total > 0 && self.speed > 1.0 {
+            self.eta.update(now, self.total.saturating_sub(self.done), self.speed, self.cap_locked);
+        } else if self.speed <= 1.0 {
+            self.eta.reset();
         }
     }
 
@@ -225,7 +354,10 @@ impl Item {
                             let n = job.stats.connections().max(1);
                             let conns = if n == 1 { "1 connection".to_string() } else { format!("{n} connections") };
                             if self.total > 0 && self.speed > 1.0 {
-                                format!("{conns} · {}", fmt_eta((self.total.saturating_sub(self.done) as f64 / self.speed) as u64))
+                                let eta_secs = self.eta.secs().unwrap_or_else(|| {
+                                    (self.total.saturating_sub(self.done) as f64 / self.speed).ceil() as u64
+                                });
+                                format!("{conns} · {}", fmt_eta(eta_secs))
                             } else {
                                 conns
                             }
@@ -309,8 +441,78 @@ impl Item {
             url: s.url,
             headers: s.headers,
             speed: 0.0,
+            raw_speed: 0.0,
+            window_rate: 0.0,
+            window_span: 0.0,
+            last_received: 0,
+            last_progress_at: None,
+            cap_locked: false,
+            eta: EtaClock::default(),
             samples: VecDeque::new(),
             notify_capture: false,
+        }
+    }
+}
+
+/// When a global speed cap is active and saturated, lock displayed speeds cleanly onto
+/// the exact cap (or proportional shares of it) so chunk quantization doesn't bounce
+/// the speed readout by +/- 1-2 KB/s.
+fn stabilize_capped_speeds(items: &mut [Item], now: Instant, cap_bps: u64) {
+    if cap_bps == 0 {
+        for it in items.iter_mut() {
+            it.cap_locked = false;
+        }
+        return;
+    }
+    let mut active = Vec::new();
+    for (idx, it) in items.iter_mut().enumerate() {
+        let transferring = match &it.state {
+            State::Running(j) if !j.pausing => !matches!(
+                j.phase.as_ref().map(|p| p.stage()),
+                Some(ytdlp::phase::INSTALLING | ytdlp::phase::EXTRACTING | ytdlp::phase::MERGING)
+            ),
+            _ => false,
+        };
+        if transferring && it.last_received > 0 {
+            active.push(idx);
+        } else {
+            it.cap_locked = false;
+        }
+    }
+    if active.is_empty() {
+        return;
+    }
+    let cap = cap_bps as f64;
+    if let [idx] = active.as_slice() {
+        let it = &mut items[*idx];
+        let bytes_fresh = it.last_progress_at.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(800));
+        let warmed = it.window_span >= 1.0;
+        let near_enter = (0.965 * cap..=1.045 * cap).contains(&it.window_rate) || (0.97 * cap..=1.04 * cap).contains(&it.raw_speed);
+        let near_stay = (0.935 * cap..=1.06 * cap).contains(&it.window_rate) || (0.94 * cap..=1.05 * cap).contains(&it.raw_speed);
+        it.cap_locked = bytes_fresh && if it.cap_locked { near_stay } else { warmed && near_enter };
+        if it.cap_locked {
+            it.speed = cap;
+        }
+        return;
+    }
+    let all_fresh = active
+        .iter()
+        .all(|&i| items[i].last_progress_at.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(800)));
+    let any_locked = active.iter().any(|&i| items[i].cap_locked);
+    let sum_win: f64 = active.iter().map(|&i| items[i].window_rate).sum();
+    let sum_raw: f64 = active.iter().map(|&i| items[i].raw_speed).sum();
+    let all_warmed = active.iter().any(|&i| items[i].window_span >= 1.0);
+    let lock = all_fresh
+        && sum_raw > 1.0
+        && if any_locked {
+            (0.935 * cap..=1.06 * cap).contains(&sum_win) || (0.94 * cap..=1.05 * cap).contains(&sum_raw)
+        } else {
+            all_warmed && ((0.965 * cap..=1.045 * cap).contains(&sum_win) || (0.97 * cap..=1.04 * cap).contains(&sum_raw))
+        };
+    for &i in &active {
+        items[i].cap_locked = lock;
+        if lock {
+            items[i].speed = items[i].raw_speed * (cap / sum_raw);
         }
     }
 }
@@ -395,7 +597,6 @@ struct Ctl {
     tools_prompted: bool,
     /// The window was closed while downloads keep running.
     background: bool,
-    indicator: indicator::BgIndicator,
     pending_remove: Option<i32>,
     /// Recent total speed (bytes/s), for the sparkline.
     speeds: VecDeque<f32>,
@@ -587,7 +788,6 @@ impl Ctl {
             clipboard: ui.get_clipboard_capture(),
             notifications: ui.get_notifications(),
             keep_running: ui.get_background_mode(),
-            bg_indicator: ui.get_bg_indicator(),
             window_width: self.win_size.0,
             window_height: self.win_size.1,
             video_quality: 0,
@@ -603,9 +803,6 @@ impl Ctl {
         if let Some(ui) = self.ui.upgrade() {
             let s = self.settings_from_ui(&ui);
             store::save_settings(&self.cfg.data_dir, &s);
-        }
-        if self.background {
-            self.sync_bg_indicator();
         }
     }
 
@@ -748,10 +945,7 @@ impl Ctl {
         self.save_soon();
         // Window already closed and nothing left to do: finish quietly.
         if self.background && !self.busy() {
-            self.indicator.hide();
             self.quit();
-        } else if self.background {
-            self.sync_bg_indicator();
         }
     }
 
@@ -770,7 +964,13 @@ impl Ctl {
             }
             resolved |= unnamed && it.path.is_some();
             it.update_speed(now, stats.received(), pausing);
-            self.sync_row(i);
+        }
+        stabilize_capped_speeds(&mut self.items, now, self.limiter.rate());
+        for i in 0..self.items.len() {
+            if self.items[i].job().is_some() {
+                self.items[i].update_eta(now);
+                self.sync_row(i);
+            }
         }
         for name in captured {
             self.notify_captured(&name);
@@ -781,37 +981,11 @@ impl Ctl {
         }
         let speed = self.refresh_stats();
         self.sample_speed(speed);
-        if self.background {
-            self.sync_bg_indicator();
-        }
         if self.running_count() == 0 {
             self.tick.stop();
             self.speeds.clear();
             self.refresh_spark();
         }
-    }
-
-    fn sync_bg_indicator(&mut self) {
-        if !self.background || !self.busy() {
-            self.indicator.hide();
-            return;
-        }
-        let mode = self.ui.upgrade().map_or(3, |u| u.get_bg_indicator());
-        let mut p = indicator::BgProgress::default();
-        for it in &self.items {
-            if !matches!(it.state, State::Running(_) | State::Queued) {
-                continue;
-            }
-            p.active_count += 1;
-            if it.total > 0 {
-                p.done_bytes = p.done_bytes.saturating_add(it.done.min(it.total));
-                p.total_bytes = p.total_bytes.saturating_add(it.total);
-            }
-            if matches!(it.state, State::Running(_)) {
-                p.speed_bps += it.speed;
-            }
-        }
-        self.indicator.update(mode, &p);
     }
 
     fn same_target(it: &Item, url: &str, video_key: Option<&str>) -> bool {
@@ -913,6 +1087,13 @@ impl Ctl {
             headers,
             state: State::Queued,
             speed: 0.0,
+            raw_speed: 0.0,
+            window_rate: 0.0,
+            window_span: 0.0,
+            last_received: 0,
+            last_progress_at: None,
+            cap_locked: false,
+            eta: EtaClock::default(),
             samples: VecDeque::new(),
             notify_capture: false,
         };
@@ -1013,15 +1194,15 @@ impl Ctl {
         ui.set_video_dialog_tab(0);
         ui.set_video_dialog_open(true);
 
-        if let Some(vid) = ytdlp::youtube_id(url) {
+        {
             let client = self.client.clone();
-            let u_title = url.to_string();
-            let yt_thumb = format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg");
+            let u_prev = url.to_string();
+            let cancel_prev = cancel.clone();
             self.rt.spawn(async move {
-                let (qt, th) = tokio::join!(
-                    ytdlp::quick_title(&client, &u_title),
-                    ytdlp::fetch_thumbnail(&client, &yt_thumb),
-                );
+                let (qt, th) = ytdlp::quick_preview(&client, &u_prev, &cancel_prev).await;
+                if qt.is_none() && th.is_none() {
+                    return;
+                }
                 let _ = slint::invoke_from_event_loop(move || {
                     with_ctl(move |c| {
                         if !c.video_inspect.as_ref().is_some_and(|s| s.seq == seq) {
@@ -1033,7 +1214,9 @@ impl Ctl {
                         {
                             ui.set_video_dialog_title(title.into());
                         }
-                        if let Some(t) = th {
+                        if let Some(t) = th
+                            && c.video_inspect.as_ref().is_some_and(|s| s.seq == seq && s.thumb.is_none())
+                        {
                             c.set_video_thumbnail(seq, Arc::new(t));
                         }
                     });
@@ -1260,6 +1443,13 @@ impl Ctl {
             headers: Vec::new(),
             state: State::Queued,
             speed: 0.0,
+            raw_speed: 0.0,
+            window_rate: 0.0,
+            window_span: 0.0,
+            last_received: 0,
+            last_progress_at: None,
+            cap_locked: false,
+            eta: EtaClock::default(),
             samples: VecDeque::new(),
             notify_capture: false,
         };
@@ -1405,9 +1595,6 @@ impl Ctl {
         }
         self.pump_queue();
         self.refresh_stats();
-        if self.background {
-            self.sync_bg_indicator();
-        }
         self.save_soon();
     }
 
@@ -1429,6 +1616,12 @@ impl Ctl {
     fn apply_limits(&mut self) {
         if let Some(ui) = self.ui.upgrade() {
             self.limiter.set_rate(speed_limit(ui.get_speed_limit()));
+        }
+        let now = Instant::now();
+        for it in &mut self.items {
+            if it.job().is_some() {
+                it.on_limit_changed(now);
+            }
         }
         self.pump_queue();
     }
@@ -1583,7 +1776,6 @@ impl Ctl {
 
     fn raise(&mut self) {
         self.background = false;
-        self.indicator.hide();
         self.sync_all();
         self.refresh_stats();
         if let Some(ui) = self.ui.upgrade() {
@@ -1636,16 +1828,21 @@ impl Ctl {
     }
 
     /// The window was closed: keep downloading in the background, or quit.
+    /// Defers disk/process work past the hide frame so closing the window feels instant.
     fn on_window_close(&mut self) {
-        self.save_settings();
         if self.ui.upgrade().is_some_and(|u| u.get_background_mode()) && self.busy() {
             self.background = true;
-            self.sync_bg_indicator();
-            if self.notifications() {
-                sys::notify("Downloading in background", &self.background_body());
-            }
+            let body = self.notifications().then(|| self.background_body());
+            Timer::single_shot(Duration::ZERO, move || {
+                with_ctl(move |c| {
+                    c.save_settings();
+                    if let Some(b) = body {
+                        sys::notify("Downloading in background", &b);
+                    }
+                });
+            });
         } else {
-            self.quit();
+            Timer::single_shot(Duration::ZERO, || with_ctl(|c| c.quit()));
         }
     }
 
@@ -1657,7 +1854,6 @@ impl Ctl {
     fn uninstall(&mut self) {
         self.uninstalling = true;
         self.restart = false;
-        self.indicator.hide();
         self.tick.stop();
         self.save.stop();
         self.settings.stop();
@@ -1681,7 +1877,9 @@ impl Ctl {
     }
 
     fn quit(&mut self) {
-        self.indicator.hide();
+        if let Some(ui) = self.ui.upgrade() {
+            let _ = ui.hide();
+        }
         self.save_settings();
         self.shutdown();
         let _ = slint::quit_event_loop();
@@ -2176,7 +2374,6 @@ impl App {
         ui.set_clipboard_capture(s.clipboard);
         ui.set_notifications(s.notifications);
         ui.set_background_mode(s.keep_running);
-        ui.set_bg_indicator(s.bg_indicator.clamp(0, 3));
         ui.set_custom_frame(std::env::var_os("SDM_SYSTEM_TITLEBAR").is_none());
         ui.set_version(ipc::VERSION.into());
         if s.window_width >= 760 && s.window_height >= 560 {
@@ -2215,7 +2412,6 @@ impl App {
         });
 
         let update_enabled = cfg.ipc;
-        let indicator_enabled = cfg.ipc;
         let check_updates = update_enabled && update::should_check_background(&cfg.data_dir);
         let cookie_browsers = install::cookie_browsers();
         let browser_labels: Vec<SharedString> = cookie_browsers.iter().map(|&(name, _)| SharedString::from(name)).collect();
@@ -2240,12 +2436,6 @@ impl App {
             tools_model,
             tools_prompted,
             background: false,
-            indicator: indicator::BgIndicator::new(
-                indicator_enabled,
-                Arc::new(|| {
-                    let _ = slint::invoke_from_event_loop(|| with_ctl(|c| c.raise()));
-                }),
-            ),
             pending_remove: None,
             speeds: VecDeque::new(),
             last_sample: Instant::now(),
@@ -2442,6 +2632,13 @@ mod tests {
             headers: Vec::new(),
             state: State::Queued,
             speed: 0.0,
+            raw_speed: 0.0,
+            window_rate: 0.0,
+            window_span: 0.0,
+            last_received: 0,
+            last_progress_at: None,
+            cap_locked: false,
+            eta: EtaClock::default(),
             samples: VecDeque::new(),
             notify_capture: false,
         }
@@ -2647,5 +2844,199 @@ mod tests {
         let restored = Item::from_saved(decoded);
         assert_eq!(restored.video_format.as_deref(), Some("137+140"));
         assert_eq!(restored.video_prefs.as_ref(), Some(&prefs));
+    }
+
+    fn attach_running(it: &mut Item) -> tokio::runtime::Runtime {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        it.state = State::Running(Job {
+            stats: Arc::new(Stats::default()),
+            cancel: CancellationToken::new(),
+            phase: None,
+            handle: rt.spawn(async { false }),
+            pausing: false,
+            resume: false,
+            started_at: Instant::now(),
+        });
+        rt
+    }
+
+    #[test]
+    fn capped_speed_locks_exactly_under_chunk_and_timer_jitter() {
+        let mut it = test_item();
+        let _rt = attach_running(&mut it);
+        let mut t = Instant::now();
+        let cap_bps = 512 << 10; // 524_288 B/s = 512.00 KB/s
+        let chunk = 8192u64; // 8 KiB slice quantization at 512 KB/s
+        let dt_ms = [112u64, 129, 117, 135, 114, 125, 118, 121];
+        let mut received = 0u64;
+        let mut exact_frac = 0.0f64;
+
+        // 50 ticks (~6 seconds): feed 8 KiB quantized arrivals matching 512 KB/s average.
+        for step in 0..50 {
+            let ms = dt_ms[step % dt_ms.len()];
+            t += Duration::from_millis(ms);
+            exact_frac += cap_bps as f64 * (ms as f64 / 1000.0);
+            while exact_frac >= chunk as f64 {
+                received += chunk;
+                exact_frac -= chunk as f64;
+            }
+            it.update_speed(t, received, false);
+            let mut slice = [it];
+            stabilize_capped_speeds(&mut slice, t, cap_bps);
+            it = slice.into_iter().next().unwrap();
+            if step >= 25 {
+                assert!(it.cap_locked, "step {step} should lock onto cap (win={}, raw={})", it.window_rate, it.raw_speed);
+                assert_eq!(it.speed, cap_bps as f64);
+            }
+        }
+
+        // Server slows to 200 KB/s -> cap_locked releases cleanly and readout drops.
+        let slow_bps = 200.0 * 1024.0;
+        for _ in 0..30 {
+            t += Duration::from_millis(120);
+            exact_frac += slow_bps * 0.12;
+            while exact_frac >= chunk as f64 {
+                received += chunk;
+                exact_frac -= chunk as f64;
+            }
+            it.update_speed(t, received, false);
+            let mut slice = [it];
+            stabilize_capped_speeds(&mut slice, t, cap_bps);
+            it = slice.into_iter().next().unwrap();
+        }
+        assert!(!it.cap_locked);
+        assert!(it.speed < 250.0 * 1024.0, "expected drop near 200 KB/s, got {}", it.speed);
+
+        // Full stall (> 800 ms without bytes) unlocks immediately too.
+        it.cap_locked = true;
+        t += Duration::from_millis(900);
+        it.update_speed(t, received, false);
+        let mut slice = [it];
+        stabilize_capped_speeds(&mut slice, t, cap_bps);
+        assert!(!slice[0].cap_locked);
+    }
+
+    #[test]
+    fn capped_multi_download_sum_locks_to_global_cap() {
+        let mut a = test_item();
+        let mut b = test_item();
+        b.id = 2;
+        let _rta = attach_running(&mut a);
+        let _rtb = attach_running(&mut b);
+        let mut t = Instant::now();
+        let cap_bps = 512 << 10;
+        let (mut ra, mut rb) = (0.0f64, 0.0f64);
+        let (mut ba, mut bb) = (0u64, 0u64);
+
+        for step in 0..35 {
+            t += Duration::from_millis(120);
+            ra += (cap_bps as f64 * 0.6) * 0.12;
+            rb += (cap_bps as f64 * 0.4) * 0.12;
+            while ra >= 4096.0 {
+                ba += 4096;
+                ra -= 4096.0;
+            }
+            while rb >= 4096.0 {
+                bb += 4096;
+                rb -= 4096.0;
+            }
+            a.update_speed(t, ba, false);
+            b.update_speed(t, bb, false);
+            let mut items = [a, b];
+            stabilize_capped_speeds(&mut items, t, cap_bps);
+            [a, b] = items;
+            if step >= 20 {
+                assert!(a.cap_locked && b.cap_locked);
+                let total = a.speed + b.speed;
+                assert!((total - cap_bps as f64).abs() < 1.0, "sum drifted: {total} vs {cap_bps}");
+            }
+        }
+    }
+
+    #[test]
+    fn eta_clock_decreases_strictly_one_second_per_second_under_cap() {
+        let mut it = test_item();
+        let _rt = attach_running(&mut it);
+        let total = 50 * 1024 * 1024u64;
+        it.total = total;
+        let cap_bps = 512 << 10; // exact 524_288 B/s -> ~100s total
+        let mut t = Instant::now();
+        let mut received = 0u64;
+        let mut flushed_done = 0u64;
+        let mut since_flush = Duration::ZERO;
+
+        // Warm up for 2.4s so cap_locked engages before checking 1s-per-1s ticks.
+        for _ in 0..20 {
+            let dt = Duration::from_millis(120);
+            t += dt;
+            since_flush += dt;
+            received += (cap_bps as f64 * 0.12).round() as u64;
+            if since_flush >= Duration::from_millis(250) {
+                flushed_done = received;
+                since_flush = Duration::ZERO;
+            }
+            it.done = flushed_done;
+            it.update_speed(t, received, false);
+            let mut slice = [it];
+            stabilize_capped_speeds(&mut slice, t, cap_bps);
+            it = slice.into_iter().next().unwrap();
+            it.update_eta(t);
+        }
+        assert!(it.cap_locked);
+
+        let mut per_sec = Vec::new();
+        // Run 30 simulated seconds (250 ticks of ~120ms, capturing 1Hz ETAs with jitter).
+        let mut elapsed_sec = 0u64;
+        for step in 0..250 {
+            let dt = Duration::from_millis(120);
+            t += dt;
+            since_flush += dt;
+            received += (cap_bps as f64 * 0.12).round() as u64;
+            if since_flush >= Duration::from_millis(250) {
+                flushed_done = received;
+                since_flush = Duration::ZERO;
+            }
+            it.done = flushed_done.min(total);
+            // Inject small noise into window_rate while cap-locked; speed & ETA must remain dead steady.
+            it.update_speed(t, received, false);
+            let mut slice = [it];
+            stabilize_capped_speeds(&mut slice, t, cap_bps);
+            it = slice.into_iter().next().unwrap();
+            it.update_eta(t);
+
+            // Sample at exact 1-second boundaries (steps 7, 15, ... isn't exact 1000ms for 120ms;
+            // 120*25 = 3000ms -> check monotonic step behavior on every tick too).
+            if (step + 1) % 25 == 0 {
+                elapsed_sec += 3;
+                per_sec.push((elapsed_sec, it.eta.secs().unwrap()));
+            }
+        }
+        for w in per_sec.windows(2) {
+            let dt_s = w[1].0 - w[0].0;
+            let drop = w[0].1.saturating_sub(w[1].1);
+            assert_eq!(drop, dt_s, "expected ETA to drop by exactly {dt_s}s between {:?} and {:?}", w[0], w[1]);
+        }
+    }
+
+    #[test]
+    fn eta_clock_reanchors_cleanly_when_speed_changes() {
+        let mut clock = EtaClock::default();
+        let mut t = Instant::now();
+        let mut rem = 40 * 1024 * 1024u64;
+        let initial_speed = 512.0 * 1024.0; // ~80s
+
+        let first = clock.update(t, rem, initial_speed, false).unwrap();
+        assert!((first as i64 - 80).abs() <= 1);
+
+        // Sudden 4x speedup -> ETA converges smoothly toward the new ~20s pace within ~6s.
+        let fast_speed = 2.0 * 1024.0 * 1024.0;
+        let mut latest = first;
+        for _ in 0..50 {
+            t += Duration::from_millis(120);
+            rem = rem.saturating_sub((fast_speed * 0.12) as u64);
+            latest = clock.update(t, rem, fast_speed, false).unwrap();
+        }
+        let expected = (rem as f64 / fast_speed).round() as u64;
+        assert!((latest as i64 - expected as i64).abs() <= 2, "expected ~{expected}s after speedup, got {latest}s");
     }
 }

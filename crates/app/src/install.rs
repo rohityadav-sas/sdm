@@ -435,14 +435,84 @@ mod desktop {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn remove_ext_from_gsettings_list(cur: &str, uuid: &str) -> Option<String> {
+    let trimmed = cur.trim();
+    if !trimmed.contains(uuid) {
+        return None;
+    }
+    let inner = trimmed.strip_prefix('[')?.strip_suffix(']')?;
+    let kept: Vec<&str> = inner
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| {
+            let unquoted = entry.trim_matches(|c| c == '\'' || c == '"');
+            !entry.is_empty() && unquoted != uuid
+        })
+        .collect();
+    Some(format!("[{}]", kept.join(", ")))
+}
+
+#[cfg(target_os = "linux")]
+fn remove_ext_gsettings_key(key: &str, uuid: &str) {
+    use std::process::Stdio;
+    let Ok(out) = std::process::Command::new("gsettings")
+        .args(["get", "org.gnome.shell", key])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let cur = String::from_utf8_lossy(&out.stdout);
+    if let Some(updated) = remove_ext_from_gsettings_list(&cur, uuid) {
+        let _ = std::process::Command::new("gsettings")
+            .args(["set", "org.gnome.shell", key, &updated])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// Remove any previously installed GNOME Shell top-bar indicator extension and status file.
+#[cfg(target_os = "linux")]
+pub fn cleanup_legacy_gnome_extension() {
+    use std::process::Stdio;
+    const UUID: &str = "sdm-indicator@rohityadav-sas";
+    let _ = std::process::Command::new("gnome-extensions")
+        .args(["disable", UUID])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = std::process::Command::new("gnome-extensions")
+        .args(["uninstall", UUID])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if let Some(dir) = dirs::data_local_dir().map(|d| d.join("gnome-shell/extensions").join(UUID)) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    remove_ext_gsettings_key("enabled-extensions", UUID);
+    remove_ext_gsettings_key("disabled-extensions", UUID);
+    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
+        let _ = std::fs::remove_file(PathBuf::from(dir).join("sdm-status.json"));
+    }
+    let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
+    let _ = std::fs::remove_file(format!("/tmp/sdm-status-{user}.json"));
+}
+
 /// Launcher entry + icons (Linux only; other systems have no such thing for a bare binary).
 pub fn install_desktop(exe: &Path) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         desktop::install(exe)?;
-        if crate::indicator::is_gnome_session() {
-            let _ = crate::indicator::install_gnome_extension();
-        }
+        cleanup_legacy_gnome_extension();
     }
     let _ = exe;
     Ok(())
@@ -452,7 +522,7 @@ pub fn uninstall_desktop() {
     #[cfg(target_os = "linux")]
     {
         desktop::uninstall();
-        crate::indicator::uninstall_gnome_extension();
+        cleanup_legacy_gnome_extension();
     }
 }
 
@@ -503,5 +573,24 @@ mod tests {
         assert!(cr.join("content.js").exists());
         assert!(ff.join("content.js").exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn removes_legacy_gnome_extension_from_gsettings_list() {
+        const UUID: &str = "sdm-indicator@rohityadav-sas";
+        assert_eq!(remove_ext_from_gsettings_list("['other@ext', 'third@ext']", UUID), None);
+        assert_eq!(
+            remove_ext_from_gsettings_list("['sdm-indicator@rohityadav-sas']", UUID).as_deref(),
+            Some("[]")
+        );
+        assert_eq!(
+            remove_ext_from_gsettings_list("['a@b', 'sdm-indicator@rohityadav-sas', 'c@d']", UUID).as_deref(),
+            Some("['a@b', 'c@d']")
+        );
+        assert_eq!(
+            remove_ext_from_gsettings_list("['sdm-indicator@rohityadav-sas', 'c@d']", UUID).as_deref(),
+            Some("['c@d']")
+        );
     }
 }

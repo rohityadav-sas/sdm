@@ -29,7 +29,7 @@ fn fmt_scaled(b: f64, decimals: usize) -> String {
 }
 
 pub fn fmt_size(b: u64) -> String {
-    fmt_scaled(b as f64, 1)
+    fmt_scaled(b as f64, 2)
 }
 
 pub fn fmt_speed(bps: f64) -> String {
@@ -118,9 +118,9 @@ mod tests {
         assert!(!is_http_link("javascript:alert(1)") && !is_http_link("ftp://a.com/x") && !is_http_link("https://"));
         assert_eq!(kind_of("movie.MKV"), FileKind::Video);
         assert_eq!(kind_of("iso"), FileKind::Other);
-        assert_eq!(fmt_size(1536), "1.5 KB");
+        assert_eq!(fmt_size(1536), "1.50 KB");
         assert_eq!(fmt_size(10), "10 B");
-        assert_eq!(fmt_size(2u64 << 40), "2.0 TB");
+        assert_eq!(fmt_size(2u64 << 40), "2.00 TB");
         assert_eq!(fmt_speed(0.0), "0 B/s");
         assert_eq!(fmt_speed(1536.0), "1.50 KB/s");
         assert_eq!(fmt_speed(5_892_997.0), "5.62 MB/s");

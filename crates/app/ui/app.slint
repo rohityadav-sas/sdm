@@ -81,7 +81,6 @@ export component MainWindow inherits Window {
     in-out property <bool> notifications: true;
     in property <ExtState> ext-state;
     in-out property <bool> background-mode: true;
-    in-out property <int> bg-indicator: 3;
     in property <string> speed-path;
     in property <string> speed-fill;
     in-out property <bool> dialog-open: false;
@@ -179,7 +178,6 @@ export component MainWindow inherits Window {
     changed clipboard-capture => { root.settings-changed(); }
     changed notifications => { root.settings-changed(); }
     changed background-mode => { root.settings-changed(); }
-    changed bg-indicator => { root.settings-changed(); }
     changed max-active => { root.settings-changed(); root.limits-changed(); }
     changed speed-limit => { root.settings-changed(); root.limits-changed(); }
     changed page => { root.page-changed(root.page); }
@@ -418,7 +416,6 @@ export component MainWindow inherits Window {
                             clipboard <=> root.clipboard-capture;
                             notify <=> root.notifications;
                             keep-running <=> root.background-mode;
-                            bg-indicator <=> root.bg-indicator;
                             theme-mode <=> Theme.mode;
                             tools: root.tools;
                             tools-any-missing: root.tools-any-missing;

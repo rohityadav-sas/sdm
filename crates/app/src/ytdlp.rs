@@ -1465,6 +1465,449 @@ pub async fn inspect_with_phase(
     Ok(Some(info))
 }
 
+const PREVIEW_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+fn html_unescape(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
+fn clean_preview_title(raw: &str) -> Option<String> {
+    let first_line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let collapsed = html_unescape(first_line).split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    if collapsed.chars().count() <= 140 {
+        Some(collapsed)
+    } else {
+        let mut s: String = collapsed.chars().take(139).collect();
+        s.push('…');
+        Some(s)
+    }
+}
+
+fn valid_http_url(u: &str) -> Option<String> {
+    let parsed = engine::Url::parse(u.trim()).ok()?;
+    matches!(parsed.scheme(), "http" | "https").then(|| parsed.to_string())
+}
+
+fn twitter_status_id(url: &str) -> Option<String> {
+    let parsed = engine::Url::parse(url.trim()).ok()?;
+    let host = parsed.host_str()?;
+    if !["x.com", "twitter.com", "fxtwitter.com", "vxtwitter.com"].iter().any(|d| host_matches(host, d)) {
+        return None;
+    }
+    let mut segs = parsed.path_segments()?;
+    while let Some(seg) = segs.next() {
+        if matches!(seg, "status" | "statuses") {
+            let id = segs.next()?.trim();
+            if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
+                return Some(id.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn format_tweet_title(author: Option<&str>, text: Option<&str>) -> Option<String> {
+    let body = text.and_then(clean_preview_title);
+    let author = author.and_then(clean_preview_title);
+    match (author, body) {
+        (Some(a), Some(b)) => clean_preview_title(&format!("{a} - {b}")),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn parse_twitter_syndication_preview(body: &[u8]) -> (Option<String>, Option<String>) {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return (None, None);
+    };
+    let thumb = v
+        .get("video")
+        .and_then(|x| x.get("poster"))
+        .and_then(|x| x.as_str())
+        .and_then(valid_http_url)
+        .or_else(|| {
+            v.get("mediaDetails")?
+                .as_array()?
+                .iter()
+                .find_map(|m| m.get("media_url_https")?.as_str().and_then(valid_http_url))
+        })
+        .or_else(|| {
+            v.get("photos")?
+                .as_array()?
+                .iter()
+                .find_map(|p| p.get("url")?.as_str().and_then(valid_http_url))
+        });
+    let author = v.get("user").and_then(|u| u.get("name")).and_then(|n| n.as_str());
+    let text = v.get("text").and_then(|t| t.as_str());
+    (format_tweet_title(author, text), thumb)
+}
+
+fn parse_fxtwitter_preview(body: &[u8]) -> (Option<String>, Option<String>) {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return (None, None);
+    };
+    let Some(t) = v.get("tweet") else {
+        return (None, None);
+    };
+    let thumb = t
+        .get("media")
+        .and_then(|m| {
+            m.get("videos")
+                .and_then(|vs| vs.as_array())
+                .and_then(|arr| arr.iter().find_map(|x| x.get("thumbnail_url")?.as_str().and_then(valid_http_url)))
+                .or_else(|| {
+                    m.get("photos")
+                        .and_then(|ps| ps.as_array())
+                        .and_then(|arr| arr.iter().find_map(|x| x.get("url")?.as_str().and_then(valid_http_url)))
+                })
+                .or_else(|| {
+                    m.get("all").and_then(|a| a.as_array()).and_then(|arr| {
+                        arr.iter().find_map(|x| {
+                            x.get("thumbnail_url")
+                                .or_else(|| x.get("url"))
+                                .and_then(|u| u.as_str())
+                                .and_then(valid_http_url)
+                        })
+                    })
+                })
+        });
+    let author = t.get("author").and_then(|a| a.get("name")).and_then(|n| n.as_str());
+    let text = t.get("text").and_then(|x| x.as_str());
+    (format_tweet_title(author, text), thumb)
+}
+
+fn parse_oembed_preview(body: &[u8]) -> (Option<String>, Option<String>) {
+    #[derive(Deserialize)]
+    struct OEmbed {
+        title: Option<String>,
+        thumbnail_url: Option<String>,
+    }
+    let Ok(parsed) = serde_json::from_slice::<OEmbed>(body) else {
+        return (None, None);
+    };
+    let title = parsed.title.as_deref().and_then(clean_preview_title);
+    let thumb = parsed.thumbnail_url.as_deref().and_then(valid_http_url);
+    (title, thumb)
+}
+
+fn parse_reddit_json_preview(body: &[u8]) -> (Option<String>, Option<String>) {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return (None, None);
+    };
+    let Some(data) = v
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|p| p.get("data"))
+        .and_then(|d| d.get("children"))
+        .and_then(|c| c.as_array())
+        .and_then(|c| c.first())
+        .and_then(|item| item.get("data"))
+    else {
+        return (None, None);
+    };
+    let title = data.get("title").and_then(|t| t.as_str()).and_then(clean_preview_title);
+    let thumb = data
+        .get("preview")
+        .and_then(|p| p.get("images"))
+        .and_then(|imgs| imgs.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|img| img.get("source"))
+        .and_then(|s| s.get("url"))
+        .and_then(|u| u.as_str())
+        .map(html_unescape)
+        .and_then(|u| valid_http_url(&u))
+        .or_else(|| {
+            data.get("media_metadata")?.as_object()?.values().find_map(|entry| {
+                entry
+                    .get("s")
+                    .and_then(|s| s.get("u").or_else(|| s.get("gif")))
+                    .and_then(|u| u.as_str())
+                    .map(html_unescape)
+                    .and_then(|u| valid_http_url(&u))
+            })
+        })
+        .or_else(|| data.get("thumbnail").and_then(|t| t.as_str()).and_then(valid_http_url));
+    (title, thumb)
+}
+
+fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return None;
+    }
+    h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn parse_html_attrs(tag: &str) -> Vec<(String, String)> {
+    let mut attrs = Vec::new();
+    let bytes = tag.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && !bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let k_start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_' | b':')) {
+            i += 1;
+        }
+        if k_start == i {
+            break;
+        }
+        let key = tag[k_start..i].to_ascii_lowercase();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let val = if matches!(bytes[i], b'"' | b'\'') {
+            let quote = bytes[i];
+            i += 1;
+            let v_start = i;
+            while i < bytes.len() && bytes[i] != quote {
+                i += 1;
+            }
+            let slice = &tag[v_start..i];
+            if i < bytes.len() {
+                i += 1;
+            }
+            slice
+        } else {
+            let v_start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                i += 1;
+            }
+            &tag[v_start..i]
+        };
+        attrs.push((key, html_unescape(val)));
+    }
+    attrs
+}
+
+fn parse_html_head_preview(base_url: &str, html: &str) -> (Option<String>, Option<String>) {
+    let head = find_ascii_ci(html, "</head>").map_or(html, |end| &html[..end]);
+    let mut og_secure: Option<String> = None;
+    let mut og_image: Option<String> = None;
+    let mut tw_image: Option<String> = None;
+    let mut tw_image_src: Option<String> = None;
+    let mut og_title: Option<String> = None;
+    let mut tw_title: Option<String> = None;
+
+    let mut pos = 0usize;
+    while let Some(rel) = find_ascii_ci(&head[pos..], "<meta") {
+        let start = pos + rel + 5;
+        if head.as_bytes().get(start).is_some_and(|b| !b.is_ascii_whitespace()) {
+            pos = start;
+            continue;
+        }
+        let Some(gt) = head[start..].find('>') else { break };
+        let attrs = parse_html_attrs(&head[start..start + gt]);
+        let key = attrs
+            .iter()
+            .find(|(k, _)| k == "property" || k == "name")
+            .map(|(_, v)| v.trim().to_ascii_lowercase());
+        let content = attrs.iter().find(|(k, _)| k == "content").map(|(_, v)| v.trim());
+        if let (Some(k), Some(c)) = (key, content)
+            && !c.is_empty()
+        {
+            match k.as_str() {
+                "og:image:secure_url" if og_secure.is_none() => og_secure = Some(c.to_string()),
+                "og:image" if og_image.is_none() => og_image = Some(c.to_string()),
+                "twitter:image" if tw_image.is_none() => tw_image = Some(c.to_string()),
+                "twitter:image:src" if tw_image_src.is_none() => tw_image_src = Some(c.to_string()),
+                "og:title" if og_title.is_none() => og_title = clean_preview_title(c),
+                "twitter:title" if tw_title.is_none() => tw_title = clean_preview_title(c),
+                _ => {}
+            }
+        }
+        pos = start + gt + 1;
+    }
+
+    let tag_title = find_ascii_ci(head, "<title").and_then(|s| {
+        let open_end = head[s..].find('>')? + s + 1;
+        let close = find_ascii_ci(&head[open_end..], "</title>")?;
+        clean_preview_title(&head[open_end..open_end + close])
+    });
+    let title = og_title.or(tw_title).or(tag_title);
+
+    let base = engine::Url::parse(base_url).ok();
+    let thumb = og_secure
+        .or(og_image)
+        .or(tw_image)
+        .or(tw_image_src)
+        .and_then(|raw| match valid_http_url(&raw) {
+            Some(abs) => Some(abs),
+            None => base.as_ref()?.join(raw.trim()).ok().and_then(|u| valid_http_url(u.as_str())),
+        });
+    (title, thumb)
+}
+
+async fn fetch_preview_json(client: &Client, url: &str) -> Option<Vec<u8>> {
+    let resp = tokio::time::timeout(
+        Duration::from_millis(2500),
+        client.get(url).header("user-agent", PREVIEW_UA).send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = tokio::time::timeout(Duration::from_millis(2500), resp.bytes()).await.ok()?.ok()?;
+    (bytes.len() <= 1024 * 1024).then(|| bytes.to_vec())
+}
+
+async fn fetch_head_preview(client: &Client, url: &str) -> (Option<String>, Option<String>) {
+    let Ok(Ok(mut resp)) = tokio::time::timeout(
+        Duration::from_millis(3500),
+        client
+            .get(url.trim())
+            .header("user-agent", PREVIEW_UA)
+            .header("accept", "text/html,application/xhtml+xml,*/*;q=0.8")
+            .send(),
+    )
+    .await
+    else {
+        return (None, None);
+    };
+    if !resp.status().is_success() {
+        return (None, None);
+    }
+    let is_html = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_none_or(|ct| {
+            let ct = ct.to_ascii_lowercase();
+            ct.contains("text/html") || ct.contains("application/xhtml")
+        });
+    if !is_html {
+        return (None, None);
+    }
+    let final_url = resp.url().to_string();
+    let mut buf = Vec::with_capacity(16 * 1024);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(3500);
+    while buf.len() < 96 * 1024 {
+        let Ok(Ok(chunk)) = tokio::time::timeout_at(deadline, resp.chunk()).await else { break };
+        let Some(c) = chunk else { break };
+        buf.extend_from_slice(&c);
+        let text = String::from_utf8_lossy(&buf);
+        if find_ascii_ci(&text, "</head>").is_some() {
+            return parse_html_head_preview(&final_url, &text);
+        }
+    }
+    parse_html_head_preview(&final_url, &String::from_utf8_lossy(&buf))
+}
+
+async fn quick_preview_meta(client: &Client, url: &str) -> (Option<String>, Option<String>) {
+    let trimmed = url.trim();
+    if let Some(tid) = twitter_status_id(trimmed) {
+        let syn_url = format!("https://cdn.syndication.twimg.com/tweet-result?id={tid}&token=a");
+        if let Some(bytes) = fetch_preview_json(client, &syn_url).await {
+            let (title, thumb) = parse_twitter_syndication_preview(&bytes);
+            if thumb.is_some() {
+                return (title, thumb);
+            }
+            let fx_url = format!("https://api.fxtwitter.com/status/{tid}");
+            if let Some(fx_bytes) = fetch_preview_json(client, &fx_url).await {
+                let (fx_title, fx_thumb) = parse_fxtwitter_preview(&fx_bytes);
+                return (fx_title.or(title), fx_thumb);
+            }
+            return (title, None);
+        }
+        let fx_url = format!("https://api.fxtwitter.com/status/{tid}");
+        if let Some(fx_bytes) = fetch_preview_json(client, &fx_url).await {
+            return parse_fxtwitter_preview(&fx_bytes);
+        }
+        return (None, None);
+    }
+
+    let host = engine::Url::parse(trimmed)
+        .ok()
+        .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
+        .unwrap_or_default();
+
+    let oembed_endpoint = if host_matches(&host, "dailymotion.com") || host_matches(&host, "dai.ly") {
+        engine::Url::parse_with_params("https://www.dailymotion.com/services/oembed", &[("format", "json"), ("url", trimmed)]).ok()
+    } else if host_matches(&host, "vimeo.com") {
+        engine::Url::parse_with_params("https://vimeo.com/api/oembed.json", &[("url", trimmed)]).ok()
+    } else if host_matches(&host, "tiktok.com") {
+        engine::Url::parse_with_params("https://www.tiktok.com/oembed", &[("url", trimmed)]).ok()
+    } else {
+        None
+    };
+
+    if let Some(ep) = oembed_endpoint
+        && let Some(bytes) = fetch_preview_json(client, ep.as_str()).await
+    {
+        let (title, thumb) = parse_oembed_preview(&bytes);
+        if thumb.is_some() {
+            return (title, thumb);
+        }
+        let (ht_title, ht_thumb) = fetch_head_preview(client, trimmed).await;
+        return (title.or(ht_title), ht_thumb);
+    }
+
+    if (host_matches(&host, "reddit.com") || host_matches(&host, "redd.it"))
+        && let Ok(parsed) = engine::Url::parse(trimmed)
+        && parsed.path().contains("/comments/")
+    {
+        let path = parsed.path().trim_end_matches('/');
+        let json_url = format!("https://www.reddit.com{path}.json?raw_json=1");
+        if let Some(bytes) = fetch_preview_json(client, &json_url).await {
+            let (title, thumb) = parse_reddit_json_preview(&bytes);
+            if thumb.is_some() {
+                return (title, thumb);
+            }
+            let (ht_title, ht_thumb) = fetch_head_preview(client, trimmed).await;
+            return (title.or(ht_title), ht_thumb);
+        }
+    }
+
+    fetch_head_preview(client, trimmed).await
+}
+
+/// Fast non-blocking title + thumbnail preview while full `yt-dlp -J` runs.
+pub async fn quick_preview(client: &Client, url: &str, cancel: &CancellationToken) -> (Option<String>, Option<ThumbData>) {
+    if let Some(vid) = youtube_id(url) {
+        let thumb_url = format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg");
+        return tokio::select! {
+            biased;
+            _ = cancel.cancelled() => (None, None),
+            res = async { tokio::join!(quick_title(client, url), fetch_thumbnail(client, &thumb_url)) } => res,
+        };
+    }
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => (None, None),
+        res = async {
+            let (title, thumb_url) = quick_preview_meta(client, url).await;
+            let thumb = match thumb_url {
+                Some(u) => fetch_thumbnail(client, &u).await,
+                None => None,
+            };
+            (title, thumb)
+        } => res,
+    }
+}
+
 /// Fetch and decode a thumbnail URL into UI pixels plus container-ready JPEG/PNG bytes.
 pub async fn fetch_thumbnail(client: &Client, url: &str) -> Option<ThumbData> {
     let resp = tokio::time::timeout(Duration::from_secs(10), client.get(url).send()).await.ok()?.ok()?;
@@ -5921,6 +6364,111 @@ exit 1
         assert_eq!(info.qualities[0].size, crate::format::fmt_size(10_554_336));
         assert_eq!(info.qualities[1].label, "720p · H.264");
         assert_eq!(info.qualities[1].size, crate::format::fmt_size(2_411_724));
+        srv.abort();
+    }
+
+    #[test]
+    fn quick_preview_parsers_handle_twitter_reddit_oembed_and_opengraph() {
+        assert_eq!(
+            twitter_status_id("https://x.com/zeroxtlt/status/2129259504483119604/video/1").as_deref(),
+            Some("2129259504483119604")
+        );
+        assert_eq!(
+            twitter_status_id("https://twitter.com/i/statuses/987654321?s=20").as_deref(),
+            Some("987654321")
+        );
+        assert_eq!(twitter_status_id("https://example.com/status/123"), None);
+
+        let syn = br#"{
+            "text": "Introducing Forge &amp; Rust\nMore details",
+            "user": {"name": "Thomas"},
+            "video": {"poster": "https://pbs.twimg.com/thumb.jpg"}
+        }"#;
+        let (t, img) = parse_twitter_syndication_preview(syn);
+        assert_eq!(t.as_deref(), Some("Thomas - Introducing Forge & Rust"));
+        assert_eq!(img.as_deref(), Some("https://pbs.twimg.com/thumb.jpg"));
+
+        let fx = br#"{
+            "tweet": {
+                "text": "Fx video post",
+                "author": {"name": "Alice"},
+                "media": {"videos": [{"thumbnail_url": "https://pbs.twimg.com/fx.jpg"}]}
+            }
+        }"#;
+        let (t, img) = parse_fxtwitter_preview(fx);
+        assert_eq!(t.as_deref(), Some("Alice - Fx video post"));
+        assert_eq!(img.as_deref(), Some("https://pbs.twimg.com/fx.jpg"));
+
+        let oembed = br#"{"title":"Episode 6 &quot;Live&quot;","thumbnail_url":"https://s1.dmcdn.net/v/123/x720"}"#;
+        let (t, img) = parse_oembed_preview(oembed);
+        assert_eq!(t.as_deref(), Some("Episode 6 \"Live\""));
+        assert_eq!(img.as_deref(), Some("https://s1.dmcdn.net/v/123/x720"));
+
+        let reddit = br#"[{"data":{"children":[{"data":{
+            "title":"Cool clip &amp; more",
+            "thumbnail":"self",
+            "preview":{"images":[{"source":{"url":"https://preview.redd.it/clip.jpg?width=640&amp;auto=webp"}}]}
+        }}]}}]"#;
+        let (t, img) = parse_reddit_json_preview(reddit);
+        assert_eq!(t.as_deref(), Some("Cool clip & more"));
+        assert_eq!(img.as_deref(), Some("https://preview.redd.it/clip.jpg?width=640&auto=webp"));
+
+        let reddit_sentinel = br#"[{"data":{"children":[{"data":{"title":"Text post","thumbnail":"default"}}]}}]"#;
+        assert_eq!(parse_reddit_json_preview(reddit_sentinel), (Some("Text post".into()), None));
+
+        // OpenGraph reversed attributes, single quotes, relative URL, and <title> fallback.
+        let html = r#"
+            <html><head>
+              <meta content='/assets/poster.jpg?v=1' property='og:image'>
+              <TITLE>Fallback &amp; Title</TITLE>
+            </head><body></body></html>
+        "#;
+        let (t, img) = parse_html_head_preview("https://cdn.example.com/watch/42", html);
+        assert_eq!(t.as_deref(), Some("Fallback & Title"));
+        assert_eq!(img.as_deref(), Some("https://cdn.example.com/assets/poster.jpg?v=1"));
+    }
+
+    #[tokio::test]
+    async fn quick_preview_fetches_opengraph_title_and_thumbnail_from_local_server() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1x1 PNG.
+        let png_bytes: Vec<u8> = vec![
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01,
+            0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41,
+            0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49,
+            0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let png = png_bytes.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("");
+                    if path == "/thumb.png" {
+                        let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", png.len());
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&png).await;
+                    } else {
+                        let body = "<html><head><meta property=\"og:title\" content=\"Demo Clip\"><meta property=\"og:image\" content=\"/thumb.png\"></head><body>hello</body></html>";
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let client = engine::client().unwrap();
+        let cancel = CancellationToken::new();
+        let (title, thumb) = quick_preview(&client, &format!("http://{addr}/watch/123"), &cancel).await;
+        assert_eq!(title.as_deref(), Some("Demo Clip"));
+        let thumb = thumb.expect("thumbnail decoded");
+        assert_eq!((thumb.width, thumb.height), (1, 1));
         srv.abort();
     }
 }

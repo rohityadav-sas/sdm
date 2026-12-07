@@ -157,7 +157,6 @@ export component PreferencesPage inherits Rectangle {
     in-out property <bool> clipboard: true;
     in-out property <bool> notify: true;
     in-out property <bool> keep-running: true;
-    in-out property <int> bg-indicator: 3;
     in-out property <int> theme-mode: 0;
     in property <[ToolItem]> tools;
     in property <bool> tools-any-missing: false;
@@ -211,14 +210,6 @@ export component PreferencesPage inherits Rectangle {
             Row {
                 title: "Continue downloading when closed";
                 Toggle { checked <=> root.keep-running; }
-            }
-            Row {
-                title: "Top bar indicator";
-                Segmented {
-                    width: 280px;
-                    options: ["Off", "%", "Speed", "% + Speed"];
-                    current <=> root.bg-indicator;
-                }
             }
         }
 
