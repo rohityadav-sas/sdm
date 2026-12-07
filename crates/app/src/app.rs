@@ -11,7 +11,7 @@ use crate::format::*;
 use crate::store::{self, Saved, Settings};
 use crate::{
     DownloadItem, ExtState, MainWindow, ResizeDir, Status, Theme, ToolItem, ToolState, UpdateState, VideoQualityOption,
-    VideoSubtitleItem, install, ipc, sys, tools, update, ytdlp,
+    VideoSubtitleItem, indicator, install, ipc, sys, tools, update, ytdlp,
 };
 use engine::{CancellationToken, Outcome, RateLimiter, Stats, Target};
 use slint::winit_030::{WinitWindowAccessor, winit};
@@ -395,6 +395,8 @@ struct Ctl {
     tools_prompted: bool,
     /// The window was closed while downloads keep running.
     background: bool,
+    indicator: indicator::BgIndicator,
+    pending_remove: Option<i32>,
     /// Recent total speed (bytes/s), for the sparkline.
     speeds: VecDeque<f32>,
     last_sample: Instant,
@@ -585,6 +587,7 @@ impl Ctl {
             clipboard: ui.get_clipboard_capture(),
             notifications: ui.get_notifications(),
             keep_running: ui.get_background_mode(),
+            bg_indicator: ui.get_bg_indicator(),
             window_width: self.win_size.0,
             window_height: self.win_size.1,
             video_quality: 0,
@@ -600,6 +603,9 @@ impl Ctl {
         if let Some(ui) = self.ui.upgrade() {
             let s = self.settings_from_ui(&ui);
             store::save_settings(&self.cfg.data_dir, &s);
+        }
+        if self.background {
+            self.sync_bg_indicator();
         }
     }
 
@@ -742,7 +748,10 @@ impl Ctl {
         self.save_soon();
         // Window already closed and nothing left to do: finish quietly.
         if self.background && !self.busy() {
+            self.indicator.hide();
             self.quit();
+        } else if self.background {
+            self.sync_bg_indicator();
         }
     }
 
@@ -772,11 +781,37 @@ impl Ctl {
         }
         let speed = self.refresh_stats();
         self.sample_speed(speed);
+        if self.background {
+            self.sync_bg_indicator();
+        }
         if self.running_count() == 0 {
             self.tick.stop();
             self.speeds.clear();
             self.refresh_spark();
         }
+    }
+
+    fn sync_bg_indicator(&mut self) {
+        if !self.background || !self.busy() {
+            self.indicator.hide();
+            return;
+        }
+        let mode = self.ui.upgrade().map_or(3, |u| u.get_bg_indicator());
+        let mut p = indicator::BgProgress::default();
+        for it in &self.items {
+            if !matches!(it.state, State::Running(_) | State::Queued) {
+                continue;
+            }
+            p.active_count += 1;
+            if it.total > 0 {
+                p.done_bytes = p.done_bytes.saturating_add(it.done.min(it.total));
+                p.total_bytes = p.total_bytes.saturating_add(it.total);
+            }
+            if matches!(it.state, State::Running(_)) {
+                p.speed_bps += it.speed;
+            }
+        }
+        self.indicator.update(mode, &p);
     }
 
     fn same_target(it: &Item, url: &str, video_key: Option<&str>) -> bool {
@@ -1312,11 +1347,39 @@ impl Ctl {
         }
     }
 
+    fn request_remove(&mut self, id: i32) {
+        let Some(i) = self.idx(id) else { return };
+        let Some(ui) = self.ui.upgrade() else { return };
+        let it = &self.items[i];
+        let has_file = matches!(it.state, State::Done { .. }) && it.path.as_ref().is_some_and(|p| p.exists());
+        self.pending_remove = Some(id);
+        ui.set_delete_dialog_name(it.name.as_str().into());
+        ui.set_delete_dialog_has_file(has_file);
+        ui.set_delete_dialog_file(false);
+        ui.set_delete_dialog_open(true);
+    }
+
+    fn confirm_remove(&mut self, delete_file: bool) {
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_delete_dialog_open(false);
+        }
+        if let Some(id) = self.pending_remove.take() {
+            self.remove_with_options(id, delete_file);
+        }
+    }
+
     fn remove(&mut self, id: i32) {
+        self.remove_with_options(id, false);
+    }
+
+    fn remove_with_options(&mut self, id: i32, delete_file: bool) {
         let Some(i) = self.idx(id) else { return };
         let it = self.items.remove(i);
         self.model.remove(i);
-        // Unfinished downloads take their partial files with them; finished files stay.
+        if self.pending_remove == Some(id) {
+            self.pending_remove = None;
+        }
+        // Unfinished downloads take their partial files with them; finished files stay unless deleted explicitly.
         let is_video = it.video_quality.is_some();
         match it.state {
             State::Running(job) => {
@@ -1328,11 +1391,23 @@ impl Ctl {
                     }
                 });
             }
-            State::Done { .. } => {}
+            State::Done { .. } => {
+                if delete_file
+                    && let Some(p) = it.path.as_ref().filter(|p| p.exists())
+                {
+                    match std::fs::remove_file(p) {
+                        Ok(()) => self.toast("Deleted file"),
+                        Err(_) => self.toast("Couldn't delete file"),
+                    }
+                }
+            }
             _ => it.path.iter().for_each(|p| if is_video { ytdlp::cleanup(p); } else { engine::discard(p); }),
         }
         self.pump_queue();
         self.refresh_stats();
+        if self.background {
+            self.sync_bg_indicator();
+        }
         self.save_soon();
     }
 
@@ -1508,6 +1583,7 @@ impl Ctl {
 
     fn raise(&mut self) {
         self.background = false;
+        self.indicator.hide();
         self.sync_all();
         self.refresh_stats();
         if let Some(ui) = self.ui.upgrade() {
@@ -1564,6 +1640,7 @@ impl Ctl {
         self.save_settings();
         if self.ui.upgrade().is_some_and(|u| u.get_background_mode()) && self.busy() {
             self.background = true;
+            self.sync_bg_indicator();
             if self.notifications() {
                 sys::notify("Downloading in background", &self.background_body());
             }
@@ -1580,6 +1657,7 @@ impl Ctl {
     fn uninstall(&mut self) {
         self.uninstalling = true;
         self.restart = false;
+        self.indicator.hide();
         self.tick.stop();
         self.save.stop();
         self.settings.stop();
@@ -1603,6 +1681,7 @@ impl Ctl {
     }
 
     fn quit(&mut self) {
+        self.indicator.hide();
         self.save_settings();
         self.shutdown();
         let _ = slint::quit_event_loop();
@@ -2097,6 +2176,7 @@ impl App {
         ui.set_clipboard_capture(s.clipboard);
         ui.set_notifications(s.notifications);
         ui.set_background_mode(s.keep_running);
+        ui.set_bg_indicator(s.bg_indicator.clamp(0, 3));
         ui.set_custom_frame(std::env::var_os("SDM_SYSTEM_TITLEBAR").is_none());
         ui.set_version(ipc::VERSION.into());
         if s.window_width >= 760 && s.window_height >= 560 {
@@ -2134,7 +2214,9 @@ impl App {
             filtered.reset();
         });
 
-        let check_updates = cfg.ipc && update::should_check_background(&cfg.data_dir);
+        let update_enabled = cfg.ipc;
+        let indicator_enabled = cfg.ipc;
+        let check_updates = update_enabled && update::should_check_background(&cfg.data_dir);
         let cookie_browsers = install::cookie_browsers();
         let browser_labels: Vec<SharedString> = cookie_browsers.iter().map(|&(name, _)| SharedString::from(name)).collect();
         ui.set_cookie_browsers(ModelRc::new(VecModel::from(browser_labels)));
@@ -2158,6 +2240,13 @@ impl App {
             tools_model,
             tools_prompted,
             background: false,
+            indicator: indicator::BgIndicator::new(
+                indicator_enabled,
+                Arc::new(|| {
+                    let _ = slint::invoke_from_event_loop(|| with_ctl(|c| c.raise()));
+                }),
+            ),
+            pending_remove: None,
             speeds: VecDeque::new(),
             last_sample: Instant::now(),
             pending_update: None,
@@ -2176,7 +2265,15 @@ impl App {
         ctl.borrow().refresh_stats();
         ctl.borrow().sync_tools_summary();
         if check_updates {
-            ctl.borrow().update_timer.start(TimerMode::SingleShot, Duration::from_secs(4), || {
+            Timer::single_shot(Duration::from_secs(4), || {
+                with_ctl(|c| {
+                    c.check_update(true);
+                    c.check_all_tools(true);
+                })
+            });
+        }
+        if update_enabled {
+            ctl.borrow().update_timer.start(TimerMode::Repeated, Duration::from_secs(6 * 3600), || {
                 with_ctl(|c| {
                     c.check_update(true);
                     c.check_all_tools(true);
@@ -2205,6 +2302,8 @@ impl App {
             on_cancel_video_dialog => |c| c.cancel_video_dialog();
             on_paste_requested => |c| c.paste();
             on_toggle => |c, id| c.toggle(id);
+            on_request_remove => |c, id| c.request_remove(id);
+            on_confirm_remove => |c, delete_file| c.confirm_remove(delete_file);
             on_remove => |c, id| c.remove(id);
             on_open_folder => |c, id| c.open_folder(id);
             on_open_file => |c, id| c.open_file(id);

@@ -438,14 +438,22 @@ mod desktop {
 /// Launcher entry + icons (Linux only; other systems have no such thing for a bare binary).
 pub fn install_desktop(exe: &Path) -> io::Result<()> {
     #[cfg(target_os = "linux")]
-    desktop::install(exe)?;
+    {
+        desktop::install(exe)?;
+        if crate::indicator::is_gnome_session() {
+            let _ = crate::indicator::install_gnome_extension();
+        }
+    }
     let _ = exe;
     Ok(())
 }
 
 pub fn uninstall_desktop() {
     #[cfg(target_os = "linux")]
-    desktop::uninstall();
+    {
+        desktop::uninstall();
+        crate::indicator::uninstall_gnome_extension();
+    }
 }
 
 #[cfg(test)]

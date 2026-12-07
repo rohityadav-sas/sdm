@@ -339,13 +339,13 @@ fn verify_and_swap(file: &Path, sha256: &str, progress: Option<&UpdateProgress>)
     self_replace::self_replace(file).context("Could not replace the executable")
 }
 
-/// Have 6 hours passed since the last background check?
+/// Have 15 minutes passed since the last background check?
 pub fn should_check_background(data_dir: &Path) -> bool {
     std::fs::metadata(data_dir.join(".last_update_check"))
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.elapsed().ok())
-        .is_none_or(|e| e >= Duration::from_secs(6 * 3600))
+        .is_none_or(|e| e >= Duration::from_secs(15 * 60))
 }
 
 pub fn touch_update_check(data_dir: &Path) {

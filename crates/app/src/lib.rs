@@ -2,6 +2,7 @@ slint::include_modules!();
 pub mod app;
 pub mod format;
 pub mod host;
+pub mod indicator;
 pub mod install;
 pub mod ipc;
 pub mod store;

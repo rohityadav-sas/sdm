@@ -3,7 +3,7 @@ import { Theme } from "theme.slint";
 import { DownloadItem, Status, FileKind, UpdateState, ExtState, ResizeDir, VideoQualityOption, VideoSubtitleItem, ToolItem, ToolState } from "types.slint";
 import { IconButton, Button, Entry, Card, SidebarItem, MenuItem, MenuButton, TipState } from "components.slint";
 import { DownloadRow } from "row.slint";
-import { AddDialog, VideoDialog, ToolsSetupDialog, UninstallDialog, Toast } from "overlays.slint";
+import { AddDialog, VideoDialog, ToolsSetupDialog, UninstallDialog, DeleteDialog, Toast } from "overlays.slint";
 import { PreferencesPage, ExtensionPage } from "pages.slint";
 
 export { Theme, DownloadItem, Status, FileKind, UpdateState, ExtState, ResizeDir, VideoQualityOption, VideoSubtitleItem, ToolItem, ToolState }
@@ -81,10 +81,15 @@ export component MainWindow inherits Window {
     in-out property <bool> notifications: true;
     in property <ExtState> ext-state;
     in-out property <bool> background-mode: true;
+    in-out property <int> bg-indicator: 3;
     in property <string> speed-path;
     in property <string> speed-fill;
     in-out property <bool> dialog-open: false;
     in-out property <bool> uninstall-dialog-open: false;
+    in-out property <bool> delete-dialog-open: false;
+    in-out property <string> delete-dialog-name;
+    in-out property <bool> delete-dialog-has-file: false;
+    in-out property <bool> delete-dialog-file: false;
     in-out property <string> dialog-url;
     in-out property <int> dialog-quality: 0;
     in-out property <bool> dialog-is-video: false;
@@ -145,6 +150,8 @@ export component MainWindow inherits Window {
     callback toggle(int);
     callback open-folder(int);
     callback copy-link(int);
+    callback request-remove(int);
+    callback confirm-remove(bool);
     callback remove(int);
     callback browse-folder();
     callback open-file(int);
@@ -172,6 +179,7 @@ export component MainWindow inherits Window {
     changed clipboard-capture => { root.settings-changed(); }
     changed notifications => { root.settings-changed(); }
     changed background-mode => { root.settings-changed(); }
+    changed bg-indicator => { root.settings-changed(); }
     changed max-active => { root.settings-changed(); root.limits-changed(); }
     changed speed-limit => { root.settings-changed(); root.limits-changed(); }
     changed page => { root.page-changed(root.page); }
@@ -246,6 +254,8 @@ export component MainWindow inherits Window {
                 }
                 if (event.text == Key.Escape) {
                     root.dialog-open = false;
+                    root.delete-dialog-open = false;
+                    root.uninstall-dialog-open = false;
                     root.cancel-video-dialog();
                     return accept;
                 }
@@ -381,7 +391,7 @@ export component MainWindow inherits Window {
                                             toggle => { root.toggle(item.id); }
                                             open-folder => { root.open-folder(item.id); }
                                             copy-link => { root.copy-link(item.id); }
-                                            remove => { root.remove(item.id); }
+                                            remove => { root.request-remove(item.id); }
                                             open-file => { root.open-file(item.id); }
                                             copy-error => { root.write-clipboard(item.detail); root.show-toast("Error copied"); }
                                         }
@@ -408,6 +418,7 @@ export component MainWindow inherits Window {
                             clipboard <=> root.clipboard-capture;
                             notify <=> root.notifications;
                             keep-running <=> root.background-mode;
+                            bg-indicator <=> root.bg-indicator;
                             theme-mode <=> Theme.mode;
                             tools: root.tools;
                             tools-any-missing: root.tools-any-missing;
@@ -523,6 +534,19 @@ export component MainWindow inherits Window {
         confirm => {
             root.uninstall-dialog-open = false;
             root.uninstall-app();
+        }
+    }
+
+    DeleteDialog {
+        x: 0; y: 0; width: root.width; height: root.height;
+        open <=> root.delete-dialog-open;
+        item-name: root.delete-dialog-name;
+        has-file: root.delete-dialog-has-file;
+        delete-file <=> root.delete-dialog-file;
+        close => { root.delete-dialog-open = false; }
+        confirm(del) => {
+            root.delete-dialog-open = false;
+            root.confirm-remove(del);
         }
     }
 

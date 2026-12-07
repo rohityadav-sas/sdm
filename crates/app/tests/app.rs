@@ -67,6 +67,33 @@ fn full_flow() {
         pump_until(30, "second copy", || ui.get_downloads().row_count() == 2 && status(&ui, 0) == Some(Status::Done));
         assert_eq!(files_in(&dl), vec!["data (1).bin", "data.bin"]);
 
+        // request_remove opens confirmation dialog: confirm(false) keeps disk file, confirm(true) deletes it
+        let copy1_id = ui.get_downloads().row_data(0).unwrap().id;
+        ui.invoke_request_remove(copy1_id);
+        assert!(ui.get_delete_dialog_open());
+        assert!(ui.get_delete_dialog_has_file());
+        assert!(!ui.get_delete_dialog_file());
+        ui.invoke_confirm_remove(false);
+        pump_for(50);
+        assert!(!ui.get_delete_dialog_open());
+        assert!(dl.join("data (1).bin").exists(), "confirm_remove(false) must keep finished file on disk");
+
+        let copy0_id = ui.get_downloads().row_data(0).unwrap().id;
+        ui.invoke_request_remove(copy0_id);
+        assert!(ui.get_delete_dialog_open());
+        ui.invoke_confirm_remove(true);
+        pump_for(50);
+        assert!(!ui.get_delete_dialog_open());
+        assert!(!dl.join("data.bin").exists(), "confirm_remove(true) must delete finished file from disk");
+        let _ = std::fs::remove_file(dl.join("data (1).bin"));
+        assert_eq!(ui.get_downloads().row_count(), 0);
+
+        // same link again can still be downloaded cleanly
+        CLIP.with(|c| *c.borrow_mut() = Some(format!("{fast}/files/data.bin")));
+        ctrl_v(&win);
+        pump_until(30, "redownload after delete", || ui.get_downloads().row_count() == 1 && status(&ui, 0) == Some(Status::Done));
+        assert_eq!(files_in(&dl), vec!["data.bin"]);
+
         // copy-link puts the URL on the clipboard
         let id = ui.get_downloads().row_data(0).unwrap().id;
         ui.invoke_copy_link(id);
