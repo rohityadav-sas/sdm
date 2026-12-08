@@ -243,25 +243,55 @@ test('connectNative reuses a persistent port, auto-disconnects on idle, and reco
   V.disconnectNative();
 });
 
-test('syncDownloadUi toggles Chrome downloads.setUiOptions cleanly', async () => {
+test('does not disable Chrome download UI so non-SDM downloads still show completion popup', async () => {
   const { V, chrome } = load();
   const uiCalls = [];
   chrome.downloads.setUiOptions = (opts, cb) => {
     uiCalls.push(opts);
     cb && cb();
   };
+  chrome.downloads.setShelfEnabled = (enabled) => {
+    uiCalls.push({ enabled });
+  };
   await V.getSettings();
-  assert.deepEqual(uiCalls, [{ enabled: false }]);
-  V.syncDownloadUi(false);
-  assert.deepEqual(uiCalls, [{ enabled: false }, { enabled: true }]);
+  await V.setSettings({ enabled: true });
+  assert.deepEqual(uiCalls, []);
 });
 
-test('isDirectDownloadLink and captureClick intercept direct downloads and skip viewer/inline URLs', async () => {
+test('skips images, web pages, Save As assets, and Chrome PDF viewer downloads', async () => {
+  const { V, calls } = load();
+  const skipped = [
+    { id: 20, url: 'https://example.com/get?id=1', mime: 'image/jpeg', filename: '/tmp/photo.jpg' },
+    { id: 21, url: 'https://example.com/avatar', mime: 'image/webp' },
+    { id: 22, url: 'https://example.com/img?raw=1', mime: 'application/octet-stream', filename: 'pic.png' },
+    { id: 23, url: 'https://example.com/photo.avif' },
+    { id: 24, url: 'https://example.com/article', mime: 'text/html; charset=utf-8', filename: 'article.html' },
+    { id: 25, url: 'https://example.com/saved.mhtml', mime: 'multipart/related' },
+    { id: 26, url: 'https://example.com/doc.pdf', byExtensionId: 'mhjfbmdgcfjbbpaeojofohoefgiehjai' },
+    { id: 27, url: 'https://example.com/export.json', byExtensionId: 'other-extension-id' },
+  ];
+  for (const item of skipped) {
+    assert.equal(await V.captureDownload(item), false, JSON.stringify(item));
+  }
+  assert.equal(calls.pause.length, 0);
+  assert.equal(calls.native.length, 0);
+
+  // Disk .img and archives from .html downloaders (with real zip filename/mime) still capture.
+  assert.equal(await V.captureDownload({ id: 28, url: 'https://example.com/ubuntu.img', mime: 'application/octet-stream' }, { eraseDelayMs: 0 }), true);
+  assert.equal(await V.captureDownload({ id: 29, url: 'https://example.com/download.html?id=1', mime: 'application/zip', filename: 'bundle.zip' }, { eraseDelayMs: 0 }), true);
+});
+
+test('isDirectDownloadLink and captureClick intercept direct downloads and skip viewer/inline/image URLs', async () => {
   const { V, calls, store } = load({ cookies: [{ name: 'c', value: '1' }], reply: { ok: true } });
   assert.equal(V.isDirectDownloadLink('https://example.com/app.zip?dl=1', false), true);
   assert.equal(V.isDirectDownloadLink('https://example.com/setup.exe', false), true);
+  assert.equal(V.isDirectDownloadLink('https://example.com/ubuntu.img', false), true);
   assert.equal(V.isDirectDownloadLink('https://github.com/org/repo/blob/main/foo.zip', false), false);
   assert.equal(V.isDirectDownloadLink('https://example.com/export', true), true);
+  assert.equal(V.isDirectDownloadLink('https://example.com/export', true, 'report.csv'), true);
+  assert.equal(V.isDirectDownloadLink('https://example.com/photo.png', true), false);
+  assert.equal(V.isDirectDownloadLink('https://example.com/avatar', true, 'avatar.webp'), false);
+  assert.equal(V.isDirectDownloadLink('https://example.com/page.html', true), false);
   assert.equal(V.isDirectDownloadLink('https://example.com/doc.pdf', false), false);
   assert.equal(V.isDirectDownloadLink('https://example.com/video.mp4', false), false);
   assert.equal(V.isDirectDownloadLink('https://limewire.com/decrypt/download?id=1', true), false);
@@ -274,4 +304,79 @@ test('isDirectDownloadLink and captureClick intercept direct downloads and skip 
   assert.equal(calls.native[0].msg.filename, 'custom.zip');
   assert.equal(calls.native[0].msg.headers.Cookie, 'c=1');
   assert.equal(store.lastStatus.ok, true);
+});
+
+test('background listeners skip Save Image As and defer suggest until SDM answers', async () => {
+  const { chrome, calls } = load({ reply: { ok: true } });
+  const listeners = { created: [], determining: [], message: [], installed: [], startup: [], menuClicked: [] };
+  chrome.runtime.onMessage = { addListener: (fn) => listeners.message.push(fn) };
+  chrome.runtime.onInstalled = { addListener: (fn) => listeners.installed.push(fn) };
+  chrome.runtime.onStartup = { addListener: (fn) => listeners.startup.push(fn) };
+  chrome.contextMenus = { removeAll: (cb) => cb && cb(), create: () => {}, onClicked: { addListener: (fn) => listeners.menuClicked.push(fn) } };
+  chrome.downloads.onCreated = { addListener: (fn) => listeners.created.push(fn) };
+  chrome.downloads.onDeterminingFilename = { addListener: (fn) => listeners.determining.push(fn) };
+
+  delete require.cache[require.resolve('../background.js')];
+  require('../background.js');
+  await new Promise((r) => setImmediate(r));
+
+  // 1) Mark an extensionless image URL via contextmenu ("Save image as...")
+  listeners.message[0]({ type: 'sdm-mark-save-as', urls: ['https://cdn.example.com/media/12345'] }, {}, () => {});
+  let suggested = false;
+  const ret1 = listeners.determining[0]({
+    id: 50,
+    url: 'https://cdn.example.com/media/12345',
+    mime: 'application/octet-stream',
+    state: 'in_progress',
+  }, () => { suggested = true; });
+  assert.equal(ret1, undefined);
+  assert.equal(suggested, true);
+  assert.equal(calls.native.length, 0);
+
+  // 2) Normal small download waits for SDM before suggest(), then cancels & erases
+  let smallSuggested = false;
+  const ret2 = listeners.determining[0]({
+    id: 51,
+    url: 'https://example.com/download?id=9',
+    mime: 'application/zip',
+    filename: 'small.zip',
+    state: 'in_progress',
+  }, () => { smallSuggested = true; });
+  assert.equal(ret2, true);
+  assert.equal(smallSuggested, false, 'must defer suggest until SDM accepts');
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(smallSuggested, true);
+  assert.equal(calls.native.length, 1);
+  assert.deepEqual(calls.cancel, [51]);
+  assert.deepEqual(calls.erase, [{ id: 51 }]);
+
+  // 3) onCreated skips forced-path saves (e.g. Save Page As with filename already set)
+  listeners.created[0]({
+    id: 52,
+    url: 'https://example.com/page.html',
+    filename: '/home/u/Downloads/page.html',
+    state: 'in_progress',
+  });
+  assert.equal(calls.pause.length, 1); // only id 51 from test 2
+  assert.equal(calls.native.length, 1);
+
+  // 4) Pre-paused download whose MIME turns out to be image/png is resumed and suggested
+  listeners.created[0]({
+    id: 53,
+    url: 'https://example.com/get-asset?id=7',
+    mime: 'application/octet-stream',
+    state: 'in_progress',
+  });
+  let imgSuggested = false;
+  const ret4 = listeners.determining[0]({
+    id: 53,
+    url: 'https://example.com/get-asset?id=7',
+    mime: 'image/png',
+    filename: 'avatar.png',
+    state: 'in_progress',
+  }, () => { imgSuggested = true; });
+  assert.equal(ret4, undefined);
+  assert.equal(imgSuggested, true);
+  assert.deepEqual(calls.resume, [53]);
+  assert.equal(calls.native.length, 1);
 });

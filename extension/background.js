@@ -9,38 +9,64 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
   const api = typeof browser !== 'undefined' ? browser : chrome;
   const V = SdmCommon;
 
-  // Warm settings cache and hide Chrome's download bubble when capture is enabled.
-  V.getSettings().then((s) => V.syncDownloadUi(s.enabled)).catch(() => {});
+  // Warm settings cache so capture checks have zero storage-read latency.
+  V.getSettings().catch(() => {});
 
-  const pending = new Map();
+  const pendingResume = new Map();
   const pendingSuggests = new Map();
   const handled = new Set();
   const inFlight = new Set();
   const prePaused = new Set();
   const bypassUrls = new Map();
+  const saveAsBypassUrls = new Map();
   const BYPASS_TTL_MS = 15000;
+  const SAVE_AS_BYPASS_TTL_MS = 30000;
+
+  function pruneMap(map, now) {
+    for (const [k, exp] of map) {
+      if (exp <= now) map.delete(k);
+    }
+  }
 
   function markBypass(url) {
     if (!url) return;
     const now = Date.now();
-    for (const [k, exp] of bypassUrls) {
-      if (exp <= now) bypassUrls.delete(k);
-    }
+    pruneMap(bypassUrls, now);
     bypassUrls.set(url, now + BYPASS_TTL_MS);
   }
 
-  function isBypassed(url) {
+  function markSaveAsBypass(url) {
+    if (!url) return;
+    const now = Date.now();
+    pruneMap(saveAsBypassUrls, now);
+    saveAsBypassUrls.set(url, now + SAVE_AS_BYPASS_TTL_MS);
+  }
+
+  function hasLiveEntry(map, url) {
     if (!url) return false;
-    const exp = bypassUrls.get(url);
+    const exp = map.get(url);
     if (!exp) return false;
     if (exp <= Date.now()) {
-      bypassUrls.delete(url);
+      map.delete(url);
       return false;
     }
     return true;
   }
 
+  function isBypassed(url) {
+    return hasLiveEntry(bypassUrls, url) || hasLiveEntry(saveAsBypassUrls, url);
+  }
+
+  function clearPendingResume(id) {
+    const timer = pendingResume.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      pendingResume.delete(id);
+    }
+  }
+
   function resumePrePaused(id) {
+    clearPendingResume(id);
     if (!prePaused.delete(id)) return;
     try {
       api.downloads.resume(id, () => {
@@ -64,11 +90,7 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
       return;
     }
     handled.add(item.id);
-    const timer = pending.get(item.id);
-    if (timer) {
-      clearTimeout(timer);
-      pending.delete(item.id);
-    }
+    clearPendingResume(item.id);
     const wasPrePaused = prePaused.delete(item.id) || !!(opts && opts.prePaused);
     const finishSuggest = () => flushSuggest(item.id, opts);
     inFlight.add(item.id);
@@ -78,7 +100,8 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
       })
       .finally(() => {
         inFlight.delete(item.id);
-        setTimeout(() => handled.delete(item.id), 5000);
+        const t = setTimeout(() => handled.delete(item.id), 5000);
+        if (t && typeof t.unref === 'function') t.unref();
       });
   }
 
@@ -98,7 +121,15 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
 
   if (api.runtime && api.runtime.onMessage) {
     api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-      if (!msg || msg.type !== 'sdm-capture-click') return;
+      if (!msg) return;
+      if (msg.type === 'sdm-mark-save-as') {
+        if (Array.isArray(msg.urls)) {
+          for (const u of msg.urls) markSaveAsBypass(u);
+        }
+        sendResponse({ ok: true });
+        return;
+      }
+      if (msg.type !== 'sdm-capture-click') return;
       const incognito = Boolean(sender && sender.tab && sender.tab.incognito);
       if (incognito) {
         sendResponse({ ok: false });
@@ -121,28 +152,32 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
   if (api.downloads.onDeterminingFilename) {
     api.downloads.onCreated.addListener((item) => {
       if (!item || (item.state && item.state !== 'in_progress') || item.incognito) return;
-      if (handled.has(item.id) || !canCapture(item)) return;
+      // Forced-path saves (e.g. Save Page As / canvas Save Image As) already have a filename
+      // at creation time; let onDeterminingFilename handle anything that still routes through it.
+      if (item.filename) return;
+      if (handled.has(item.id) || !canCapture(item) || V.isBrowserHandledDownload(item)) return;
       if (isBypassed(item.url) || isBypassed(item.finalUrl) || syncBlockedBySettings(item)) return;
+      // Only pre-pause once response headers/metadata have arrived; pausing earlier
+      // can stall response headers and delay onDeterminingFilename.
+      if (!item.mime && !item.finalUrl && !(item.fileSize > 0)) return;
 
       prePaused.add(item.id);
       try {
         api.downloads.pause(item.id, () => {
           const err = api.runtime && api.runtime.lastError;
-          if (err) prePaused.delete(item.id);
+          if (err) {
+            prePaused.delete(item.id);
+            clearPendingResume(item.id);
+          }
         });
       } catch (_) {
         prePaused.delete(item.id);
       }
-
-      if (item.filename) {
-        launchCapture(item);
-        return;
-      }
       const timer = setTimeout(() => {
-        pending.delete(item.id);
-        launchCapture(item);
-      }, 150);
-      pending.set(item.id, timer);
+        pendingResume.delete(item.id);
+        resumePrePaused(item.id);
+      }, 3000);
+      pendingResume.set(item.id, timer);
     });
 
     api.downloads.onDeterminingFilename.addListener((item, suggest) => {
@@ -154,7 +189,8 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
       };
 
       if (!item || (item.state && item.state !== 'in_progress') || item.incognito
-          || !canCapture(item) || isBypassed(item.url) || isBypassed(item.finalUrl) || syncBlockedBySettings(item)) {
+          || !canCapture(item) || V.isBrowserHandledDownload(item)
+          || isBypassed(item.url) || isBypassed(item.finalUrl) || syncBlockedBySettings(item)) {
         resumePrePaused(item && item.id);
         doneSuggest();
         return;
@@ -172,11 +208,7 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
         return;
       }
 
-      const timer = pending.get(item.id);
-      if (timer) {
-        clearTimeout(timer);
-        pending.delete(item.id);
-      }
+      clearPendingResume(item.id);
       const wasPrePaused = prePaused.has(item.id);
       if (!wasPrePaused) {
         prePaused.add(item.id);
@@ -201,13 +233,14 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
     });
   } else {
     api.downloads.onCreated.addListener((item) => {
-      if (!item || item.incognito || !canCapture(item) || isBypassed(item.url) || isBypassed(item.finalUrl)) return;
+      if (!item || item.incognito || !canCapture(item) || V.isBrowserHandledDownload(item)
+          || isBypassed(item.url) || isBypassed(item.finalUrl)) return;
       V.captureDownload(item).catch(() => {});
     });
   }
 
   function setupMenu() {
-    V.getSettings().then((s) => V.syncDownloadUi(s.enabled)).catch(() => {});
+    V.getSettings().catch(() => {});
     try {
       api.contextMenus.removeAll(() => {
         api.contextMenus.create({

@@ -23,30 +23,13 @@
     }
   }
 
-  function syncDownloadUi(enabled) {
-    try {
-      const dl = api().downloads;
-      if (!dl) return;
-      if (typeof dl.setUiOptions === 'function') {
-        invoke(dl, 'setUiOptions', { enabled: !enabled }).catch(() => {});
-      } else if (typeof dl.setShelfEnabled === 'function') {
-        try { dl.setShelfEnabled(!enabled); } catch (_) { /* ignore */ }
-      }
-    } catch (_) { /* ignore */ }
-  }
-
   try {
     const st = api().storage;
     if (st && st.onChanged) {
       st.onChanged.addListener((changes, area) => {
-        if (area !== 'local') return;
-        if (settingsCache) {
-          for (const k of Object.keys(changes)) {
-            settingsCache[k] = changes[k].newValue;
-          }
-        }
-        if ('enabled' in changes) {
-          syncDownloadUi(!!changes.enabled.newValue);
+        if (area !== 'local' || !settingsCache) return;
+        for (const k of Object.keys(changes)) {
+          settingsCache[k] = changes[k].newValue;
         }
       });
     }
@@ -158,7 +141,6 @@
     } catch (_) {
       settingsCache = Object.assign({}, DEFAULTS);
     }
-    syncDownloadUi(!!settingsCache.enabled);
     return settingsCache;
   }
 
@@ -174,17 +156,58 @@
   const LOCAL_DECRYPT_URL_RE = /^https?:\/\/(?:[^/]+\.)?limewire\.com\/decrypt\//i;
   const DIRECT_DOWNLOAD_EXT_RE = /\.(?:zip|7z|rar|tar|gz|tgz|bz2|tbz2|xz|txz|zst|lz4|exe|msi|msix|dmg|pkg|deb|rpm|appimage|apk|xapk|iso|img|cab|whl|jar|xpi|crx|ova|ovf|vdi|vmdk|nupkg|flatpak|snap)$/i;
   const WEB_VIEWER_PATH_RE = /\/(?:blob|tree|commit|commits|compare|pull|issues|wiki|edit|blame)\//i;
+  const BROWSER_MIME_RE = /^(?:image\/|(?:text\/html|application\/xhtml\+xml|multipart\/related|application\/x-mimearchive|message\/rfc822)(?:\s*;|$))/i;
+  const BROWSER_EXT_RE = /\.(?:png|jpe?g|jpe|jfif|gif|webp|svgz?|avif|bmp|ico|cur|tiff?|heic|heif|jxl|apng|html?|xhtml|mhtml?|shtml)$/i;
+  const CHROME_PDF_EXT_ID = 'mhjfbmdgcfjbbpaeojofohoefgiehjai';
 
   function isCapturableUrl(url) {
     return /^https?:\/\//i.test(url || '') && !LOCAL_DECRYPT_URL_RE.test(url);
   }
 
-  function isDirectDownloadLink(url, hasDownloadAttr) {
+  function isBrowserAssetName(name) {
+    return !!name && BROWSER_EXT_RE.test(basename(name).trim());
+  }
+
+  function isBrowserAssetUrl(url) {
+    if (!url) return false;
+    try {
+      return BROWSER_EXT_RE.test(new URL(url).pathname);
+    } catch (_) {
+      return BROWSER_EXT_RE.test(String(url).split(/[?#]/)[0]);
+    }
+  }
+
+  /**
+   * Downloads the browser itself should handle (Save Image As, Save Page As,
+   * inline images/HTML pages, Chrome's PDF viewer save, other extensions' saves).
+   */
+  function isBrowserHandledDownload(item) {
+    if (!item) return false;
+    if (item.byExtensionId) {
+      let ownId = '';
+      try { ownId = (api().runtime && api().runtime.id) || ''; } catch (_) { /* ignore */ }
+      if (item.byExtensionId === CHROME_PDF_EXT_ID || (ownId && item.byExtensionId !== ownId)) {
+        return true;
+      }
+    }
+    if (item.mime && BROWSER_MIME_RE.test(String(item.mime).trim())) {
+      return true;
+    }
+    if (item.filename) {
+      return isBrowserAssetName(item.filename);
+    }
+    return isBrowserAssetUrl(item.finalUrl || item.url);
+  }
+
+  function isDirectDownloadLink(url, hasDownloadAttr, downloadFilename) {
     if (!isCapturableUrl(url)) return false;
-    if (hasDownloadAttr) return true;
+    if (downloadFilename && isBrowserAssetName(downloadFilename)) return false;
     try {
       const pathname = new URL(url).pathname;
-      if (WEB_VIEWER_PATH_RE.test(pathname)) return false;
+      if (hasDownloadAttr) {
+        return !(!downloadFilename && BROWSER_EXT_RE.test(pathname));
+      }
+      if (WEB_VIEWER_PATH_RE.test(pathname) || BROWSER_EXT_RE.test(pathname)) return false;
       return DIRECT_DOWNLOAD_EXT_RE.test(pathname);
     } catch (_) {
       return false;
@@ -275,6 +298,11 @@
       finishSuggest();
       return false; // blob:, SW decrypt streams, etc. stay with the browser
     }
+    if (isBrowserHandledDownload(item)) {
+      await resumeIfPaused();
+      finishSuggest();
+      return false;
+    }
     const url = (item.finalUrl && isCapturableUrl(item.finalUrl)) ? item.finalUrl : (item.url || '');
     if (!isCapturableUrl(url)) {
       await resumeIfPaused();
@@ -321,11 +349,11 @@
       await remember({ ok: false, error: (reply && reply.error) || 'SDM did not accept the download' });
       return false;
     }
-    await remember({ ok: true, url });
     try { await call('downloads', 'cancel', item.id); } catch (_) { /* already finished/cancelled */ }
     finishSuggest();
     const delayMs = opts && typeof opts.eraseDelayMs === 'number' ? opts.eraseDelayMs : undefined;
     await eraseAfterSettle(item.id, delayMs);
+    await remember({ ok: true, url });
     return true;
   }
 
@@ -376,8 +404,9 @@
   }
 
   const exported = {
-    HOST, DEFAULTS, getSettings, getSettingsSync, setSettings, syncDownloadUi,
-    isCapturableUrl, isDirectDownloadLink, captureDownload, captureClick, captureLink,
+    HOST, DEFAULTS, getSettings, getSettingsSync, setSettings,
+    isCapturableUrl, isBrowserHandledDownload, isDirectDownloadLink,
+    captureDownload, captureClick, captureLink,
     ping, buildPayload, basename, disconnectNative, setIdleDisconnectMs,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = exported;

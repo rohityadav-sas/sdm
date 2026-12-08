@@ -97,6 +97,9 @@ fn browser_extension_and_cli_requests() {
     assert_eq!(ui.get_downloads().row_count(), 0);
 
     // a captured download with the browser's cookies completes (with intercept preflight)
+    // and switches away from non-download tabs like Preferences to All Downloads
+    ui.set_page(4);
+    ui.invoke_page_changed(4);
     let msg = Message::new(
         Request::Add {
             url: site.url("files/secret.bin"),
@@ -107,6 +110,7 @@ fn browser_extension_and_cli_requests() {
         Some(Source::Extension),
     );
     assert!(request(&data, msg).ok);
+    assert_eq!(ui.get_page(), 0, "captured download switches from Preferences to All Downloads");
     pump_until(20, "captured download to finish", || status(&ui, 0) == Some(Status::Done));
     assert_eq!(std::fs::read(dl.join("secret.bin")).unwrap(), expected(3_000_000));
 
@@ -131,6 +135,9 @@ fn browser_extension_and_cli_requests() {
         store::load_history(&data).iter().any(|h| h.name == "secret.bin" && h.complete && h.headers.is_empty())
     });
     ui.set_default_conns(2);
+    // Staying on Active tab keeps Active selected when a new download is captured.
+    ui.set_page(1);
+    ui.invoke_page_changed(1);
     let slow = testkit::serve(Cfg { bps: 500_000, require: Some(("Cookie".into(), "sid=42".into())), ..Cfg::new(8_000_000) });
     let paused_msg = Message::new(
         Request::Add {
@@ -142,7 +149,10 @@ fn browser_extension_and_cli_requests() {
         Some(Source::Extension),
     );
     assert!(request(&data, paused_msg).ok);
+    assert_eq!(ui.get_page(), 1, "Active tab remains selected when already active");
     pump_until(10, "paused.bin progress", || progress(&ui, 0) > 0.05);
+    ui.set_page(0);
+    ui.invoke_page_changed(0);
     let paused_id = ui.get_downloads().row_data(0).unwrap().id;
     ui.invoke_toggle(paused_id);
     pump_until(5, "paused.bin paused", || status(&ui, 0) == Some(Status::Paused));

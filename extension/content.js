@@ -9,6 +9,7 @@
   const LOCAL_DECRYPT_URL_RE = /^https?:\/\/(?:[^/]+\.)?limewire\.com\/decrypt\//i;
   const DIRECT_DOWNLOAD_EXT_RE = /\.(?:zip|7z|rar|tar|gz|tgz|bz2|tbz2|xz|txz|zst|lz4|exe|msi|msix|dmg|pkg|deb|rpm|appimage|apk|xapk|iso|img|cab|whl|jar|xpi|crx|ova|ovf|vdi|vmdk|nupkg|flatpak|snap)$/i;
   const WEB_VIEWER_PATH_RE = /\/(?:blob|tree|commit|commits|compare|pull|issues|wiki|edit|blame)\//i;
+  const BROWSER_EXT_RE = /\.(?:png|jpe?g|jpe|jfif|gif|webp|svgz?|avif|bmp|ico|cur|tiff?|heic|heif|jxl|apng|html?|xhtml|mhtml?|shtml)$/i;
 
   const settings = { enabled: true, minSizeMB: 0 };
   let bypassNextClick = false;
@@ -40,16 +41,67 @@
     return /^https?:\/\//i.test(url || '') && !LOCAL_DECRYPT_URL_RE.test(url);
   }
 
-  function isDirectDownloadLink(url, hasDownloadAttr) {
+  function isBrowserAssetName(name) {
+    return !!name && BROWSER_EXT_RE.test(String(name).split(/[\\/]/).pop().trim());
+  }
+
+  function isDirectDownloadLink(url, hasDownloadAttr, downloadFilename) {
     if (!isCapturableUrl(url)) return false;
-    if (hasDownloadAttr) return true;
+    if (downloadFilename && isBrowserAssetName(downloadFilename)) return false;
     try {
       const pathname = new URL(url).pathname;
-      if (WEB_VIEWER_PATH_RE.test(pathname)) return false;
+      if (hasDownloadAttr) {
+        return !(!downloadFilename && BROWSER_EXT_RE.test(pathname));
+      }
+      if (WEB_VIEWER_PATH_RE.test(pathname) || BROWSER_EXT_RE.test(pathname)) return false;
       return DIRECT_DOWNLOAD_EXT_RE.test(pathname);
     } catch (_) {
       return false;
     }
+  }
+
+  function notifyBackground(msg) {
+    try {
+      if (typeof browser !== 'undefined') {
+        Promise.resolve(api.runtime.sendMessage(msg)).catch(() => {});
+      } else {
+        api.runtime.sendMessage(msg, () => {
+          void (api.runtime && api.runtime.lastError);
+        });
+      }
+    } catch (_) { /* ignore */ }
+  }
+
+  function collectMediaUrls(target) {
+    if (!target || typeof target.closest !== 'function') return [];
+    const urls = new Set();
+    const add = (u) => {
+      if (typeof u === 'string' && isCapturableUrl(u)) urls.add(u);
+    };
+    const img = target.closest('img, input[type="image"]');
+    if (img) {
+      add(img.currentSrc);
+      add(img.src);
+      const pic = img.closest('picture');
+      if (pic) {
+        for (const s of pic.querySelectorAll('source[srcset]')) {
+          for (const part of String(s.getAttribute('srcset') || '').split(',')) {
+            const raw = part.trim().split(/\s+/)[0];
+            if (!raw) continue;
+            try { add(new URL(raw, location.href).href); } catch (_) { /* ignore */ }
+          }
+        }
+      }
+    }
+    const media = target.closest('video, audio');
+    if (media) {
+      add(media.currentSrc);
+      add(media.src);
+      for (const s of media.querySelectorAll('source[src]')) {
+        add(s.src || s.getAttribute('src'));
+      }
+    }
+    return Array.from(urls);
   }
 
   function sendToBackground(msg) {
@@ -94,6 +146,14 @@
     }
   }
 
+  document.addEventListener('contextmenu', (e) => {
+    if (!settings.enabled) return;
+    const urls = collectMediaUrls(e.target);
+    if (urls.length > 0) {
+      notifyBackground({ type: 'sdm-mark-save-as', urls });
+    }
+  }, true);
+
   document.addEventListener('click', (e) => {
     if (bypassNextClick || e.defaultPrevented || e.button !== 0) return;
     if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
@@ -103,7 +163,8 @@
     if (!a) return;
     const href = typeof a.href === 'string' ? a.href : (a.href && a.href.baseVal) || '';
     const hasDownload = a.hasAttribute('download');
-    if (!isDirectDownloadLink(href, hasDownload)) return;
+    const downloadName = hasDownload ? (a.getAttribute('download') || '') : '';
+    if (!isDirectDownloadLink(href, hasDownload, downloadName)) return;
 
     e.preventDefault();
     e.stopPropagation();
@@ -112,7 +173,7 @@
       type: 'sdm-capture-click',
       url: href,
       referrer: location.href,
-      filename: hasDownload ? (a.getAttribute('download') || '') : '',
+      filename: downloadName,
     }).then((res) => {
       if (!res || !res.ok) {
         fallbackClick(a, href);

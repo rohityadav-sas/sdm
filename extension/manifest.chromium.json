@@ -7,7 +7,6 @@
   "minimum_chrome_version": "110",
   "permissions": [
     "downloads",
-    "downloads.ui",
     "nativeMessaging",
     "cookies",
     "storage",

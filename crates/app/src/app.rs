@@ -192,7 +192,6 @@ struct Item {
     cap_locked: bool,
     eta: EtaClock,
     samples: VecDeque<(Instant, u64)>,
-    notify_capture: bool,
 }
 
 impl Item {
@@ -300,10 +299,9 @@ impl Item {
         }
     }
 
-    /// Take over what the engine has learned so far. Returns the resolved name
-    /// once when a browser-captured item finishes probing.
-    fn absorb(&mut self, s: &Stats) -> Option<String> {
-        let info = s.info()?;
+    /// Take over what the engine has learned so far.
+    fn absorb(&mut self, s: &Stats) {
+        let Some(info) = s.info() else { return };
         if self.path.as_ref() != Some(&info.path) {
             self.name.clone_from(&info.filename);
             self.path = Some(info.path.clone());
@@ -313,12 +311,6 @@ impl Item {
             self.approx = s.is_total_approx();
         }
         self.done = s.downloaded();
-        if self.notify_capture {
-            self.notify_capture = false;
-            Some(self.name.clone())
-        } else {
-            None
-        }
     }
 
     fn row(&self) -> DownloadItem {
@@ -449,7 +441,6 @@ impl Item {
             cap_locked: false,
             eta: EtaClock::default(),
             samples: VecDeque::new(),
-            notify_capture: false,
         }
     }
 }
@@ -642,6 +633,10 @@ fn bring_to_front(ui: &MainWindow) {
     });
 }
 
+fn should_suppress_complete_notification(background: bool, visible: bool, focused: bool, minimized: bool, page: i32) -> bool {
+    !background && visible && focused && !minimized && matches!(page, 0 | 1 | 2)
+}
+
 fn is_html_filename(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     lower.ends_with(".html") || lower.ends_with(".htm") || lower.ends_with(".xhtml") || lower.ends_with(".mhtml")
@@ -702,6 +697,16 @@ impl Ctl {
 
     fn notifications(&self) -> bool {
         self.ui.upgrade().is_some_and(|u| u.get_notifications())
+    }
+
+    fn is_in_front_downloads_tab(&self) -> bool {
+        let Some(ui) = self.ui.upgrade() else { return false };
+        let visible = ui.window().is_visible();
+        let (focused, minimized) = ui
+            .window()
+            .with_winit_window(|w| (w.has_focus(), w.is_minimized().unwrap_or(false)))
+            .unwrap_or((false, false));
+        should_suppress_complete_notification(self.background, visible, focused, minimized, ui.get_page())
     }
 
     fn idx(&self, id: i32) -> Option<usize> {
@@ -887,13 +892,6 @@ impl Ctl {
         self.refresh_stats();
     }
 
-    fn notify_captured(&self, name: &str) {
-        self.toast("Download started");
-        if self.notifications() {
-            sys::notify("Download started", name);
-        }
-    }
-
     /// A download task finished, paused or failed.
     fn on_end(&mut self, id: i32, stats: &Arc<Stats>, res: engine::Result<Outcome>) {
         let Some(i) = self.idx(id) else { return };
@@ -901,8 +899,7 @@ impl Ctl {
         // Ignore results of tasks this item no longer runs (removed and re-added, shut down, ...).
         let Some(job) = it.job().filter(|j| Arc::ptr_eq(&j.stats, stats)) else { return };
         let resume = job.pausing && job.resume;
-        let captured = it.absorb(stats);
-        it.notify_capture = false;
+        it.absorb(stats);
         it.reset_speed();
         let (mut finished, mut failed) = (None, None);
         it.state = match res {
@@ -924,12 +921,9 @@ impl Ctl {
             }
         };
         self.sync_row(i);
-        if let Some(name) = captured {
-            self.notify_captured(&name);
-        }
         if let Some(name) = finished {
             self.toast(&format!("Finished {name}"));
-            if self.notifications() {
+            if self.notifications() && !self.is_in_front_downloads_tab() {
                 sys::notify("Download complete", &name);
             }
         }
@@ -952,16 +946,13 @@ impl Ctl {
     /// Runs on the UI thread while at least one download is active.
     fn tick(&mut self) {
         let now = Instant::now();
-        let mut captured = Vec::new();
         let mut resolved = false;
         for i in 0..self.items.len() {
             let it = &mut self.items[i];
             let Some(job) = it.job() else { continue };
             let (stats, pausing) = (job.stats.clone(), job.pausing);
             let unnamed = it.path.is_none();
-            if let Some(name) = it.absorb(&stats) {
-                captured.push(name);
-            }
+            it.absorb(&stats);
             resolved |= unnamed && it.path.is_some();
             it.update_speed(now, stats.received(), pausing);
         }
@@ -971,9 +962,6 @@ impl Ctl {
                 self.items[i].update_eta(now);
                 self.sync_row(i);
             }
-        }
-        for name in captured {
-            self.notify_captured(&name);
         }
         // Remember the file path right away, so a crash can't orphan the partial.
         if resolved {
@@ -1095,7 +1083,6 @@ impl Ctl {
             cap_locked: false,
             eta: EtaClock::default(),
             samples: VecDeque::new(),
-            notify_capture: false,
         };
         self.next_id += 1;
         self.model.insert(0, item.row());
@@ -1451,7 +1438,6 @@ impl Ctl {
             cap_locked: false,
             eta: EtaClock::default(),
             samples: VecDeque::new(),
-            notify_capture: false,
         };
         self.next_id += 1;
         self.model.insert(0, item.row());
@@ -1735,9 +1721,15 @@ impl Ctl {
                 ipc::Reply::ok()
             }
             ipc::Request::Add { url, headers, filename, intercept: _ } => {
-                // A download started in the browser should show SDM, even when
-                // it is already running behind the browser.
+                // A download started in the browser should show SDM on a downloads
+                // tab (All Downloads or Active), even if it was open in Preferences.
                 if from_extension {
+                    if let Some(ui) = self.ui.upgrade()
+                        && !matches!(ui.get_page(), 0 | 1)
+                    {
+                        ui.set_page(0);
+                        ui.invoke_page_changed(0);
+                    }
                     self.raise();
                 }
                 // Chrome restores interrupted downloads when it starts after a
@@ -1753,22 +1745,9 @@ impl Ctl {
                     self.toast(&format!("Already downloaded {name}"));
                     return ipc::Reply::ok();
                 }
-                let has_name = filename.as_deref().is_some_and(|n| !n.is_empty()) || probed.is_some();
                 match self.add_with_options(&url, None, None, None, headers.into_iter().collect(), filename, probed) {
                     Added::Invalid => ipc::Reply::err("Not a web link"),
-                    Added::Existing => ipc::Reply::ok(),
-                    Added::New => {
-                        if from_extension {
-                            if has_name || !matches!(self.items[0].state, State::Running(_)) {
-                                let name = self.items[0].name.clone();
-                                self.notify_captured(&name);
-                            } else {
-                                // Wait for probe() to resolve Content-Disposition filename.
-                                self.items[0].notify_capture = true;
-                            }
-                        }
-                        ipc::Reply::ok()
-                    }
+                    Added::Existing | Added::New => ipc::Reply::ok(),
                 }
             }
         }
@@ -2636,8 +2615,21 @@ mod tests {
             cap_locked: false,
             eta: EtaClock::default(),
             samples: VecDeque::new(),
-            notify_capture: false,
         }
+    }
+
+    #[test]
+    fn suppresses_complete_notification_only_when_focused_on_downloads_tabs() {
+        for page in [0, 1, 2] {
+            assert!(should_suppress_complete_notification(false, true, true, false, page));
+        }
+        for page in [3, 4, 5] {
+            assert!(!should_suppress_complete_notification(false, true, true, false, page));
+        }
+        assert!(!should_suppress_complete_notification(true, true, true, false, 0));
+        assert!(!should_suppress_complete_notification(false, false, true, false, 0));
+        assert!(!should_suppress_complete_notification(false, true, false, false, 0));
+        assert!(!should_suppress_complete_notification(false, true, true, true, 0));
     }
 
     #[test]
