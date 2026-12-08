@@ -12,6 +12,8 @@ pub enum Error {
     WrongRange,
     #[error("file changed on the server")]
     FileChanged,
+    #[error("server returned a web page instead of a file")]
+    HtmlPage,
     #[error("link expired or server stopped supporting resume (partial data kept)")]
     NoResume,
     #[error("connection closed early")]

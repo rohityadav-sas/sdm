@@ -750,3 +750,23 @@ async fn mid_download_file_changed_preserves_partial_for_resume() {
     assert_eq!(std::fs::read(&out).unwrap(), *body);
     assert!(no_partials(&dir));
 }
+
+#[tokio::test]
+async fn reject_html_aborts_before_creating_files() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = l.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 13\r\nConnection: close\r\n\r\n<html>1</html>").await;
+        }
+    });
+    let dir = tmp("reject-html");
+    let r = Request { reject_html: true, ..Request::new(format!("http://{addr}/view_video.php?viewkey=abc"), Target::Dir(dir.to_path_buf())) };
+    let err = fetch_req(&r).await.unwrap_err();
+    assert!(matches!(err, Error::HtmlPage), "expected HtmlPage, got {err}");
+    assert!(std::fs::read_dir(&dir).unwrap().next().is_none(), "no file or partial should be written to disk");
+}

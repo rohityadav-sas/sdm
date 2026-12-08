@@ -9,14 +9,14 @@
 
 use engine::{CancellationToken, Client, Error, Info, Outcome, RateLimiter, Stats, Target};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -214,6 +214,252 @@ fn host_matches(host: &str, domain: &str) -> bool {
     host == domain || host.ends_with(&format!(".{domain}"))
 }
 
+// Meta/internal pseudo-extractors, cloud file hosts, and path-gated social platforms
+// (the social platforms use path rules below so profiles don't trigger video capture).
+const SKIP_EXTRACTOR_TOKENS: &[&str] = &[
+    "generic",
+    "html5",
+    "rtmp",
+    "blob",
+    "testurl",
+    "commonmistakes",
+    "viewsource",
+    "unicodebom",
+    "drm",
+    "piracy",
+    "href.li",
+    "video.google",
+    "wikimedia.org",
+    "dropbox",
+    "googledrive",
+    "box",
+    "sharepoint",
+    "owncloud",
+    "yandexdisk",
+    "apple",
+    "ebay",
+    "alibaba",
+    "steam",
+    "linkedin",
+    "pinterest",
+    "twitter",
+    "reddit",
+    "instagram",
+    "facebook",
+];
+
+#[derive(Default, Clone)]
+struct ExtractorIndex {
+    stamp: String,
+    domains: HashSet<String>,
+    names: HashSet<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ExtractorCache {
+    stamp: String,
+    domains: Vec<String>,
+    names: Vec<String>,
+}
+
+fn extractor_index() -> &'static RwLock<Option<ExtractorIndex>> {
+    static IDX: OnceLock<RwLock<Option<ExtractorIndex>>> = OnceLock::new();
+    IDX.get_or_init(|| RwLock::new(None))
+}
+
+fn binary_stamp(exe: &Path) -> String {
+    let Ok(meta) = std::fs::metadata(exe) else {
+        return String::new();
+    };
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}:{mtime}", meta.len())
+}
+
+/// Parse the full output of `yt-dlp --list-extractors` into dotted domain rules
+/// and root extractor names.
+pub fn parse_extractor_list(stdout: &str) -> (HashSet<String>, HashSet<String>) {
+    let mut domains = HashSet::new();
+    let mut names = HashSet::new();
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let line = line
+            .strip_suffix("(CURRENTLY BROKEN)")
+            .unwrap_or(line)
+            .trim();
+        let root = line.split(':').next().unwrap_or("").trim();
+        let lower = root.to_ascii_lowercase();
+        if lower.is_empty() || SKIP_EXTRACTOR_TOKENS.contains(&lower.as_str()) {
+            continue;
+        }
+        if lower.contains('.') {
+            domains.insert(lower);
+        } else {
+            let norm: String = lower.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+            if norm.len() >= 4 && !SKIP_EXTRACTOR_TOKENS.contains(&norm.as_str()) {
+                names.insert(norm);
+            }
+        }
+    }
+    (domains, names)
+}
+
+fn extractor_cache_path() -> PathBuf {
+    managed_tools_dir().join("extractors.json")
+}
+
+fn load_extractor_cache(stamp: &str) -> Option<ExtractorIndex> {
+    let bytes = std::fs::read(extractor_cache_path()).ok()?;
+    let cache: ExtractorCache = serde_json::from_slice(&bytes).ok()?;
+    if cache.stamp != stamp || (cache.domains.is_empty() && cache.names.is_empty()) {
+        return None;
+    }
+    Some(ExtractorIndex {
+        stamp: cache.stamp,
+        domains: cache.domains.into_iter().collect(),
+        names: cache.names.into_iter().collect(),
+    })
+}
+
+/// Refresh the cached `yt-dlp --list-extractors` index from SDM's managed `yt-dlp`
+/// binary if missing or outdated (for example, right after updating `yt-dlp`).
+pub fn refresh_extractors_if_stale() {
+    let Some(exe) = find_tool("yt-dlp") else {
+        return;
+    };
+    let stamp = binary_stamp(&exe);
+    if stamp.is_empty() {
+        return;
+    }
+    if let Ok(guard) = extractor_index().read()
+        && guard.as_ref().is_some_and(|idx| idx.stamp == stamp)
+    {
+        return;
+    }
+    if let Some(cached) = load_extractor_cache(&stamp) {
+        if let Ok(mut guard) = extractor_index().write() {
+            *guard = Some(cached);
+        }
+        return;
+    }
+    refresh_extractors_from_exe(&exe, &stamp);
+}
+
+pub fn refresh_extractors_now() {
+    let Some(exe) = find_tool("yt-dlp") else {
+        return;
+    };
+    let stamp = binary_stamp(&exe);
+    if !stamp.is_empty() {
+        refresh_extractors_from_exe(&exe, &stamp);
+    }
+}
+
+fn refresh_extractors_from_exe(exe: &Path, stamp: &str) {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--list-extractors")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let Ok(out) = cmd.output() else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let (domains, names) = parse_extractor_list(&stdout);
+    if domains.is_empty() && names.is_empty() {
+        return;
+    }
+    let cache = ExtractorCache {
+        stamp: stamp.to_string(),
+        domains: domains.iter().cloned().collect(),
+        names: names.iter().cloned().collect(),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&cache) {
+        let _ = crate::store::write_atomic(&extractor_cache_path(), &bytes, false);
+    }
+    if let Ok(mut guard) = extractor_index().write() {
+        *guard = Some(ExtractorIndex {
+            stamp: stamp.to_string(),
+            domains,
+            names,
+        });
+    }
+}
+
+fn ensure_extractor_index_nonblocking() {
+    static REFRESHING: AtomicBool = AtomicBool::new(false);
+    let Some(exe) = find_tool("yt-dlp") else {
+        return;
+    };
+    let stamp = binary_stamp(&exe);
+    if stamp.is_empty() {
+        return;
+    }
+    if let Ok(guard) = extractor_index().read()
+        && guard.as_ref().is_some_and(|idx| idx.stamp == stamp)
+    {
+        return;
+    }
+    if let Some(cached) = load_extractor_cache(&stamp) {
+        if let Ok(mut guard) = extractor_index().write() {
+            *guard = Some(cached);
+        }
+        return;
+    }
+    if REFRESHING.compare_exchange(false, true, Relaxed, Relaxed).is_ok() {
+        std::thread::spawn(move || {
+            refresh_extractors_from_exe(&exe, &stamp);
+            REFRESHING.store(false, Relaxed);
+        });
+    }
+}
+
+fn host_registrable_label(host: &str) -> Option<&str> {
+    let labels: Vec<&str> = host.split('.').filter(|s| !s.is_empty()).collect();
+    if labels.len() < 2 {
+        return None;
+    }
+    let last = labels[labels.len() - 1];
+    let second = labels[labels.len() - 2];
+    let two_part_tld = last.len() == 2
+        && matches!(second, "co" | "com" | "org" | "net" | "edu" | "gov" | "ac" | "ne" | "or" | "go" | "tv");
+    if two_part_tld && labels.len() >= 3 {
+        Some(labels[labels.len() - 3])
+    } else {
+        Some(second)
+    }
+}
+
+fn matches_extractor_index(idx: &ExtractorIndex, host: &str, path: &str, has_query: bool) -> bool {
+    if path == "/" && !has_query {
+        return false;
+    }
+    if idx.domains.iter().any(|d| host_matches(host, d)) {
+        return true;
+    }
+    if let Some(label) = host_registrable_label(host) {
+        let norm: String = label.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        if norm.len() >= 4 && idx.names.contains(&norm) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Fast heuristic: does `url` point to a video/audio web page handled by `yt-dlp`
 /// rather than a direct downloadable file?
 pub fn is_video_url(url: &str) -> bool {
@@ -250,6 +496,12 @@ pub fn is_video_url(url: &str) -> bool {
         && (path.starts_with("/watch") || path.starts_with("/reel") || path.contains("/videos/"))
     {
         return true;
+    }
+    ensure_extractor_index_nonblocking();
+    if let Ok(guard) = extractor_index().read()
+        && let Some(idx) = guard.as_ref()
+    {
+        return matches_extractor_index(idx, &host, &path, u.query().is_some());
     }
     false
 }
@@ -339,6 +591,7 @@ async fn ensure_tools(
     if need_yt {
         set_step(Some(phase), "SDM", "Setting up video tools");
         install_one(Tool::YtDlp, true).await?;
+        refresh_extractors_now();
     }
     if need_deno {
         set_step(Some(phase), "SDM", "Setting up video tools");
@@ -1102,6 +1355,9 @@ pub fn format_ytdlp_error(raw: &str) -> String {
     }
     if is_auth_required_error(clean) {
         return "YouTube / this site asked to verify you're signed in. Pick a browser you're signed into below (or choose a cookies.txt file) and retry.".into();
+    }
+    if clean.to_ascii_lowercase().starts_with("unsupported url") {
+        return "No downloadable file or video found at this link".into();
     }
     clean.to_string()
 }
@@ -4562,6 +4818,20 @@ mod tests {
         assert!(!is_video_url("https://pub-123.r2.dev/file.mkv"));
         assert!(!is_video_url("https://x.com/user"));
         assert!(!is_video_url("not a url"));
+
+        let (domains, names) = parse_extractor_list(
+            "PornHub\nPornHubPlaylist\nXVideos\n24tv.ua\nabc.net.au:iview\nNewFutureSite\ngeneric\nDropbox\nGo\nTwitter\n",
+        );
+        let idx = ExtractorIndex { stamp: "t".into(), domains, names };
+        assert!(matches_extractor_index(&idx, "www.pornhub.com", "/view_video.php", true));
+        assert!(matches_extractor_index(&idx, "www.xvideos.com", "/video123/clip", false));
+        assert!(matches_extractor_index(&idx, "24tv.ua", "/news/1", false));
+        assert!(matches_extractor_index(&idx, "iview.abc.net.au", "/show/foo", false));
+        assert!(matches_extractor_index(&idx, "newfuturesite.io", "/watch/42", false));
+        assert!(!matches_extractor_index(&idx, "www.pornhub.com", "/", false));
+        assert!(!matches_extractor_index(&idx, "www.dropbox.com", "/s/abc/file", false));
+        assert!(!matches_extractor_index(&idx, "go.dev", "/dl/go.tar.gz", false));
+        assert!(!matches_extractor_index(&idx, "x.com", "/user", false));
     }
 
     #[test]

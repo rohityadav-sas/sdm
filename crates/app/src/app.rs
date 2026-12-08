@@ -180,6 +180,7 @@ struct Item {
     video_prefs: Option<ytdlp::VideoPrefs>,
     video_pre_extract: Option<Arc<ytdlp::PreExtracted>>,
     video_thumb: Option<Arc<ytdlp::ThumbData>>,
+    video_fallback_tried: bool,
     /// Cookies / referer from the browser (needed again to resume).
     headers: Vec<(String, String)>,
     state: State,
@@ -441,6 +442,7 @@ impl Item {
             cap_locked: false,
             eta: EtaClock::default(),
             samples: VecDeque::new(),
+            video_fallback_tried: false,
         }
     }
 }
@@ -639,7 +641,13 @@ fn should_suppress_complete_notification(background: bool, visible: bool, focuse
 
 fn is_html_filename(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
-    lower.ends_with(".html") || lower.ends_with(".htm") || lower.ends_with(".xhtml") || lower.ends_with(".mhtml")
+    lower.ends_with(".html") || lower.ends_with(".htm") || lower.ends_with(".xhtml") || lower.ends_with(".mhtml") || lower.ends_with(".shtml")
+}
+
+fn is_explicit_html_url(url: &str) -> bool {
+    engine::Url::parse(url.trim())
+        .ok()
+        .is_some_and(|u| is_html_filename(u.path()))
 }
 
 fn invoke_ui<T: Send + 'static>(f: impl FnOnce(&mut Ctl) -> T + Send + 'static, timeout: Duration) -> Option<T> {
@@ -873,6 +881,7 @@ impl Ctl {
                 connections: conns,
                 headers: engine::header_map(it.headers.iter().map(|(k, v)| (k.as_str(), v.as_str()))),
                 limiter: Some(self.limiter.clone()),
+                reject_html: !is_explicit_html_url(&it.url),
                 ..engine::Request::new(&it.url, target)
             };
             self.rt.spawn(async move {
@@ -898,6 +907,19 @@ impl Ctl {
         let it = &mut self.items[i];
         // Ignore results of tasks this item no longer runs (removed and re-added, shut down, ...).
         let Some(job) = it.job().filter(|j| Arc::ptr_eq(&j.stats, stats)) else { return };
+        if matches!(&res, Err(engine::Error::HtmlPage)) && it.video_quality.is_none() && !it.video_fallback_tried {
+            it.video_fallback_tried = true;
+            it.video_quality = Some(0);
+            it.name = "Fetching video info…".into();
+            it.path = None;
+            it.total = 0;
+            it.done = 0;
+            it.approx = false;
+            it.state = State::Queued;
+            self.sync_row(i);
+            self.start(i);
+            return;
+        }
         let resume = job.pausing && job.resume;
         it.absorb(stats);
         it.reset_speed();
@@ -1072,6 +1094,7 @@ impl Ctl {
             video_prefs: None,
             video_pre_extract: None,
             video_thumb: None,
+            video_fallback_tried: false,
             headers,
             state: State::Queued,
             speed: 0.0,
@@ -1427,6 +1450,7 @@ impl Ctl {
             video_prefs: Some(prefs),
             video_pre_extract: q.pre_extract.clone(),
             video_thumb: thumb,
+            video_fallback_tried: false,
             headers: Vec::new(),
             state: State::Queued,
             speed: 0.0,
@@ -2233,6 +2257,9 @@ impl Ctl {
                 self.tools[idx].progress_val = 1.0;
                 self.tools[idx].pending = None;
                 self.toast(&format!("{} is ready", tool.display_name()));
+                if tool == tools::Tool::YtDlp {
+                    self.rt.spawn_blocking(ytdlp::refresh_extractors_now);
+                }
             }
             Err(e) => {
                 self.tools[idx].state = ToolState::Failed;
@@ -2365,6 +2392,9 @@ impl App {
         let tools_prompted = s.tools_prompted || all_ready;
         if cfg.ipc && !tools_prompted {
             ui.set_tools_dialog_open(true);
+        }
+        if cfg.ipc {
+            rt.spawn_blocking(ytdlp::refresh_extractors_if_stale);
         }
 
         // ---- history: one model, the sidebar pages are filtered views of it ---------
@@ -2604,6 +2634,7 @@ mod tests {
             video_prefs: None,
             video_pre_extract: None,
             video_thumb: None,
+            video_fallback_tried: false,
             headers: Vec::new(),
             state: State::Queued,
             speed: 0.0,

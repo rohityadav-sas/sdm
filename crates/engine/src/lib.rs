@@ -76,11 +76,13 @@ pub struct Request {
     pub limiter: Option<Arc<RateLimiter>>,
     /// Stable identity for resume matching across rotating signed URLs (defaults to `url`).
     pub key: Option<String>,
+    /// Reject `text/html` / `application/xhtml+xml` responses before creating any file on disk.
+    pub reject_html: bool,
 }
 
 impl Request {
     pub fn new(url: impl Into<String>, target: Target) -> Self {
-        Self { url: url.into(), target, filename: None, connections: 8, headers: HeaderMap::new(), limiter: None, key: None }
+        Self { url: url.into(), target, filename: None, connections: 8, headers: HeaderMap::new(), limiter: None, key: None, reject_html: false }
     }
 
     pub fn resume_key(&self) -> &str {
@@ -209,10 +211,7 @@ impl Probed {
 
     /// True when the response declares HTML instead of a binary asset.
     pub fn is_html(&self) -> bool {
-        self.content_type().is_some_and(|ct| {
-            let mime = ct.split(';').next().unwrap_or("").trim();
-            mime.eq_ignore_ascii_case("text/html") || mime.eq_ignore_ascii_case("application/xhtml+xml")
-        })
+        self.0.is_html()
     }
 }
 
@@ -227,6 +226,9 @@ pub async fn probe_once(client: &Client, url: &str, headers: &HeaderMap) -> Resu
 }
 
 async fn download_with_probe(client: &Client, req: &Request, dir: &Path, p: probe::Probe, stats: &Arc<Stats>, cancel: &CancellationToken) -> Result<Outcome> {
+    if req.reject_html && p.is_html() {
+        return Err(Error::HtmlPage);
+    }
     let name = match &req.target {
         Target::Dir(_) => req.filename.as_deref().map(probe::sanitize).filter(|n| !n.is_empty()).unwrap_or_else(|| p.filename.clone()),
         Target::File(f) => f.file_name().ok_or_else(|| std::io::Error::other("not a file path"))?.to_string_lossy().into_owned(),

@@ -18,6 +18,15 @@ pub(crate) struct Probe {
     pub body: Option<Response>,
 }
 
+impl Probe {
+    pub(crate) fn is_html(&self) -> bool {
+        self.content_type.as_deref().is_some_and(|ct| {
+            let mime = ct.split(';').next().unwrap_or("").trim();
+            mime.eq_ignore_ascii_case("text/html") || mime.eq_ignore_ascii_case("application/xhtml+xml")
+        })
+    }
+}
+
 /// Probe with an open-ended `Range: bytes=0-` (many servers reject HEAD). A 206
 /// tells us the size and range support; either way the body is the start of the file.
 pub(crate) async fn probe(client: &Client, url: &str, headers: &HeaderMap) -> Result<Probe> {
