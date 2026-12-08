@@ -1,5 +1,5 @@
 #!/bin/sh
-# Smart Download Manager (SDM) installer for Linux and macOS
+# Smart Download Manager (SDM) installer for Linux
 #   curl -fsSL https://raw.githubusercontent.com/rohityadav-sas/sdm/main/scripts/install.sh | sh
 #
 # Environment:
@@ -31,7 +31,6 @@ ver_of() { [ -x "$1" ] && "$1" --version 2>/dev/null | sed -n 's/^sdm //p' | hea
 
 case "$(uname -s)" in
   Linux)  os=linux ;;
-  Darwin) os=macos ;;
   *) die "unsupported OS (on Windows use scripts/install.ps1)" ;;
 esac
 case "$(uname -m)" in
@@ -78,7 +77,7 @@ old_ver=$(ver_of "$dir/sdm")
 
 has_prebuilt=0
 case "$os-$arch" in
-  linux-x86_64|macos-arm64) has_prebuilt=1 ;;
+  linux-x86_64) has_prebuilt=1 ;;
 esac
 
 if [ "$has_prebuilt" = 1 ]; then

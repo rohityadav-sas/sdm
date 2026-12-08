@@ -1,4 +1,4 @@
-# Build and test on all three desktop platforms; publish a release (raw binaries + SHA256SUMS)
+# Build and test on Linux and Windows; publish a release (raw binaries + SHA256SUMS)
 # automatically whenever Cargo.toml's version does not yet have a release (or on v* tags).
 name: ci
 on:
@@ -48,7 +48,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
@@ -84,9 +84,6 @@ jobs:
           - os: windows-latest
             target: windows-x86_64
             triple: x86_64-pc-windows-msvc
-          - os: macos-latest
-            target: macos-arm64
-            triple: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -132,8 +129,6 @@ jobs:
           extra=""
           if [ "$RUNNER_OS" = Linux ]; then
             extra="-Cforce-unwind-tables=no -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=safe"
-          elif [ "$RUNNER_OS" = macOS ]; then
-            extra="-Cforce-unwind-tables=no -C link-arg=-Wl,-dead_strip"
           fi
           RUSTC_WRAPPER="${GITHUB_WORKSPACE}/target/rustc_wrap$ext" \
           RUSTFLAGS="-Zunstable-options -Cpanic=immediate-abort -Zlocation-detail=none -Zfmt-debug=none $extra" \

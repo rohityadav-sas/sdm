@@ -46,23 +46,6 @@ pub fn browsers() -> Vec<Browser> {
     ]
 }
 
-#[cfg(target_os = "macos")]
-pub fn browsers() -> Vec<Browser> {
-    let base = dirs::home_dir().unwrap_or_default().join("Library/Application Support");
-    let b = |name, sub: &str, kind| {
-        let detect = base.join(sub);
-        Browser { name, kind, manifests: detect.join("NativeMessagingHosts"), detect }
-    };
-    vec![
-        b("Google Chrome", "Google/Chrome", Kind::Chromium),
-        b("Chromium", "Chromium", Kind::Chromium),
-        b("Brave", "BraveSoftware/Brave-Browser", Kind::Chromium),
-        b("Microsoft Edge", "Microsoft Edge", Kind::Chromium),
-        b("Vivaldi", "Vivaldi", Kind::Chromium),
-        b("Firefox", "Mozilla", Kind::Firefox),
-    ]
-}
-
 #[cfg(target_os = "windows")]
 pub fn browsers() -> Vec<Browser> {
     // Windows registers hosts in the registry; the manifest lives in our data dir.

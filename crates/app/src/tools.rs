@@ -209,7 +209,6 @@ fn ytdlp_asset_name() -> &'static str {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("windows", "aarch64") => "yt-dlp_arm64.exe",
         ("windows", _) => "yt-dlp.exe",
-        ("macos", _) => "yt-dlp_macos",
         ("linux", "aarch64") => "yt-dlp_linux_aarch64",
         _ => "yt-dlp_linux",
     }
@@ -220,8 +219,6 @@ fn ffmpeg_asset() -> (&'static str, ArchiveKind) {
         ("windows", "aarch64") => ("ffmpeg-master-latest-winarm64-gpl.zip", ArchiveKind::Zip),
         ("windows", _) => ("ffmpeg-master-latest-win64-gpl.zip", ArchiveKind::Zip),
         ("linux", "aarch64") => ("ffmpeg-master-latest-linuxarm64-gpl.tar.xz", ArchiveKind::TarXz),
-        ("linux", _) => ("ffmpeg-master-latest-linux64-gpl.tar.xz", ArchiveKind::TarXz),
-        ("macos", _) => ("ffmpeg.zip", ArchiveKind::Zip),
         _ => ("ffmpeg-master-latest-linux64-gpl.tar.xz", ArchiveKind::TarXz),
     }
 }
@@ -230,8 +227,6 @@ fn deno_asset_name() -> &'static str {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("windows", "aarch64") => "deno-aarch64-pc-windows-msvc.zip",
         ("windows", _) => "deno-x86_64-pc-windows-msvc.zip",
-        ("macos", "aarch64") => "deno-aarch64-apple-darwin.zip",
-        ("macos", _) => "deno-x86_64-apple-darwin.zip",
         ("linux", "aarch64") => "deno-aarch64-unknown-linux-gnu.zip",
         _ => "deno-x86_64-unknown-linux-gnu.zip",
     }
@@ -452,17 +447,14 @@ pub(crate) async fn fetch_text_with_modified(client: &Client, url: &str) -> Resu
 struct Sources {
     ytdlp_repo: String,
     ffmpeg_builds_repo: String,
-    ffmpeg_macos_redirect: String,
     deno_repo: String,
 }
 
 impl Sources {
     fn upstream() -> Self {
-        let mac_arch = if std::env::consts::ARCH == "aarch64" { "arm64" } else { "amd64" };
         Self {
             ytdlp_repo: "https://github.com/yt-dlp/yt-dlp".into(),
             ffmpeg_builds_repo: "https://github.com/yt-dlp/FFmpeg-Builds".into(),
-            ffmpeg_macos_redirect: format!("https://ffmpeg.martin-riedl.de/redirect/latest/macos/{mac_arch}/release/ffmpeg.zip"),
             deno_repo: "https://github.com/denoland/deno".into(),
         }
     }
@@ -501,42 +493,6 @@ async fn check_tool_with_sources(client: &Client, dir: &Path, tool: Tool, src: &
                     }
                 };
                 (tag, url, sha256, ArchiveKind::RawExecutable, false)
-            }
-        }
-        Tool::Ffmpeg if cfg!(target_os = "macos") => {
-            let nr = no_redirect_http_client(client);
-            let mut resp = head_with_retry(nr, &src.ffmpeg_macos_redirect, 15).await?;
-            if resp.status() == engine::StatusCode::METHOD_NOT_ALLOWED || resp.status() == engine::StatusCode::FORBIDDEN {
-                resp = request_with_retry(|| {
-                    tokio::time::timeout(
-                        Duration::from_secs(15),
-                        nr.get(&src.ffmpeg_macos_redirect).header("range", "bytes=0-0").send(),
-                    )
-                })
-                .await?;
-            }
-            let final_url = if resp.status().is_redirection() {
-                resp.headers()
-                    .get("location")
-                    .and_then(|v| v.to_str().ok())
-                    .map(|s| s.trim().to_string())
-                    .ok_or_else(|| "Could not resolve macOS ffmpeg build".to_string())?
-            } else {
-                resp.error_for_status().map_err(|e| friendly_request_error(&e))?.url().as_str().to_string()
-            };
-            let ver = final_url
-                .rsplit('/')
-                .nth(1)
-                .and_then(|seg| seg.split_once('_').map(|(_, v)| v).or(Some(seg)))
-                .filter(|v| !v.is_empty())
-                .unwrap_or("latest")
-                .to_string();
-            if installed && installed_version.as_deref().is_some_and(|v| normalize_version(v) == normalize_version(&ver)) {
-                (ver, final_url, stored_sha, ArchiveKind::Zip, true)
-            } else {
-                let (sum_txt, _) = fetch_text_with_modified(client, &format!("{final_url}.sha256")).await?;
-                let sha256 = parse_single_sha256(&sum_txt).ok_or_else(|| "Invalid macOS ffmpeg checksum".to_string())?;
-                (ver, final_url, sha256, ArchiveKind::Zip, false)
             }
         }
         Tool::Ffmpeg => {
@@ -1064,7 +1020,6 @@ mod tests {
         let src = Sources {
             ytdlp_repo: format!("{base}/yt"),
             ffmpeg_builds_repo: format!("{base}/ff"),
-            ffmpeg_macos_redirect: String::new(),
             deno_repo: format!("{base}/deno"),
         };
 
@@ -1114,11 +1069,9 @@ mod tests {
         let ff_path2 = install_or_update_in(&client, &dir, &tarxz_info, &UpdateProgress::new(), &cancel).await.unwrap();
         assert_eq!(std::fs::read(&ff_path2).unwrap(), ff_v2);
 
-        if !cfg!(target_os = "macos") {
-            let ff_recheck = check_tool_with_sources(&client, &dir, Tool::Ffmpeg, &src).await.unwrap();
-            assert!(!ff_recheck.is_newer);
-            assert_eq!(ff_recheck.latest_version, "2026-12-04");
-        }
+        let ff_recheck = check_tool_with_sources(&client, &dir, Tool::Ffmpeg, &src).await.unwrap();
+        assert!(!ff_recheck.is_newer);
+        assert_eq!(ff_recheck.latest_version, "2026-12-04");
 
         // Corrupted checksum must fail before modifying destination
         let bad_info = ToolUpdateInfo {
@@ -1224,7 +1177,6 @@ mod tests {
         let src = Sources {
             ytdlp_repo: format!("http://{addr}/yt"),
             ffmpeg_builds_repo: format!("http://{addr}/ff"),
-            ffmpeg_macos_redirect: String::new(),
             deno_repo: format!("http://{addr}/deno"),
         };
 
@@ -1250,10 +1202,8 @@ mod tests {
         assert!(!yt.is_newer);
         let deno = check_tool_with_sources(&client, &dir, Tool::Deno, &src).await.unwrap();
         assert!(!deno.is_newer);
-        if !cfg!(target_os = "macos") {
-            let ff = check_tool_with_sources(&client, &dir, Tool::Ffmpeg, &src).await.unwrap();
-            assert!(!ff.is_newer);
-        }
+        let ff = check_tool_with_sources(&client, &dir, Tool::Ffmpeg, &src).await.unwrap();
+        assert!(!ff.is_newer);
         assert_eq!(checksum_gets.load(Ordering::SeqCst), 0, "up-to-date checks must not GET checksum bodies");
 
         // Closed port produces clean human error without raw reqwest URL debug text.
@@ -1302,7 +1252,6 @@ mod tests {
         let src = Sources {
             ytdlp_repo: format!("{base}/yt"),
             ffmpeg_builds_repo: format!("{base}/ff"),
-            ffmpeg_macos_redirect: String::new(),
             deno_repo: format!("{base}/deno"),
         };
 
@@ -1311,12 +1260,10 @@ mod tests {
         assert!(yt.is_newer);
         assert_eq!(yt.sha256, yt_sha);
 
-        if !cfg!(target_os = "macos") {
-            let ff = check_tool_with_sources(&client, &dir, Tool::Ffmpeg, &src).await.unwrap();
-            assert!(ff.is_newer);
-            assert_eq!(ff.sha256, ff_sha);
-            assert_eq!(ff.latest_version, "2026-12-06");
-        }
+        let ff = check_tool_with_sources(&client, &dir, Tool::Ffmpeg, &src).await.unwrap();
+        assert!(ff.is_newer);
+        assert_eq!(ff.sha256, ff_sha);
+        assert_eq!(ff.latest_version, "2026-12-06");
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);

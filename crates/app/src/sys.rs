@@ -12,33 +12,20 @@ fn spawn(mut c: Command) {
 }
 
 pub fn open(path: &Path) {
-    let program = if cfg!(target_os = "macos") {
-        "open"
-    } else if cfg!(windows) {
-        "explorer"
-    } else {
-        "xdg-open"
-    };
+    let program = if cfg!(windows) { "explorer" } else { "xdg-open" };
     let mut c = Command::new(program);
     c.arg(path);
     spawn(c);
 }
 
+#[cfg(target_os = "linux")]
 fn escape_markup(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-fn escape_applescript(s: &str) -> String {
-    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"").replace('\r', " ").replace('\n', " ");
-    format!("\"{escaped}\"")
-}
-
 pub fn notify(title: &str, body: &str) {
-    if cfg!(target_os = "macos") {
-        let mut c = Command::new("osascript");
-        c.args(["-e", &format!("display notification {} with title {}", escape_applescript(body), escape_applescript(title))]);
-        spawn(c);
-    } else if cfg!(all(unix, not(target_os = "macos"))) {
+    #[cfg(target_os = "linux")]
+    {
         let mut c = Command::new("notify-send");
         c.args(["--app-name=SDM", "--icon=sdm", "--", &escape_markup(title)]);
         if !body.is_empty() {
@@ -46,4 +33,6 @@ pub fn notify(title: &str, body: &str) {
         }
         spawn(c);
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (title, body);
 }

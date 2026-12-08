@@ -9,7 +9,7 @@ crates/testkit   shared test support (dev-dependency of engine and app)
 extension/       Chromium (MV3) and Firefox (MV2) WebExtension; embedded into the binary with include_bytes!
 packaging/       .desktop, icons, install.sh, RPM spec
 scripts/         install.sh, install.ps1, pack-extension.sh
-.github/workflows/ci.yml  tests on Linux/Windows/macOS; on tags a release (raw binaries + SHA256SUMS) and an RPM
+.github/workflows/ci.yml  tests on Linux/Windows; on tags a release (raw binaries + SHA256SUMS) and an RPM
 ```
 
 ## engine (`crates/engine`)

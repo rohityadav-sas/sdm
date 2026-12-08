@@ -41,7 +41,6 @@ pub fn asset_name() -> Option<String> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => Some("sdm-linux-x86_64".into()),
         ("windows", "x86_64") => Some("sdm-windows-x86_64.exe".into()),
-        ("macos", "aarch64") => Some("sdm-macos-arm64".into()),
         _ => None,
     }
 }

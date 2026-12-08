@@ -2131,11 +2131,7 @@ impl Ctl {
         let tool = entry.tool;
         if !silent {
             entry.state = ToolState::Checking;
-            entry.status = if tool == tools::Tool::Ffmpeg && cfg!(target_os = "macos") {
-                "Checking mirror…".into()
-            } else {
-                "Checking GitHub releases…".into()
-            };
+            entry.status = "Checking GitHub releases…".into();
             self.sync_tool_row(idx);
             self.sync_tools_summary();
         }
@@ -2211,7 +2207,7 @@ impl Ctl {
             .as_ref()
             .map(|p| format!("{} {}", tool.display_name(), p.latest_version))
             .unwrap_or_else(|| tool.display_name().into());
-        let src = if tool == tools::Tool::Ffmpeg && cfg!(target_os = "macos") { "mirror" } else { "GitHub" };
+        let src = "GitHub";
         let progress = Arc::new(update::UpdateProgress::new());
         entry.state = ToolState::Updating;
         entry.progress_val = 0.0;
