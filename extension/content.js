@@ -4,7 +4,8 @@
   'use strict';
 
   const api = typeof browser !== 'undefined' ? browser : (typeof chrome !== 'undefined' ? chrome : null);
-  if (!api || !api.runtime || (api.extension && api.extension.inIncognitoContext)) return;
+  if (!api || !api.runtime) return;
+  const inIncognito = Boolean(api.extension && api.extension.inIncognitoContext);
 
   const LOCAL_DECRYPT_URL_RE = /^https?:\/\/(?:[^/]+\.)?limewire\.com\/decrypt\//i;
   const DIRECT_DOWNLOAD_EXT_RE = /\.(?:zip|7z|rar|tar|gz|tgz|bz2|tbz2|xz|txz|zst|lz4|exe|msi|msix|dmg|pkg|deb|rpm|appimage|apk|xapk|iso|img|cab|whl|jar|xpi|crx|ova|ovf|vdi|vmdk|nupkg|flatpak|snap)$/i;
@@ -145,6 +146,29 @@
       tmp.remove();
     }
   }
+
+  let lastSentUrl = '';
+  function reportTopUrl(force) {
+    if (window !== window.top) return;
+    const u = location.href;
+    if (!u || (!force && u === lastSentUrl)) return;
+    lastSentUrl = u;
+    notifyBackground({ type: 'sdm-tab-url', url: u });
+  }
+
+  reportTopUrl(true);
+  if (window === window.top) {
+    if (typeof navigation !== 'undefined' && typeof navigation.addEventListener === 'function') {
+      navigation.addEventListener('navigatesuccess', () => reportTopUrl(false));
+    }
+    window.addEventListener('DOMContentLoaded', () => reportTopUrl(true), true);
+    window.addEventListener('pageshow', () => reportTopUrl(true), true);
+    window.addEventListener('popstate', () => reportTopUrl(false), true);
+    window.addEventListener('hashchange', () => reportTopUrl(false), true);
+    window.addEventListener('yt-navigate-finish', () => reportTopUrl(true), true);
+  }
+
+  if (inIncognito) return;
 
   document.addEventListener('contextmenu', (e) => {
     if (!settings.enabled) return;

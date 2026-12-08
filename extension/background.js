@@ -9,8 +9,59 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
   const api = typeof browser !== 'undefined' ? browser : chrome;
   const V = SdmCommon;
 
-  // Warm settings cache so capture checks have zero storage-read latency.
+  // Warm settings + extractor cache on wake so tab checks are O(1); only refresh over native host if stale.
   V.getSettings().catch(() => {});
+  V.loadExtractors().then(() => (V.isExtractorsStale() ? V.syncExtractors() : false)).catch(() => {});
+
+  const actionApi = api.action || api.browserAction;
+  const tabUrls = new Map();
+
+  function applyTabAction(tabId, url) {
+    if (!actionApi || typeof tabId !== 'number' || tabId < 0) return;
+    if (url) {
+      if (tabUrls.size > 200) tabUrls.clear();
+      tabUrls.set(tabId, url);
+    }
+    const targetUrl = url || tabUrls.get(tabId) || '';
+    const supported = V.isSupportedVideoPage(targetUrl);
+    // Always re-apply without skipping: Chrome resets per-tab popup/title
+    // state back to default on every navigation commit.
+    try {
+      actionApi.setPopup({ tabId, popup: supported ? '' : 'popup.html' });
+      if (typeof actionApi.setBadgeText === 'function') actionApi.setBadgeText({ tabId, text: '' });
+      if (typeof actionApi.setTitle === 'function') actionApi.setTitle({ tabId, title: supported ? 'Open in SDM' : 'SDM' });
+    } catch (_) { /* ignore */ }
+  }
+
+  if (api.tabs) {
+    if (api.tabs.onRemoved) {
+      api.tabs.onRemoved.addListener((tabId) => tabUrls.delete(tabId));
+    }
+    if (api.tabs.onUpdated) {
+      api.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+        if (!changeInfo || (!changeInfo.status && !changeInfo.url)) return;
+        const url = changeInfo.url || (tab && tab.url) || tabUrls.get(tabId) || '';
+        if (url) applyTabAction(tabId, url);
+      });
+    }
+    if (api.tabs.onActivated) {
+      api.tabs.onActivated.addListener((info) => {
+        if (!info || typeof info.tabId !== 'number' || typeof api.tabs.get !== 'function') return;
+        try {
+          api.tabs.get(info.tabId, (tab) => {
+            void (api.runtime && api.runtime.lastError);
+            if (tab && tab.url) applyTabAction(tab.id, tab.url);
+          });
+        } catch (_) { /* ignore */ }
+      });
+    }
+  }
+  if (actionApi && actionApi.onClicked) {
+    actionApi.onClicked.addListener((tab) => {
+      if (!tab || !V.isCapturableUrl(tab.url)) return;
+      V.openInSdm(tab.url, { incognito: Boolean(tab.incognito) }).catch(() => {});
+    });
+  }
 
   const pendingResume = new Map();
   const pendingSuggests = new Map();
@@ -122,6 +173,18 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
   if (api.runtime && api.runtime.onMessage) {
     api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (!msg) return;
+      if (msg.type === 'sdm-tab-url') {
+        const tabId = sender && sender.tab && sender.tab.id;
+        const url = msg.url || (sender && sender.tab && sender.tab.url) || '';
+        applyTabAction(tabId, url);
+        if (V.isExtractorsStale()) {
+          V.syncExtractors().then((changed) => {
+            if (changed) applyTabAction(tabId, url);
+          }).catch(() => {});
+        }
+        sendResponse({ ok: true });
+        return;
+      }
       if (msg.type === 'sdm-mark-save-as') {
         if (Array.isArray(msg.urls)) {
           for (const u of msg.urls) markSaveAsBypass(u);
@@ -241,12 +304,13 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
 
   function setupMenu() {
     V.getSettings().catch(() => {});
+    V.syncExtractors().catch(() => {});
     try {
       api.contextMenus.removeAll(() => {
         api.contextMenus.create({
           id: 'sdm-download',
           title: 'Download with SDM',
-          contexts: ['link', 'video', 'audio', 'image'],
+          contexts: ['page', 'link', 'video', 'audio', 'image'],
         });
       });
     } catch (_) { /* menus unavailable */ }
@@ -259,7 +323,12 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
       if (info.menuItemId !== 'sdm-download') return;
       if (tab && tab.incognito) return;
       const target = [info.linkUrl, info.srcUrl, info.pageUrl].find(V.isCapturableUrl);
-      if (target) V.captureLink(target, info.pageUrl, { incognito: Boolean(tab && tab.incognito) }).catch(() => {});
+      if (target) {
+        V.captureLink(target, info.pageUrl, {
+          incognito: Boolean(tab && tab.incognito),
+          openDialog: target === info.pageUrl || V.isSupportedVideoPage(target),
+        }).catch(() => {});
+      }
     });
   }
 })();

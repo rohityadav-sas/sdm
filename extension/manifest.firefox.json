@@ -15,6 +15,7 @@
     "cookies",
     "storage",
     "contextMenus",
+    "activeTab",
     "<all_urls>"
   ],
   "background": {
@@ -31,6 +32,9 @@
       "all_frames": true
     }
   ],
+  "options_ui": {
+    "page": "popup.html"
+  },
   "browser_action": {
     "default_title": "SDM",
     "default_popup": "popup.html",

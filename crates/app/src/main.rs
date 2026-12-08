@@ -33,7 +33,8 @@ fn main() {
         // Invoked silently by Windows Settings -> Apps / Control Panel.
         Some("--uninstall") => uninstall_cli(),
         _ => {
-            if let Err(e) = run_gui(args.into_iter().find(|a| format::is_http_link(a))) {
+            let background = args.iter().any(|a| a == "--background");
+            if let Err(e) = run_gui(args.into_iter().find(|a| format::is_http_link(a)), background) {
                 eprintln!("sdm: {e}");
                 std::process::exit(1);
             }
@@ -111,11 +112,11 @@ fn prefer_x11(selector: slint::BackendSelector) -> slint::BackendSelector {
     selector.with_winit_event_loop_builder(event_loop)
 }
 
-fn run_gui(url: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
+fn run_gui(url: Option<String>, background: bool) -> Result<(), Box<dyn std::error::Error>> {
     update::exe()?; // remember the path before any self-update replaces the file
 
     let req = match url.clone() {
-        Some(url) => Request::Add { url, headers: Default::default(), filename: None, intercept: false },
+        Some(url) => Request::Add { url, headers: Default::default(), filename: None, intercept: false, open_dialog: false },
         None => Request::Show,
     };
     let msg = Message::new(req, Some(Source::Cli));
@@ -151,7 +152,11 @@ fn run_gui(url: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(u) = url {
         app.add_url(&u);
     }
-    ui.show()?;
+    if background {
+        app.set_background(true);
+    } else {
+        ui.show()?;
+    }
     #[cfg(target_os = "linux")]
     slint::winit_030::winit::platform::startup_notify::reset_activation_token_env();
     // Keeps running while the window is hidden so downloads can continue in the background.

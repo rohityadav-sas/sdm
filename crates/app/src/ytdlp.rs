@@ -362,6 +362,29 @@ pub fn refresh_extractors_now() {
     }
 }
 
+/// Export the full dynamic extractor domain/name lists (plus baseline `VIDEO_HOSTS`)
+/// for fast O(1) matching in the browser extension.
+pub fn export_extractor_lists() -> (String, Vec<String>, Vec<String>) {
+    refresh_extractors_if_stale();
+    let mut domains: HashSet<String> = VIDEO_HOSTS.iter().map(|s| (*s).to_string()).collect();
+    let mut names = HashSet::new();
+    let mut stamp = String::from("seed");
+    if let Ok(guard) = extractor_index().read()
+        && let Some(idx) = guard.as_ref()
+    {
+        if !idx.stamp.is_empty() {
+            stamp = idx.stamp.clone();
+        }
+        domains.extend(idx.domains.iter().cloned());
+        names.extend(idx.names.iter().cloned());
+    }
+    let mut domains_vec: Vec<String> = domains.into_iter().collect();
+    domains_vec.sort();
+    let mut names_vec: Vec<String> = names.into_iter().collect();
+    names_vec.sort();
+    (stamp, domains_vec, names_vec)
+}
+
 fn refresh_extractors_from_exe(exe: &Path, stamp: &str) {
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("--list-extractors")
@@ -974,6 +997,7 @@ fn build_qualities(url: &str, extract: &Extract, raw_json: &[u8]) -> Vec<VideoQu
     // Collapse duplicate mirrors (HTTPS vs HLS, muxed vs video-only, low-fps variants) per
     // (resolution, HFR >= 48fps, codec, premium), keeping the best candidate in each bucket.
     let mut best_by_bucket: HashMap<(u32, bool, &'static str, bool), &FormatInfo> = HashMap::new();
+    let mut bucket_tbr: HashMap<(u32, bool, bool), f64> = HashMap::new();
     let candidate_rank = |f: &FormatInfo| {
         let fps = f.fps.map(|v| v.round() as u32).unwrap_or(0);
         let br = f.tbr.unwrap_or(0.0).round() as u64;
@@ -987,6 +1011,12 @@ fn build_qualities(url: &str, extract: &Extract, raw_json: &[u8]) -> Vec<VideoQu
         let high_fps = fps >= 48;
         let vcodec = codec_for_format(v);
         let prem = is_premium(v);
+        if let Some(tbr) = v.tbr.filter(|&b| b > 0.0) {
+            bucket_tbr
+                .entry((h, high_fps, prem))
+                .and_modify(|cur| *cur = cur.max(tbr))
+                .or_insert(tbr);
+        }
         let bucket = (h, high_fps, vcodec, prem);
         match best_by_bucket.entry(bucket) {
             std::collections::hash_map::Entry::Vacant(e) => {
@@ -1036,9 +1066,16 @@ fn build_qualities(url: &str, extract: &Extract, raw_json: &[u8]) -> Vec<VideoQu
         let v_id = v.format_id.as_deref().unwrap();
         let h = v.height.unwrap_or(0);
         let fps = v.fps.map(|f| f.round() as u32).unwrap_or(0);
+        let high_fps = fps >= 48;
         let vcodec = codec_for_format(v);
         let is_hls = is_hls_proto(v);
         let prem = is_premium(v);
+        let mut v_eff = (*v).clone();
+        if v_eff.tbr.is_none()
+            && let Some(&tbr) = bucket_tbr.get(&(h, high_fps, prem))
+        {
+            v_eff.tbr = Some(tbr);
+        }
         let video_only = v.acodec.as_deref() == Some("none");
         let muxed = !video_only;
 
@@ -1075,11 +1112,11 @@ fn build_qualities(url: &str, extract: &Extract, raw_json: &[u8]) -> Vec<VideoQu
                 id: extract.id.clone(),
                 title: title.clone(),
                 ext: ext.clone(),
-                tracks: vec![(*v).clone(), (*a).clone()],
+                tracks: vec![v_eff.clone(), (*a).clone()],
                 single: None,
                 raw_json: (*raw_arc).clone(),
             };
-            (format!("{v_id}+{a_id}"), format_size_label(&[v, a], extract.duration), proto_badge(&[v, a]), ext, Some(Arc::new(pre)))
+            (format!("{v_id}+{a_id}"), format_size_label(&[&v_eff, a], extract.duration), proto_badge(&[v, a]), ext, Some(Arc::new(pre)))
         } else {
             let ext = v.ext.clone().unwrap_or_else(|| "mp4".into());
             detail_parts.push(ext.to_ascii_uppercase());
@@ -1088,10 +1125,10 @@ fn build_qualities(url: &str, extract: &Extract, raw_json: &[u8]) -> Vec<VideoQu
                 title: title.clone(),
                 ext: ext.clone(),
                 tracks: Vec::new(),
-                single: Some((*v).clone()),
+                single: Some(v_eff.clone()),
                 raw_json: (*raw_arc).clone(),
             };
-            (v_id.to_string(), format_size_label(&[v], extract.duration), proto_badge(&[v]), ext, Some(Arc::new(pre)))
+            (v_id.to_string(), format_size_label(&[&v_eff], extract.duration), proto_badge(&[v]), ext, Some(Arc::new(pre)))
         };
 
         out.push(VideoQualityEntry {
@@ -1458,7 +1495,7 @@ async fn fetch_http_exact_len(
     let resp = tokio::select! {
         biased;
         _ = cancel.cancelled() => return None,
-        r = tokio::time::timeout(Duration::from_millis(1200), client.head(url).headers(headers.clone()).send()) => r.ok()?.ok()?,
+        r = tokio::time::timeout(Duration::from_millis(3000), client.head(url).headers(headers.clone()).send()) => r.ok()?.ok()?,
     };
     if resp.status().is_success()
         && let Some(len) = resp
@@ -1476,7 +1513,7 @@ async fn fetch_http_exact_len(
         biased;
         _ = cancel.cancelled() => return None,
         r = tokio::time::timeout(
-            Duration::from_millis(1200),
+            Duration::from_millis(2500),
             client.get(url).headers(headers).header("range", "bytes=0-0").send(),
         ) => r.ok()?.ok()?,
     };
@@ -1586,27 +1623,105 @@ async fn probe_hls_stream_size(
     (est > 0).then_some((est, true))
 }
 
-async fn enrich_inspection_sizes(
+pub const CALCULATING_SIZE: &str = "Calculating…";
+pub type QualitySizeUpdate = (usize, String, Option<Arc<PreExtracted>>);
+
+fn format_needs_size_probe(f: &FormatInfo) -> bool {
+    f.is_http_or_hls()
+        && f.filesize.is_none()
+        && f.url.as_deref().is_some_and(|u| youtube_clen(u).is_none())
+}
+
+pub fn has_pending_size_probes(info: &VideoInspection) -> bool {
+    info.qualities.iter().any(|q| {
+        q.pre_extract.as_ref().is_some_and(|pre| {
+            pre.tracks.iter().any(format_needs_size_probe) || pre.single.as_ref().is_some_and(format_needs_size_probe)
+        })
+    })
+}
+
+fn mark_calculating_sizes(info: &mut VideoInspection) {
+    for q in &mut info.qualities {
+        let needs = q.pre_extract.as_ref().is_some_and(|pre| {
+            pre.tracks.iter().any(format_needs_size_probe) || pre.single.as_ref().is_some_and(format_needs_size_probe)
+        });
+        if needs && q.size == "Size unknown" {
+            q.size = CALCULATING_SIZE.into();
+        }
+    }
+}
+
+fn apply_overrides_to_quality(
+    q: &mut VideoQualityEntry,
+    dur: Option<f64>,
+    overrides: &HashMap<String, (u64, bool)>,
+    pending_urls: &HashSet<String>,
+) -> bool {
+    let Some(pre_arc) = q.pre_extract.as_mut() else {
+        return false;
+    };
+    let prev_size = q.size.clone();
+    let pre = Arc::make_mut(pre_arc);
+    let mut still_pending = false;
+    let mut apply = |f: &mut FormatInfo| {
+        if let Some(u) = f.url.as_deref() {
+            if let Some(&(sz, approx)) = overrides.get(u) {
+                if approx {
+                    f.filesize_approx = Some(sz);
+                } else {
+                    f.filesize = Some(sz);
+                    f.filesize_approx = None;
+                }
+            } else if pending_urls.contains(u) {
+                still_pending = true;
+            }
+        }
+    };
+    for t in &mut pre.tracks {
+        apply(t);
+    }
+    if let Some(ref mut s) = pre.single {
+        apply(s);
+    }
+    let resolved = if let Some(ref s) = pre.single {
+        format_size_with_overrides(&[s], dur, overrides)
+    } else if !pre.tracks.is_empty() {
+        let refs: Vec<&FormatInfo> = pre.tracks.iter().collect();
+        format_size_with_overrides(&refs, dur, overrides)
+    } else {
+        return false;
+    };
+    q.size = if resolved == "Size unknown" && still_pending {
+        CALCULATING_SIZE.into()
+    } else {
+        resolved
+    };
+    q.size != prev_size
+}
+
+pub async fn probe_inspection_sizes(
     client: &Client,
     headers: &[(String, String)],
-    info: &mut VideoInspection,
+    qualities: &mut [VideoQualityEntry],
+    duration_secs: Option<f64>,
     cancel: &CancellationToken,
+    mut on_update: impl FnMut(Vec<QualitySizeUpdate>),
 ) {
     let mut pending: Vec<(String, bool, engine::HeaderMap)> = Vec::new();
-    let mut seen_urls = std::collections::HashSet::new();
-    let collect_fmt = |f: &FormatInfo, seen: &mut std::collections::HashSet<String>, out: &mut Vec<(String, bool, engine::HeaderMap)>| {
-        if !f.is_http_or_hls() || f.filesize.is_some() {
+    let mut seen_urls = HashSet::new();
+    let collect_fmt = |f: &FormatInfo, seen: &mut HashSet<String>, out: &mut Vec<(String, bool, engine::HeaderMap)>| {
+        if !format_needs_size_probe(f) {
             return;
         }
         let Some(u) = f.url.as_deref() else { return };
-        if youtube_clen(u).is_some() || !seen.insert(u.to_string()) {
+        if !seen.insert(u.to_string()) {
             return;
         }
         let is_hls = matches!(f.protocol.as_deref(), Some("m3u8" | "m3u8_native"));
         out.push((u.to_string(), is_hls, format_headers(headers, f.http_headers.as_ref())));
     };
 
-    for q in &info.qualities {
+    for q in qualities.iter() {
         if let Some(ref pre) = q.pre_extract {
             for t in &pre.tracks {
                 collect_fmt(t, &mut seen_urls, &mut pending);
@@ -1623,7 +1738,7 @@ async fn enrich_inspection_sizes(
     let mut overrides: HashMap<String, (u64, bool)> = HashMap::new();
     let mut iter = pending.into_iter();
     let mut set = JoinSet::new();
-    let spawn_one = |set: &mut JoinSet<Option<(String, (u64, bool))>>, (u, is_hls, h): (String, bool, engine::HeaderMap)| {
+    let spawn_one = |set: &mut JoinSet<(String, Option<(u64, bool)>)>, (u, is_hls, h): (String, bool, engine::HeaderMap)| {
         let (cl, tok) = (client.clone(), cancel.clone());
         set.spawn(async move {
             let res = if is_hls {
@@ -1631,14 +1746,15 @@ async fn enrich_inspection_sizes(
             } else {
                 probe_http_stream_size(&cl, &u, h, &tok).await
             };
-            res.map(|v| (u, v))
+            (u, res)
         });
     };
     for _ in 0..12 {
         let Some(item) = iter.next() else { break };
         spawn_one(&mut set, item);
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(2000);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(4500);
     loop {
         tokio::select! {
             biased;
@@ -1646,8 +1762,32 @@ async fn enrich_inspection_sizes(
             _ = tokio::time::sleep_until(deadline) => break,
             joined = set.join_next() => {
                 match joined {
-                    Some(Ok(Some((u, val)))) => { overrides.insert(u, val); }
-                    Some(_) => {}
+                    Some(Ok((u, Some(val)))) => {
+                        seen_urls.remove(&u);
+                        overrides.insert(u, val);
+                        let mut changed = Vec::new();
+                        for (idx, q) in qualities.iter_mut().enumerate() {
+                            if apply_overrides_to_quality(q, duration_secs, &overrides, &seen_urls) {
+                                changed.push((idx, q.size.clone(), q.pre_extract.clone()));
+                            }
+                        }
+                        if !changed.is_empty() {
+                            on_update(changed);
+                        }
+                    }
+                    Some(Ok((u, None))) => {
+                        seen_urls.remove(&u);
+                        let mut changed = Vec::new();
+                        for (idx, q) in qualities.iter_mut().enumerate() {
+                            if apply_overrides_to_quality(q, duration_secs, &overrides, &seen_urls) {
+                                changed.push((idx, q.size.clone(), q.pre_extract.clone()));
+                            }
+                        }
+                        if !changed.is_empty() {
+                            on_update(changed);
+                        }
+                    }
+                    Some(Err(_)) => {}
                     None => break,
                 }
                 if let Some(item) = iter.next() {
@@ -1656,39 +1796,33 @@ async fn enrich_inspection_sizes(
             }
         }
     }
-    if overrides.is_empty() {
+
+    if cancel.is_cancelled() {
         return;
     }
-
-    let dur = info.duration_secs;
-    for q in &mut info.qualities {
-        let Some(pre_arc) = q.pre_extract.as_mut() else { continue };
-        let pre = Arc::make_mut(pre_arc);
-        let apply = |f: &mut FormatInfo| {
-            if let Some(u) = f.url.as_deref()
-                && let Some(&(sz, approx)) = overrides.get(u)
-            {
-                if approx {
-                    f.filesize_approx = Some(sz);
-                } else {
-                    f.filesize = Some(sz);
-                    f.filesize_approx = None;
-                }
+    seen_urls.clear();
+    let mut final_updates = Vec::new();
+    for (idx, q) in qualities.iter_mut().enumerate() {
+        if apply_overrides_to_quality(q, duration_secs, &overrides, &seen_urls) || q.size == CALCULATING_SIZE {
+            if q.size == CALCULATING_SIZE {
+                q.size = "Size unknown".into();
             }
-        };
-        for t in &mut pre.tracks {
-            apply(t);
-        }
-        if let Some(ref mut s) = pre.single {
-            apply(s);
-        }
-        if let Some(ref s) = pre.single {
-            q.size = format_size_with_overrides(&[s], dur, &overrides);
-        } else if !pre.tracks.is_empty() {
-            let refs: Vec<&FormatInfo> = pre.tracks.iter().collect();
-            q.size = format_size_with_overrides(&refs, dur, &overrides);
+            final_updates.push((idx, q.size.clone(), q.pre_extract.clone()));
         }
     }
+    if !final_updates.is_empty() {
+        on_update(final_updates);
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+async fn enrich_inspection_sizes(
+    client: &Client,
+    headers: &[(String, String)],
+    info: &mut VideoInspection,
+    cancel: &CancellationToken,
+) {
+    probe_inspection_sizes(client, headers, &mut info.qualities, info.duration_secs, cancel, |_| {}).await;
 }
 
 /// Inspect full video metadata (`yt-dlp -J`) while publishing live steps into `phase`.
@@ -1716,8 +1850,7 @@ pub async fn inspect_with_phase(
     phase.set_detail("Parsing video formats");
     let mut info = parse_inspection(url, &raw)?;
     info.resolved_cookies = resolved;
-    phase.set_detail("Checking stream sizes");
-    enrich_inspection_sizes(client, headers, &mut info, cancel).await;
+    mark_calculating_sizes(&mut info);
     Ok(Some(info))
 }
 
@@ -2540,6 +2673,14 @@ async fn run_ytdlp_json_once(
     run_ytdlp_json_once_with_timeout(ytdlp, url, format_expr, headers, cookies, force_ipv4, Duration::from_secs(45), phase, cancel).await
 }
 
+fn extract_url_from_stderr(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix('[')?;
+    let (tag, after_tag) = rest.split_once(']')?;
+    let url = after_tag.trim().strip_prefix("Extracting URL:")?.trim();
+    (!url.is_empty()).then_some((tag, url))
+}
+
 async fn run_ytdlp_json_once_with_timeout(
     ytdlp: &Path,
     url: &str,
@@ -2565,12 +2706,18 @@ async fn run_ytdlp_json_once_with_timeout(
     let mut group_guard = ProcessGroupGuard(child.id());
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
+    let loop_cancel = CancellationToken::new();
     let (stdout_bytes, stderr_lines, status) = tokio::select! {
         biased;
         _ = cancel.cancelled() => {
             drop(group_guard);
             let _ = child.wait().await;
             return Ok(None);
+        }
+        _ = loop_cancel.cancelled() => {
+            drop(group_guard);
+            let _ = child.wait().await;
+            return Err("No downloadable video found on this page".into());
         }
         res = tokio::time::timeout(timeout, async {
             let out_fut = async {
@@ -2580,8 +2727,10 @@ async fn run_ytdlp_json_once_with_timeout(
                 }
                 Ok::<_, std::io::Error>(buf)
             };
-            let err_fut = async {
+            let loop_flag = loop_cancel.clone();
+            let err_fut = async move {
                 let mut lines = Vec::new();
+                let mut seen_urls: HashMap<(String, String), usize> = HashMap::new();
                 if let Some(s) = stderr {
                     use tokio::io::AsyncBufReadExt;
                     let mut lr = BufReader::new(s);
@@ -2589,6 +2738,16 @@ async fn run_ytdlp_json_once_with_timeout(
                     while lr.read_until(b'\n', &mut raw).await.unwrap_or(0) > 0 {
                         let line = String::from_utf8_lossy(&raw).trim_end_matches(&['\r', '\n'][..]).to_string();
                         raw.clear();
+                        if let Some((tag, target)) = extract_url_from_stderr(&line) {
+                            let count = seen_urls
+                                .entry((tag.to_string(), target.to_string()))
+                                .and_modify(|n| *n += 1)
+                                .or_insert(1);
+                            if *count >= 3 {
+                                loop_flag.cancel();
+                                break;
+                            }
+                        }
                         if let Some((tool, step)) = extraction_step_from_stderr(&line) {
                             set_step(phase, tool, step);
                         }
@@ -2604,6 +2763,9 @@ async fn run_ytdlp_json_once_with_timeout(
         }) => match res {
             Ok(inner) => {
                 group_guard.0 = None;
+                if loop_cancel.is_cancelled() {
+                    return Err("No downloadable video found on this page".into());
+                }
                 inner?
             }
             Err(_) => {
@@ -2742,7 +2904,12 @@ async fn run_ytdlp_json(
                         locked_err = Some(be);
                     }
                 }
-                Err(_) => {}
+                Err(be) => {
+                    let line = be.lines().next().unwrap_or(&be);
+                    if !is_auth_required_error(line) {
+                        return Err(Error::External(format_ytdlp_error(line)));
+                    }
+                }
             }
         }
         if let Some(le) = locked_err {
@@ -6740,5 +6907,98 @@ exit 1
         let thumb = thumb.expect("thumbnail decoded");
         assert_eq!((thumb.width, thumb.height), (1, 1));
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn calculating_sizes_carries_tbr_and_updates_progressively() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut parts = req.lines().next().unwrap_or("").split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let resp = if method == "HEAD" && path == "/known.mp4" {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 10485760\r\nConnection: close\r\n\r\n"
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let json = format!(
+            r#"{{
+                "title": "Mirror TBR & Calculating Test",
+                "webpage_url": "https://example.com/v",
+                "extractor_key": "Test",
+                "duration": 100,
+                "formats": [
+                    {{"format_id": "1080p", "ext": "mp4", "height": 1080, "protocol": "https", "url": "http://{addr}/known.mp4"}},
+                    {{"format_id": "hls-2000", "ext": "mp4", "height": 1080, "tbr": 2000.0, "protocol": "m3u8_native", "url": "http://{addr}/hls.m3u8"}},
+                    {{"format_id": "720p", "ext": "mp4", "height": 720, "protocol": "https", "url": "http://{addr}/missing.mp4"}}
+                ]
+            }}"#
+        );
+        let mut info = parse_inspection("https://example.com/v", json.as_bytes()).unwrap();
+        mark_calculating_sizes(&mut info);
+        // 1080p carries ~tbr estimate from its deduplicated HLS mirror; 720p has no tbr so shows Calculating…
+        assert!(info.qualities[0].size.starts_with('~'), "got {}", info.qualities[0].size);
+        assert_eq!(info.qualities[1].size, CALCULATING_SIZE);
+
+        let client = engine::client().unwrap();
+        let cancel = CancellationToken::new();
+        let mut seen_updates = Vec::new();
+        let dur = info.duration_secs;
+        probe_inspection_sizes(&client, &[], &mut info.qualities, dur, &cancel, |u| seen_updates.extend(u)).await;
+        assert_eq!(info.qualities[0].size, "10.00 MB");
+        assert_eq!(info.qualities[1].size, "Size unknown");
+        assert!(!seen_updates.is_empty());
+        srv.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn aborts_ytdlp_redirect_loop_immediately() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("sdm-loop-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-ytdlp.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nwhile true; do\n  echo '[Reddit] Extracting URL: https://www.reddit.com/r/x/comments/1/p/' >&2\n  echo '[generic] Extracting URL: https://www.reddit.com/gallery/1' >&2\n  sleep 0.02\ndone\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let t0 = std::time::Instant::now();
+        let cancel = CancellationToken::new();
+        let err = run_ytdlp_json_once_with_timeout(
+            &script,
+            "https://www.reddit.com/r/x/comments/1/p/",
+            None,
+            &[],
+            "",
+            false,
+            Duration::from_secs(10),
+            None,
+            &cancel,
+        )
+        .await
+        .err()
+        .expect("redirect loop should return Err");
+        assert!(t0.elapsed() < Duration::from_secs(2), "loop abort took too long: {:?}", t0.elapsed());
+        assert!(err.contains("No downloadable video found"), "unexpected err: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -28,7 +28,7 @@ fn request(data: &Path, msg: Message) -> Reply {
 }
 
 fn add(url: &str, source: Option<Source>) -> Message {
-    Message::new(Request::Add { url: url.into(), headers: BTreeMap::new(), filename: None, intercept: false }, source)
+    Message::new(Request::Add { url: url.into(), headers: BTreeMap::new(), filename: None, intercept: false, open_dialog: false }, source)
 }
 
 #[test]
@@ -55,6 +55,11 @@ fn browser_extension_and_cli_requests() {
     assert_eq!(r.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
     assert_eq!(ui.get_ext_state(), ExtState::Connected, "UI shows the extension as connected");
 
+    // dynamic extractor list for browser extension
+    let ex = request(&data, Message::new(Request::Extractors, Some(Source::Extension)));
+    assert!(ex.ok);
+    assert!(ex.domains.as_ref().is_some_and(|d| d.iter().any(|s| s == "youtube.com")));
+
     // an intercepted download returning 404/403 or an HTML page for a binary filename is
     // declined before canceling the browser's copy and adds no failed row to SDM
     let err_intercept = Message::new(
@@ -63,6 +68,7 @@ fn browser_extension_and_cli_requests() {
             headers: BTreeMap::new(),
             filename: Some("app.apk".into()),
             intercept: true,
+            open_dialog: false,
         },
         Some(Source::Extension),
     );
@@ -89,6 +95,7 @@ fn browser_extension_and_cli_requests() {
                 headers: BTreeMap::new(),
                 filename: Some("4 Shots.apk".into()),
                 intercept: true,
+                open_dialog: false,
             },
             Some(Source::Extension),
         ),
@@ -106,6 +113,7 @@ fn browser_extension_and_cli_requests() {
             headers: BTreeMap::from([("Cookie".into(), "sid=42".into()), ("Referer".into(), "https://example.com/".into())]),
             filename: Some("secret.bin".into()),
             intercept: true,
+            open_dialog: false,
         },
         Some(Source::Extension),
     );
@@ -117,7 +125,7 @@ fn browser_extension_and_cli_requests() {
     // Chrome restores interrupted downloads after a crash and offers them
     // again. A finished URL must not be downloaded a second time.
     let again = Message::new(
-        Request::Add { url: site.url("files/secret.bin"), headers: BTreeMap::new(), filename: Some("secret.bin".into()), intercept: true },
+        Request::Add { url: site.url("files/secret.bin"), headers: BTreeMap::new(), filename: Some("secret.bin".into()), intercept: true, open_dialog: false },
         Some(Source::Extension),
     );
     assert!(request(&data, again).ok);
@@ -145,6 +153,7 @@ fn browser_extension_and_cli_requests() {
             headers: BTreeMap::from([("Cookie".into(), "sid=42".into())]),
             filename: Some("paused.bin".into()),
             intercept: false,
+            open_dialog: false,
         },
         Some(Source::Extension),
     );
@@ -170,6 +179,48 @@ fn browser_extension_and_cli_requests() {
     let r = request(&data, add("javascript:alert(1)", None));
     assert!(!r.ok);
     assert!(r.error.unwrap().contains("web link"));
+
+    // Clicking extension on a video page opens ONLY the standalone video dialog
+    // without touching the main window page or opening MainWindow's overlay.
+    ui.set_page(4);
+    ui.invoke_page_changed(4);
+    let video_dialog_msg = Message::new(
+        Request::Add {
+            url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+            headers: BTreeMap::new(),
+            filename: None,
+            intercept: false,
+            open_dialog: true,
+        },
+        Some(Source::Extension),
+    );
+    assert!(request(&data, video_dialog_msg.clone()).ok);
+    assert!(_app.is_standalone_video_dialog_open(), "extension click must open standalone VideoDialogWindow");
+    assert!(!ui.get_video_dialog_open(), "main window VideoDialog overlay must remain closed");
+    assert_eq!(ui.get_page(), 4, "main window page must not switch when only standalone dialog opens");
+    let seq_first = _app.video_dialog_seq();
+
+    // Clicking extension again on the exact same link must reuse/focus the
+    // already-open dialog instead of clearing and restarting extraction.
+    assert!(request(&data, video_dialog_msg).ok);
+    assert_eq!(_app.video_dialog_seq(), seq_first, "same URL must not restart active dialog");
+
+    // Clicking extension on a different video URL restarts extraction cleanly.
+    let other_video_msg = Message::new(
+        Request::Add {
+            url: "https://www.youtube.com/watch?v=oHg5SJYRHA0".into(),
+            headers: BTreeMap::new(),
+            filename: None,
+            intercept: false,
+            open_dialog: true,
+        },
+        Some(Source::Extension),
+    );
+    assert!(request(&data, other_video_msg).ok);
+    assert_ne!(_app.video_dialog_seq(), seq_first, "different URL must inspect the new video");
+
+    _app.close_standalone_video_dialog();
+    assert!(!_app.is_standalone_video_dialog_open());
 
     // "show" (second launch of the app) is accepted
     assert!(request(&data, Message::new(Request::Show, Some(Source::Cli))).ok);

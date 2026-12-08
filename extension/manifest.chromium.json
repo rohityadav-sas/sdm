@@ -10,7 +10,8 @@
     "nativeMessaging",
     "cookies",
     "storage",
-    "contextMenus"
+    "contextMenus",
+    "activeTab"
   ],
   "host_permissions": [
     "<all_urls>"
@@ -25,6 +26,10 @@
   ],
   "background": {
     "service_worker": "background.js"
+  },
+  "options_ui": {
+    "page": "popup.html",
+    "open_in_tab": false
   },
   "action": {
     "default_title": "SDM",

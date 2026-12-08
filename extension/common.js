@@ -159,6 +159,131 @@
   const BROWSER_MIME_RE = /^(?:image\/|(?:text\/html|application\/xhtml\+xml|multipart\/related|application\/x-mimearchive|message\/rfc822)(?:\s*;|$))/i;
   const BROWSER_EXT_RE = /\.(?:png|jpe?g|jpe|jfif|gif|webp|svgz?|avif|bmp|ico|cur|tiff?|heic|heif|jxl|apng|html?|xhtml|mhtml?|shtml)$/i;
   const CHROME_PDF_EXT_ID = 'mhjfbmdgcfjbbpaeojofohoefgiehjai';
+  const DIRECT_EXT_SET = new Set([
+    'zip', 'rar', '7z', 'tar', 'gz', 'xz', 'bz2', 'zst', 'iso', 'img', 'exe', 'msi', 'dmg', 'deb', 'rpm', 'appimage', 'apk', 'pdf',
+    'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'epub', 'mp4', 'mkv', 'avi', 'mov', 'webm', 'flv', 'ts', 'mp3', 'flac', 'wav',
+    'ogg', 'm4a', 'aac', 'opus', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'json', 'csv', 'txt', 'bin',
+  ]);
+  const SEED_VIDEO_HOSTS = new Set([
+    'youtube.com', 'youtu.be', 'youtube-nocookie.com', 'vimeo.com', 'twitch.tv', 'dailymotion.com', 'dai.ly', 'tiktok.com',
+    'soundcloud.com', 'bandcamp.com', 'rumble.com', 'kick.com', 'streamable.com', 'loom.com', 'odysee.com', 'bilibili.com',
+    'b23.tv', 'fb.watch', 'v.redd.it',
+  ]);
+  const SKIP_EXTRACTOR_TOKENS = new Set([
+    'generic', 'html5', 'rtmp', 'blob', 'testurl', 'commonmistakes', 'viewsource', 'unicodebom', 'drm', 'piracy',
+    'href.li', 'video.google', 'wikimedia.org', 'dropbox', 'googledrive', 'box', 'sharepoint', 'owncloud', 'yandexdisk',
+    'apple', 'ebay', 'alibaba', 'steam', 'linkedin', 'pinterest', 'twitter', 'reddit', 'instagram', 'facebook',
+  ]);
+  const TWO_PART_CCTLD_SECOND = new Set(['co', 'com', 'org', 'net', 'edu', 'gov', 'ac', 'ne', 'or', 'go', 'tv']);
+  let extractorStamp = '';
+  let extractorLastSyncAt = 0;
+  let extractorDomains = new Set(SEED_VIDEO_HOSTS);
+  let extractorNames = new Set();
+
+  function applyExtractorLists(data) {
+    if (!data) return false;
+    const prevStamp = extractorStamp;
+    if (data.stamp) extractorStamp = String(data.stamp);
+    if (typeof data.syncedAt === 'number' && data.syncedAt > 0) {
+      extractorLastSyncAt = Math.max(extractorLastSyncAt, data.syncedAt);
+    }
+    const nextDomains = new Set(SEED_VIDEO_HOSTS);
+    if (Array.isArray(data.domains)) {
+      for (const d of data.domains) {
+        const s = String(d || '').toLowerCase();
+        if (s && !SKIP_EXTRACTOR_TOKENS.has(s)) nextDomains.add(s);
+      }
+    }
+    const nextNames = new Set();
+    if (Array.isArray(data.names)) {
+      for (const n of data.names) {
+        const s = String(n || '').toLowerCase();
+        if (s.length >= 4 && !SKIP_EXTRACTOR_TOKENS.has(s)) nextNames.add(s);
+      }
+    }
+    extractorDomains = nextDomains;
+    extractorNames = nextNames;
+    return extractorStamp !== prevStamp;
+  }
+
+  async function loadExtractors() {
+    try {
+      const v = await invoke(api().storage.local, 'get', { extractors: null });
+      if (v && v.extractors) applyExtractorLists(v.extractors);
+    } catch (_) { /* ignore */ }
+  }
+
+  function isExtractorsStale() {
+    return Date.now() - extractorLastSyncAt > 5 * 60 * 1000;
+  }
+
+  async function syncExtractors() {
+    extractorLastSyncAt = Date.now();
+    try {
+      const reply = await sendNative({ type: 'extractors', source: 'extension' });
+      if (!reply || !reply.ok || (!Array.isArray(reply.domains) && !Array.isArray(reply.names))) return false;
+      const payload = { stamp: reply.stamp || '', syncedAt: extractorLastSyncAt, domains: reply.domains || [], names: reply.names || [] };
+      const changed = applyExtractorLists(payload);
+      await setSettings({ extractors: payload });
+      return changed;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function hostMatchesSet(host, set) {
+    if (set.has(host)) return true;
+    let idx = host.indexOf('.');
+    while (idx !== -1) {
+      const parent = host.slice(idx + 1);
+      if (set.has(parent)) return true;
+      idx = host.indexOf('.', idx + 1);
+    }
+    return false;
+  }
+
+  function hostMatchesDomain(host, domain) {
+    return host === domain || host.endsWith('.' + domain);
+  }
+
+  function hostRegistrableLabel(host) {
+    const labels = host.split('.').filter(Boolean);
+    if (labels.length < 2) return '';
+    const last = labels[labels.length - 1];
+    const second = labels[labels.length - 2];
+    if (last.length === 2 && TWO_PART_CCTLD_SECOND.has(second) && labels.length >= 3) {
+      return labels[labels.length - 3];
+    }
+    return second;
+  }
+
+  /** Fast O(1) check matching SDM's Rust `ytdlp::is_video_url` rules + dynamic extractor list. */
+  function isSupportedVideoPage(url) {
+    if (!isCapturableUrl(url)) return false;
+    let u;
+    try {
+      u = new URL(url.trim());
+    } catch (_) {
+      return false;
+    }
+    const host = (u.hostname || '').toLowerCase();
+    if (!host) return false;
+    const path = (u.pathname || '/').toLowerCase();
+    if (path === '/' && !u.search) return false;
+    const lastSeg = path.slice(path.lastIndexOf('/') + 1);
+    const dot = lastSeg.lastIndexOf('.');
+    if (dot !== -1 && DIRECT_EXT_SET.has(lastSeg.slice(dot + 1))) {
+      return false;
+    }
+    if (hostMatchesSet(host, SEED_VIDEO_HOSTS)) return true;
+    if ((hostMatchesDomain(host, 'x.com') || hostMatchesDomain(host, 'twitter.com')) && path.includes('/status/')) return true;
+    if (hostMatchesDomain(host, 'reddit.com') && (path.includes('/comments/') || path.includes('/s/'))) return true;
+    if (hostMatchesDomain(host, 'instagram.com') && (path.startsWith('/reel') || path.startsWith('/p/') || path.startsWith('/tv/'))) return true;
+    if (hostMatchesDomain(host, 'facebook.com') && (path.startsWith('/watch') || path.startsWith('/reel') || path.includes('/videos/'))) return true;
+    if (hostMatchesSet(host, extractorDomains)) return true;
+    const label = hostRegistrableLabel(host).replace(/[^a-z0-9]/g, '');
+    return label.length >= 4 && extractorNames.has(label);
+  }
 
   function isCapturableUrl(url) {
     return /^https?:\/\//i.test(url || '') && !LOCAL_DECRYPT_URL_RE.test(url);
@@ -230,13 +355,16 @@
 
   async function buildPayload(url, extra) {
     const headers = {};
-    const cookie = await cookieHeader(url);
-    if (cookie) headers['Cookie'] = cookie;
+    if (!(extra && extra.skipCookies)) {
+      const cookie = await cookieHeader(url);
+      if (cookie) headers['Cookie'] = cookie;
+    }
     if (extra && extra.referrer) headers['Referer'] = extra.referrer;
     if (typeof navigator !== 'undefined' && navigator.userAgent) headers['User-Agent'] = navigator.userAgent;
     const payload = { type: 'add', url, headers, source: 'extension' };
     if (extra && extra.filename) payload.filename = basename(extra.filename);
     if (extra && extra.intercept) payload.intercept = true;
+    if (extra && extra.openDialog) payload.open_dialog = true;
     return payload;
   }
 
@@ -382,7 +510,7 @@
   async function captureLink(url, pageUrl, opts) {
     if (!/^https?:\/\//i.test(url || '')) return false;
     if (opts && opts.incognito) return false;
-    const payload = await buildPayload(url, { referrer: pageUrl });
+    const payload = await buildPayload(url, { referrer: pageUrl, openDialog: !!(opts && opts.openDialog) });
     try {
       const reply = await sendNative(payload);
       const ok = !!(reply && reply.ok);
@@ -390,6 +518,23 @@
       return ok;
     } catch (e) {
       await remember({ ok: false, error: e && e.message ? e.message : String(e) });
+      return false;
+    }
+  }
+
+  /** Explicit 1-click toolbar action: open the active video/media page in SDM. */
+  async function openInSdm(url, opts) {
+    if (!isCapturableUrl(url)) return false;
+    const incognito = !!(opts && opts.incognito);
+    const payload = await buildPayload(url, {
+      referrer: opts && opts.referrer,
+      openDialog: true,
+      skipCookies: incognito,
+    });
+    try {
+      const reply = await sendNative(payload);
+      return !!(reply && reply.ok);
+    } catch (_) {
       return false;
     }
   }
@@ -405,8 +550,9 @@
 
   const exported = {
     HOST, DEFAULTS, getSettings, getSettingsSync, setSettings,
-    isCapturableUrl, isBrowserHandledDownload, isDirectDownloadLink,
-    captureDownload, captureClick, captureLink,
+    isCapturableUrl, isBrowserHandledDownload, isDirectDownloadLink, isSupportedVideoPage,
+    applyExtractorLists, loadExtractors, syncExtractors, isExtractorsStale,
+    captureDownload, captureClick, captureLink, openInSdm,
     ping, buildPayload, basename, disconnectNative, setIdleDisconnectMs,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = exported;

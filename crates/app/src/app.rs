@@ -10,8 +10,8 @@
 use crate::format::*;
 use crate::store::{self, Saved, Settings};
 use crate::{
-    DownloadItem, ExtState, MainWindow, ResizeDir, Status, Theme, ToolItem, ToolState, UpdateState, VideoQualityOption,
-    VideoSubtitleItem, install, ipc, sys, tools, update, ytdlp,
+    DownloadItem, ExtState, MainWindow, ResizeDir, Status, Theme, ToolItem, ToolState, UpdateState, VideoDialogWindow,
+    VideoQualityOption, VideoSubtitleItem, install, ipc, sys, tools, update, ytdlp,
 };
 use engine::{CancellationToken, Outcome, RateLimiter, Stats, Target};
 use slint::winit_030::{WinitWindowAccessor, winit};
@@ -521,6 +521,7 @@ struct VideoDialogState {
     seq: u64,
     phase: Arc<ytdlp::phase::Phase>,
     cancel: CancellationToken,
+    headers: Vec<(String, String)>,
     inspection: Option<ytdlp::VideoInspection>,
     thumb: Option<Arc<ytdlp::ThumbData>>,
 }
@@ -602,6 +603,8 @@ struct Ctl {
     win_size: (i32, i32),
     video_inspect: Option<VideoDialogState>,
     video_seq: u64,
+    video_win: Option<VideoDialogWindow>,
+    video_win_open: bool,
     last_link_text: String,
     cookie_browsers: Vec<(&'static str, &'static str)>,
     video_cookies: String,
@@ -611,6 +614,7 @@ struct Ctl {
 
 thread_local! {
     static CTL: RefCell<Weak<RefCell<Ctl>>> = const { RefCell::new(Weak::new()) };
+    static RAISE_SEQ: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Run `f` on the controller (UI thread only). If the controller is busy (a
@@ -624,15 +628,105 @@ fn with_ctl(f: impl FnOnce(&mut Ctl) + 'static) {
     f(&mut c);
 }
 
-/// Ask the window manager to bring the window forward and focus it.
-fn bring_to_front(ui: &MainWindow) {
-    // show() does not raise a window that is already mapped. On X11
-    // focus_window brings it forward; on Wayland it is a no-op, so also
-    // request attention (which uses xdg-activation there).
-    ui.window().with_winit_window(|w| {
-        w.focus_window();
-        w.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+/// Show, unminimize, and immediately raise `handle` above any active browser
+/// window (using a brief `AlwaysOnTop` pulse so XWayland/Mutter places it in
+/// front immediately instead of suppressing focus behind native Wayland Chrome).
+fn present_slint_window<T: slint::ComponentHandle + 'static>(handle: &T) {
+    let win = handle.window();
+    win.set_minimized(false);
+    // Set AlwaysOnTop before show() so initial map enters the above-layer directly,
+    // and pulse it on already-mapped windows to override focus-stealing suppression.
+    win.with_winit_window(|w| w.set_window_level(winit::window::WindowLevel::AlwaysOnTop));
+    let _ = handle.show();
+    win.request_redraw();
+    win.with_winit_window(|w| w.focus_window());
+
+    let seq = RAISE_SEQ.with(|s| {
+        let next = s.get().wrapping_add(1);
+        s.set(next);
+        next
     });
+    let weak = handle.as_weak();
+    Timer::single_shot(Duration::from_millis(120), move || {
+        let current = RAISE_SEQ.with(|s| s.get());
+        if let Some(h) = weak.upgrade() {
+            h.window().with_winit_window(|w| {
+                if current == seq {
+                    w.set_window_level(winit::window::WindowLevel::Normal);
+                }
+                w.focus_window();
+            });
+        }
+    });
+}
+
+fn resize_dir(dir: ResizeDir) -> winit::window::ResizeDirection {
+    use winit::window::ResizeDirection as D;
+    match dir {
+        ResizeDir::N => D::North,
+        ResizeDir::S => D::South,
+        ResizeDir::E => D::East,
+        ResizeDir::W => D::West,
+        ResizeDir::Ne => D::NorthEast,
+        ResizeDir::Nw => D::NorthWest,
+        ResizeDir::Se => D::SouthEast,
+        ResizeDir::Sw => D::SouthWest,
+    }
+}
+
+/// Unified handle to whichever window currently hosts Video Download Options
+/// (`MainWindow` in-app overlay vs. standalone `VideoDialogWindow`).
+enum VideoUi {
+    Main(MainWindow),
+    Dialog(VideoDialogWindow),
+}
+
+macro_rules! delegate_video_set {
+    ($set:ident, $ty:ty) => {
+        fn $set(&self, v: $ty) {
+            match self {
+                Self::Main(w) => w.$set(v),
+                Self::Dialog(w) => w.$set(v),
+            }
+        }
+    };
+}
+
+macro_rules! delegate_video_get {
+    ($get:ident, $ty:ty) => {
+        fn $get(&self) -> $ty {
+            match self {
+                Self::Main(w) => w.$get(),
+                Self::Dialog(w) => w.$get(),
+            }
+        }
+    };
+}
+
+impl VideoUi {
+    delegate_video_get!(get_video_dialog_url, SharedString);
+    delegate_video_set!(set_video_dialog_url, SharedString);
+    delegate_video_get!(get_video_dialog_loading, bool);
+    delegate_video_set!(set_video_dialog_loading, bool);
+    delegate_video_get!(get_video_dialog_status, SharedString);
+    delegate_video_set!(set_video_dialog_status, SharedString);
+    delegate_video_get!(get_video_dialog_error, SharedString);
+    delegate_video_set!(set_video_dialog_error, SharedString);
+    delegate_video_set!(set_video_dialog_auth_required, bool);
+    delegate_video_get!(get_video_dialog_title, SharedString);
+    delegate_video_set!(set_video_dialog_title, SharedString);
+    delegate_video_set!(set_video_dialog_extractor, SharedString);
+    delegate_video_set!(set_video_dialog_duration, SharedString);
+    delegate_video_set!(set_video_dialog_live_badge, SharedString);
+    delegate_video_set!(set_video_dialog_thumbnail, slint::Image);
+    delegate_video_set!(set_video_dialog_show_subtitles, bool);
+    delegate_video_get!(get_video_dialog_qualities, ModelRc<VideoQualityOption>);
+    delegate_video_set!(set_video_dialog_qualities, ModelRc<VideoQualityOption>);
+    delegate_video_get!(get_video_dialog_subtitles, ModelRc<VideoSubtitleItem>);
+    delegate_video_set!(set_video_dialog_subtitles, ModelRc<VideoSubtitleItem>);
+    delegate_video_get!(get_video_dialog_selected_quality, i32);
+    delegate_video_set!(set_video_dialog_selected_quality, i32);
+    delegate_video_set!(set_video_dialog_tab, i32);
 }
 
 fn should_suppress_complete_notification(background: bool, visible: bool, focused: bool, minimized: bool, page: i32) -> bool {
@@ -666,7 +760,7 @@ fn invoke_ui<T: Send + 'static>(f: impl FnOnce(&mut Ctl) -> T + Send + 'static, 
 /// UI thread before accepting, then commit on the UI thread with the already-open stream.
 fn dispatch_ipc(msg: ipc::Message, rt: &tokio::runtime::Handle, client: &engine::Client) -> ipc::Reply {
     let pre_probed = if msg.source == Some(ipc::Source::Extension)
-        && let ipc::Request::Add { ref url, ref headers, ref filename, intercept: true } = msg.req
+        && let ipc::Request::Add { ref url, ref headers, ref filename, intercept: true, open_dialog: false } = msg.req
     {
         let u = url.clone();
         match invoke_ui(move |c| c.needs_intercept_probe(&u), Duration::from_secs(4)) {
@@ -1164,10 +1258,89 @@ impl Ctl {
         }
     }
 
+    fn dialog_target(&self) -> Option<VideoUi> {
+        if self.video_win_open {
+            self.video_win.as_ref().and_then(|vw| vw.as_weak().upgrade()).map(VideoUi::Dialog)
+        } else {
+            self.ui.upgrade().map(VideoUi::Main)
+        }
+    }
+
+    fn ensure_video_window(&mut self) -> Option<VideoDialogWindow> {
+        if let Some(vw) = self.video_win.as_ref().and_then(|vw| vw.as_weak().upgrade()) {
+            return Some(vw);
+        }
+        let vw = VideoDialogWindow::new().ok()?;
+        vw.set_custom_frame(std::env::var_os("SDM_SYSTEM_TITLEBAR").is_none());
+        if let Some(ui) = self.ui.upgrade() {
+            vw.set_cookie_browsers(ui.get_cookie_browsers());
+        }
+        vw.on_inspect_video(|u| with_ctl(move |c| c.reopen_current_video_dialog(&u)));
+        vw.on_retry_video_with_browser(|idx| with_ctl(move |c| c.retry_video_with_browser(idx)));
+        vw.on_pick_video_cookies_file(|| with_ctl(|c| c.pick_video_cookies_file()));
+        vw.on_toggle_video_subtitle(|idx| with_ctl(move |c| c.toggle_video_subtitle(idx)));
+        vw.on_set_all_video_subtitles(|v| with_ctl(move |c| c.set_all_video_subtitles(v)));
+        vw.on_submit_video_dialog(|| with_ctl(|c| c.submit_video_dialog()));
+        vw.on_cancel_video_dialog(|| with_ctl(|c| c.cancel_video_dialog()));
+        {
+            let w = vw.as_weak();
+            vw.on_begin_drag(move || {
+                if let Some(vw) = w.upgrade() {
+                    vw.window().with_winit_window(|win| drop(win.drag_window()));
+                }
+            });
+        }
+        {
+            let w = vw.as_weak();
+            vw.on_begin_resize(move |dir| {
+                let d = resize_dir(dir);
+                if let Some(vw) = w.upgrade() {
+                    vw.window().with_winit_window(|win| drop(win.drag_resize_window(d)));
+                }
+            });
+        }
+        vw.window().on_close_requested(|| {
+            with_ctl(|c| c.cancel_video_dialog());
+            CloseRequestResponse::HideWindow
+        });
+        let weak = vw.as_weak();
+        self.video_win = Some(vw);
+        weak.upgrade()
+    }
+
+    fn reopen_current_video_dialog(&mut self, url: &str) {
+        let headers = self.video_inspect.as_ref().map(|s| s.headers.clone()).unwrap_or_default();
+        self.open_video_dialog_target(url, headers, self.video_win_open, true);
+    }
+
     fn open_video_dialog(&mut self, url: &str) {
+        self.open_video_dialog_target(url, Vec::new(), false, false);
+    }
+
+    fn open_video_dialog_target(&mut self, url: &str, headers: Vec<(String, String)>, standalone: bool, force: bool) {
         let url = url.trim();
         if !is_http_link(url) {
-            self.toast("That doesn't look like a web link");
+            if !standalone {
+                self.toast("That doesn't look like a web link");
+            }
+            return;
+        }
+        let already_open = if standalone {
+            self.video_win_open
+        } else {
+            !self.video_win_open && self.ui.upgrade().is_some_and(|u| u.get_video_dialog_open())
+        };
+        if !force
+            && already_open
+            && self.video_inspect.is_some()
+            && let Some(existing) = self.dialog_target()
+            && existing.get_video_dialog_url().trim() == url
+            && existing.get_video_dialog_error().is_empty()
+        {
+            match existing {
+                VideoUi::Dialog(ref vw) => present_slint_window(vw),
+                VideoUi::Main(_) => self.raise(),
+            }
             return;
         }
         if let Some(prev) = self.video_inspect.take() {
@@ -1182,27 +1355,53 @@ impl Ctl {
             seq,
             phase: phase.clone(),
             cancel: cancel.clone(),
+            headers: headers.clone(),
             inspection: None,
             thumb: None,
         });
 
-        let Some(ui) = self.ui.upgrade() else { return };
-        ui.set_video_dialog_url(url.into());
-        ui.set_video_dialog_loading(true);
-        ui.set_video_dialog_status(phase.status_text().unwrap_or_default().into());
-        ui.set_video_dialog_error(SharedString::new());
-        ui.set_video_dialog_auth_required(false);
-        ui.set_video_dialog_title(SharedString::new());
-        ui.set_video_dialog_extractor(SharedString::new());
-        ui.set_video_dialog_duration(SharedString::new());
-        ui.set_video_dialog_live_badge(SharedString::new());
-        ui.set_video_dialog_thumbnail(slint::Image::default());
-        ui.set_video_dialog_show_subtitles(false);
-        ui.set_video_dialog_qualities(ModelRc::new(VecModel::default()));
-        ui.set_video_dialog_subtitles(ModelRc::new(VecModel::default()));
-        ui.set_video_dialog_selected_quality(0);
-        ui.set_video_dialog_tab(0);
-        ui.set_video_dialog_open(true);
+        let target = if standalone {
+            if let Some(main) = self.ui.upgrade() {
+                main.set_video_dialog_open(false);
+            }
+            let Some(vw) = self.ensure_video_window() else {
+                self.video_win_open = false;
+                if let Some(main) = self.ui.upgrade() {
+                    self.raise();
+                    main.set_video_dialog_open(true);
+                }
+                return;
+            };
+            self.video_win_open = true;
+            VideoUi::Dialog(vw)
+        } else {
+            self.video_win_open = false;
+            if let Some(vw) = &self.video_win {
+                let _ = vw.hide();
+            }
+            let Some(ui) = self.ui.upgrade() else { return };
+            VideoUi::Main(ui)
+        };
+
+        target.set_video_dialog_url(url.into());
+        target.set_video_dialog_loading(true);
+        target.set_video_dialog_status(phase.status_text().unwrap_or_default().into());
+        target.set_video_dialog_error(SharedString::new());
+        target.set_video_dialog_auth_required(false);
+        target.set_video_dialog_title(SharedString::new());
+        target.set_video_dialog_extractor(SharedString::new());
+        target.set_video_dialog_duration(SharedString::new());
+        target.set_video_dialog_live_badge(SharedString::new());
+        target.set_video_dialog_thumbnail(slint::Image::default());
+        target.set_video_dialog_show_subtitles(false);
+        target.set_video_dialog_qualities(ModelRc::new(VecModel::default()));
+        target.set_video_dialog_subtitles(ModelRc::new(VecModel::default()));
+        target.set_video_dialog_selected_quality(0);
+        target.set_video_dialog_tab(0);
+        match target {
+            VideoUi::Main(ref ui) => ui.set_video_dialog_open(true),
+            VideoUi::Dialog(ref vw) => present_slint_window(vw),
+        }
 
         {
             let client = self.client.clone();
@@ -1219,7 +1418,7 @@ impl Ctl {
                             return;
                         }
                         if let Some(title) = qt
-                            && let Some(ui) = c.ui.upgrade()
+                            && let Some(ui) = c.dialog_target()
                             && ui.get_video_dialog_title().is_empty()
                         {
                             ui.set_video_dialog_title(title.into());
@@ -1244,7 +1443,7 @@ impl Ctl {
         });
         let phase_bg = phase.clone();
         self.rt.spawn(async move {
-            let res = ytdlp::inspect_with_phase(&client, &u, &cookies, &[], &phase_bg, &cancel).await;
+            let res = ytdlp::inspect_with_phase(&client, &u, &cookies, &headers, &phase_bg, &cancel).await;
             let _ = slint::invoke_from_event_loop(move || with_ctl(move |c| c.on_video_inspected(seq, res)));
         });
     }
@@ -1254,7 +1453,7 @@ impl Ctl {
             self.video_inspect_timer.stop();
             return;
         };
-        let Some(ui) = self.ui.upgrade() else { return };
+        let Some(ui) = self.dialog_target() else { return };
         if !ui.get_video_dialog_loading() {
             self.video_inspect_timer.stop();
             return;
@@ -1271,7 +1470,7 @@ impl Ctl {
             return;
         }
         self.video_inspect_timer.stop();
-        let Some(ui) = self.ui.upgrade() else { return };
+        let Some(ui) = self.dialog_target() else { return };
         ui.set_video_dialog_loading(false);
         ui.set_video_dialog_status(SharedString::new());
         self.refresh_tools_from_disk();
@@ -1313,7 +1512,20 @@ impl Ctl {
 
         let need_thumb = state.thumb.is_none();
         let thumb_url = info.thumbnail_url.clone();
+        let need_sizes = ytdlp::has_pending_size_probes(&info);
+        let probe_qualities = need_sizes.then(|| (info.qualities.clone(), info.duration_secs, state.headers.clone()));
+        let cancel_bg = state.cancel.clone();
         state.inspection = Some(info);
+        if let Some((mut qualities, dur, hdrs)) = probe_qualities {
+            let client = self.client.clone();
+            let cancel_sizes = cancel_bg.clone();
+            self.rt.spawn(async move {
+                ytdlp::probe_inspection_sizes(&client, &hdrs, &mut qualities, dur, &cancel_sizes, |updates| {
+                    let _ = slint::invoke_from_event_loop(move || with_ctl(move |c| c.on_video_sizes_updated(seq, updates)));
+                })
+                .await;
+            });
+        }
         if need_thumb && let Some(u) = thumb_url {
             let client = self.client.clone();
             self.rt.spawn(async move {
@@ -1324,17 +1536,39 @@ impl Ctl {
         }
     }
 
-    fn set_video_thumbnail(&mut self, seq: u64, thumb: Arc<ytdlp::ThumbData>) {
+    fn on_video_sizes_updated(&mut self, seq: u64, updates: Vec<ytdlp::QualitySizeUpdate>) {
+        let model = self.dialog_target().map(|u| u.get_video_dialog_qualities());
         let Some(state) = self.video_inspect.as_mut().filter(|s| s.seq == seq) else { return };
-        if let Some(ui) = self.ui.upgrade() {
+        let Some(info) = state.inspection.as_mut() else { return };
+        for (idx, size, pre) in updates {
+            if let Some(q) = info.qualities.get_mut(idx) {
+                q.size = size.clone();
+                q.pre_extract = pre;
+            }
+            if let Some(ref m) = model
+                && let Some(mut row) = m.row_data(idx)
+            {
+                row.size = size.into();
+                m.set_row_data(idx, row);
+            }
+        }
+    }
+
+    fn set_video_thumbnail(&mut self, seq: u64, thumb: Arc<ytdlp::ThumbData>) {
+        if !self.video_inspect.as_ref().is_some_and(|s| s.seq == seq) {
+            return;
+        }
+        if let Some(ui) = self.dialog_target() {
             let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&thumb.rgba, thumb.width, thumb.height);
             ui.set_video_dialog_thumbnail(slint::Image::from_rgba8(buf));
         }
-        state.thumb = Some(thumb);
+        if let Some(state) = self.video_inspect.as_mut().filter(|s| s.seq == seq) {
+            state.thumb = Some(thumb);
+        }
     }
 
     fn toggle_video_subtitle(&self, idx: i32) {
-        let Some(ui) = self.ui.upgrade() else { return };
+        let Some(ui) = self.dialog_target() else { return };
         let model = ui.get_video_dialog_subtitles();
         let i = idx as usize;
         if let Some(mut row) = model.row_data(i) {
@@ -1344,7 +1578,7 @@ impl Ctl {
     }
 
     fn set_all_video_subtitles(&self, selected: bool) {
-        let Some(ui) = self.ui.upgrade() else { return };
+        let Some(ui) = self.dialog_target() else { return };
         let model = ui.get_video_dialog_subtitles();
         for i in 0..model.row_count() {
             if let Some(mut row) = model.row_data(i)
@@ -1361,8 +1595,18 @@ impl Ctl {
         if let Some(prev) = self.video_inspect.take() {
             prev.cancel.cancel();
         }
-        if let Some(ui) = self.ui.upgrade() {
+        if let Some(ui) = self.dialog_target() {
             ui.set_video_dialog_status(SharedString::new());
+        }
+        if self.video_win_open {
+            self.video_win_open = false;
+            if let Some(vw) = &self.video_win {
+                let _ = vw.hide();
+            }
+            if self.background && !self.busy() {
+                Timer::single_shot(Duration::ZERO, || with_ctl(|c| c.quit()));
+            }
+        } else if let Some(ui) = self.ui.upgrade() {
             ui.set_video_dialog_open(false);
         }
     }
@@ -1370,13 +1614,15 @@ impl Ctl {
     fn submit_video_dialog(&mut self) {
         self.video_inspect_timer.stop();
         let Some(ui) = self.ui.upgrade() else { return };
+        let Some(dialog) = self.dialog_target() else { return };
         let Some(state) = self.video_inspect.take() else { return };
+        state.cancel.cancel();
         let Some(info) = state.inspection else { return };
-        let q_idx = (ui.get_video_dialog_selected_quality().max(0) as usize).min(info.qualities.len().saturating_sub(1));
+        let q_idx = (dialog.get_video_dialog_selected_quality().max(0) as usize).min(info.qualities.len().saturating_sub(1));
         let Some(q) = info.qualities.get(q_idx) else { return };
 
         let embed_subs = true;
-        let subs_model = ui.get_video_dialog_subtitles();
+        let subs_model = dialog.get_video_dialog_subtitles();
         let mut selected_subs = Vec::new();
         for (idx, sub_entry) in info.subtitles.iter().enumerate() {
             if subs_model.row_data(idx).is_some_and(|r| r.selected) {
@@ -1410,7 +1656,20 @@ impl Ctl {
                 .or_else(|| ytdlp::cached_cookie_for_url(&info.url))
                 .or_else(|| self.video_cookies.trim().starts_with("file:").then(|| self.video_cookies.trim().to_string())),
         };
-        ui.set_video_dialog_open(false);
+        let from_standalone = self.video_win_open;
+        if from_standalone {
+            self.video_win_open = false;
+            if !matches!(ui.get_page(), 0 | 1) {
+                ui.set_page(0);
+                ui.invoke_page_changed(0);
+            }
+            self.raise();
+            if let Some(vw) = &self.video_win {
+                let _ = vw.hide();
+            }
+        } else {
+            ui.set_video_dialog_open(false);
+        }
 
         let want_key = ytdlp::dedupe_key(&info.url);
         if let Some(i) = self.items.iter().position(|it| !matches!(it.state, State::Done { .. }) && Self::same_target(it, &info.url, Some(&want_key))) {
@@ -1429,6 +1688,9 @@ impl Ctl {
             self.items[i].video_prefs = Some(prefs);
             self.items[i].video_pre_extract = q.pre_extract.clone();
             self.items[i].video_thumb = thumb;
+            if !state.headers.is_empty() {
+                self.items[i].headers = state.headers;
+            }
             self.start(i);
             self.toast("Resuming download");
             return;
@@ -1451,7 +1713,7 @@ impl Ctl {
             video_pre_extract: q.pre_extract.clone(),
             video_thumb: thumb,
             video_fallback_tried: false,
-            headers: Vec::new(),
+            headers: state.headers,
             state: State::Queued,
             speed: 0.0,
             raw_speed: 0.0,
@@ -1736,6 +1998,10 @@ impl Ctl {
         }
         match msg.req {
             ipc::Request::Ping => ipc::Reply { ok: true, version: Some(ipc::VERSION.into()), ..Default::default() },
+            ipc::Request::Extractors => {
+                let (stamp, domains, names) = ytdlp::export_extractor_lists();
+                ipc::Reply { ok: true, stamp: Some(stamp), domains: Some(domains), names: Some(names), ..Default::default() }
+            }
             ipc::Request::Show => {
                 self.raise();
                 ipc::Reply::ok()
@@ -1744,7 +2010,13 @@ impl Ctl {
                 self.quit();
                 ipc::Reply::ok()
             }
-            ipc::Request::Add { url, headers, filename, intercept: _ } => {
+            ipc::Request::Add { url, headers, filename, intercept: _, open_dialog } => {
+                let trimmed = url.trim();
+                let is_video = ytdlp::is_video_url(trimmed);
+                if from_extension && open_dialog && is_video {
+                    self.open_video_dialog_target(trimmed, headers.into_iter().collect(), true, false);
+                    return ipc::Reply::ok();
+                }
                 // A download started in the browser should show SDM on a downloads
                 // tab (All Downloads or Active), even if it was open in Preferences.
                 if from_extension {
@@ -1760,8 +2032,7 @@ impl Ctl {
                 // crash and offers them to the extension again. If SDM already
                 // finished this URL and the file is still there, keep the
                 // existing copy instead of downloading it a second time.
-                let trimmed = url.trim();
-                let want_key = ytdlp::is_video_url(trimmed).then(|| ytdlp::dedupe_key(trimmed));
+                let want_key = is_video.then(|| ytdlp::dedupe_key(trimmed));
                 if from_extension
                     && let Some(i) = self.finished_match(trimmed, want_key.as_deref(), None)
                 {
@@ -1782,19 +2053,7 @@ impl Ctl {
         self.sync_all();
         self.refresh_stats();
         if let Some(ui) = self.ui.upgrade() {
-            ui.window().set_minimized(false);
-            let _ = ui.show();
-            bring_to_front(&ui);
-            // show() only queues the map, and winit will not focus a window
-            // that is not visible yet. Retry once the compositor has mapped
-            // it, so a capture also surfaces a window hidden in background
-            // mode.
-            let weak = self.ui.clone();
-            Timer::single_shot(Duration::from_millis(100), move || {
-                if let Some(ui) = weak.upgrade() {
-                    bring_to_front(&ui);
-                }
-            });
+            present_slint_window(&ui);
         }
     }
 
@@ -2301,14 +2560,13 @@ impl Ctl {
 
     fn retry_video_with_browser(&mut self, idx: i32) {
         let Some(&(_, key)) = self.cookie_browsers.get(idx.max(0) as usize) else { return };
-        let Some(ui) = self.ui.upgrade() else { return };
+        let Some(ui) = self.dialog_target() else { return };
         let u = ui.get_video_dialog_url().to_string();
         ytdlp::cache_cookie_for_url(&u, key);
-        self.open_video_dialog(&u);
+        self.reopen_current_video_dialog(&u);
     }
 
     fn pick_video_cookies_file(&mut self) {
-        let w = self.ui.clone();
         self.rt.spawn(async move {
             let pick = rfd::AsyncFileDialog::new()
                 .set_title("Choose cookies.txt file")
@@ -2321,14 +2579,13 @@ impl Ctl {
                 with_ctl(move |c| {
                     c.video_cookies = path_str.clone();
                     c.save_settings();
-                    if let Some(ui) = c.ui.upgrade() {
+                    if let Some(ui) = c.dialog_target() {
                         let u = ui.get_video_dialog_url().to_string();
                         ytdlp::cache_cookie_for_url(&u, &path_str);
-                        c.open_video_dialog(&u);
+                        c.reopen_current_video_dialog(&u);
                     }
                 });
             });
-            let _ = w;
         });
     }
 }
@@ -2450,6 +2707,8 @@ impl App {
             win_size: (s.window_width, s.window_height),
             video_inspect: None,
             video_seq: 0,
+            video_win: None,
+            video_win_open: false,
             last_link_text: String::new(),
             cookie_browsers,
             video_cookies: s.video_cookies,
@@ -2543,17 +2802,7 @@ impl App {
         ui.on_begin_resize({
             let w = ui.as_weak();
             move |dir| {
-                use winit::window::ResizeDirection as D;
-                let d = match dir {
-                    ResizeDir::N => D::North,
-                    ResizeDir::S => D::South,
-                    ResizeDir::E => D::East,
-                    ResizeDir::W => D::West,
-                    ResizeDir::Ne => D::NorthEast,
-                    ResizeDir::Nw => D::NorthWest,
-                    ResizeDir::Se => D::SouthEast,
-                    ResizeDir::Sw => D::SouthWest,
-                };
+                let d = resize_dir(dir);
                 if let Some(ui) = w.upgrade() {
                     ui.window().with_winit_window(|win| drop(win.drag_resize_window(d)));
                 }
@@ -2593,6 +2842,27 @@ impl App {
     /// Start a download from outside the UI (command line).
     pub fn add_url(&self, url: &str) {
         self.ctl.borrow_mut().add(url, None, None, Vec::new(), None);
+    }
+
+    /// Launch in background mode (used when started by the browser extension
+    /// so only the standalone video dialog opens without showing the main window).
+    pub fn set_background(&self, background: bool) {
+        self.ctl.borrow_mut().background = background;
+    }
+
+    /// Cancel and close the standalone video dialog if open (used by tests).
+    pub fn close_standalone_video_dialog(&self) {
+        self.ctl.borrow_mut().cancel_video_dialog();
+    }
+
+    /// Is the standalone video dialog currently active? (used by tests).
+    pub fn is_standalone_video_dialog_open(&self) -> bool {
+        self.ctl.borrow().video_win_open
+    }
+
+    /// Current inspection sequence counter (used by tests).
+    pub fn video_dialog_seq(&self) -> u64 {
+        self.ctl.borrow().video_seq
     }
 }
 

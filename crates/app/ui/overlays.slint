@@ -146,9 +146,8 @@ export component Toast inherits Rectangle {
     }
 }
 
-/// Rich yt-dlp inspector dialog opened when pasting a video URL.
-export component VideoDialog inherits Rectangle {
-    in-out property <bool> open: false;
+/// Body of the rich yt-dlp inspector dialog, shared between the in-app overlay and standalone dialog window.
+export component VideoDialogPanel inherits Rectangle {
     in-out property <string> url;
     in property <bool> loading: false;
     in property <string> status-text;
@@ -174,48 +173,30 @@ export component VideoDialog inherits Rectangle {
     callback toggle-subtitle(int);
     callback set-all-subtitles(bool);
     callback submit();
+    callback begin-drag();
 
-    property <float> p: root.open ? 1.0 : 0.0;
-    animate p { duration: 200ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
-    visible: root.p > 0.001;
+    background: Theme.window;
 
-    Rectangle {
-        background: #000000;
-        opacity: 0.45 * root.p;
-        TouchArea { enabled: root.open; clicked => { root.close(); } }
-    }
-
-    Rectangle {
-        width: min(760px, root.width - 48px);
-        height: min(630px, root.height - 48px);
-        x: (root.width - self.width) / 2;
-        y: (root.height - self.height) / 2 + (1 - root.p) * 16px;
-        opacity: root.p;
-        transform-scale: 0.97 + 0.03 * root.p;
-        background: Theme.window;
-        border-radius: 16px;
-        border-width: 1px;
-        border-color: Theme.border;
-        drop-shadow-blur: 40px;
-        drop-shadow-color: #00000070;
-        drop-shadow-offset-y: 12px;
-
-        TouchArea { }
-        FocusScope {
-            key-pressed(event) => {
-                if (event.text == Key.Escape && root.open) {
-                    root.close();
-                    return accept;
-                }
-                return reject;
+    TouchArea { }
+    FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.close();
+                return accept;
             }
+            return reject;
+        }
 
-            VerticalLayout {
-                padding: 20px;
-                spacing: 12px;
+        VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
 
+            Rectangle {
+                height: 34px;
+                TouchArea {
+                    moved => { if (self.pressed) { root.begin-drag(); } }
+                }
                 HorizontalLayout {
-                    height: 34px;
                     spacing: 8px;
                     if root.extractor != "" : Rectangle {
                         width: ext-lbl.preferred-width + 16px;
@@ -229,6 +210,7 @@ export component VideoDialog inherits Rectangle {
                     Text { text: "Video Download Options"; color: Theme.fg; font-size: 16px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; horizontal-stretch: 1; }
                     IconButton { icon: @image-url("icons/x.svg"); clicked => { root.close(); } }
                 }
+            }
 
                 HorizontalLayout {
                     spacing: 8px;
@@ -416,7 +398,15 @@ export component VideoDialog inherits Rectangle {
                                                 Text { text: q.label; color: Theme.fg; font-size: 13px; font-weight: root.selected-quality == i ? 700 : 500; overflow: elide; }
                                                 Text { text: q.detail; color: Theme.dim; font-size: 12px; overflow: elide; }
                                             }
-                                            Text { text: q.size; color: Theme.fg; font-size: 13px; font-weight: 600; vertical-alignment: center; min-width: 68px; horizontal-alignment: right; }
+                                            Text {
+                                                text: q.size;
+                                                color: (q.size == "Calculating…" || q.size == "Size unknown") ? Theme.dim : Theme.fg;
+                                                font-size: 13px;
+                                                font-weight: (q.size == "Calculating…" || q.size == "Size unknown") ? 500 : 600;
+                                                vertical-alignment: center;
+                                                min-width: 82px;
+                                                horizontal-alignment: right;
+                                            }
                                         }
                                         qta := TouchArea { clicked => { root.selected-quality = i; } }
                                     }
@@ -469,13 +459,99 @@ export component VideoDialog inherits Rectangle {
                     }
                 }
 
-                HorizontalLayout {
-                    spacing: 10px;
-                    alignment: end;
-                    Button { text: "Cancel"; clicked => { root.close(); } }
-                    if !root.loading && root.error == "" : Button { text: "Download"; suggested: true; clicked => { root.submit(); } }
-                }
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: end;
+                Button { text: "Cancel"; clicked => { root.close(); } }
+                if !root.loading && root.error == "" : Button { text: "Download"; suggested: true; clicked => { root.submit(); } }
             }
+        }
+    }
+}
+
+/// Rich yt-dlp inspector dialog opened inside the main window.
+export component VideoDialog inherits Rectangle {
+    in-out property <bool> open: false;
+    in-out property <string> url;
+    in property <bool> loading: false;
+    in property <string> status-text;
+    in property <string> error;
+    in property <bool> auth-required: false;
+    in property <[string]> cookie-browsers;
+    in-out property <int> selected-browser: 0;
+    in property <string> title;
+    in property <string> extractor;
+    in property <string> duration;
+    in property <string> live-badge;
+    in property <image> thumbnail;
+    in property <[VideoQualityOption]> qualities;
+    in-out property <int> selected-quality: 0;
+    in property <[VideoSubtitleItem]> subtitles;
+    in property <bool> show-subtitles: false;
+    in-out property <int> tab: 0;
+
+    callback close();
+    callback refetch(string);
+    callback retry-with-browser(int);
+    callback pick-cookies-file();
+    callback toggle-subtitle(int);
+    callback set-all-subtitles(bool);
+    callback submit();
+
+    property <float> p: root.open ? 1.0 : 0.0;
+    animate p { duration: 200ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+    visible: root.p > 0.001;
+
+    Rectangle {
+        background: #000000;
+        opacity: 0.45 * root.p;
+        TouchArea { enabled: root.open; clicked => { root.close(); } }
+    }
+
+    Rectangle {
+        width: min(760px, root.width - 48px);
+        height: min(630px, root.height - 48px);
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2 + (1 - root.p) * 16px;
+        opacity: root.p;
+        transform-scale: 0.97 + 0.03 * root.p;
+        background: Theme.window;
+        border-radius: 16px;
+        border-width: 1px;
+        border-color: Theme.border;
+        clip: true;
+        drop-shadow-blur: 40px;
+        drop-shadow-color: #00000070;
+        drop-shadow-offset-y: 12px;
+
+        VideoDialogPanel {
+            width: 100%;
+            height: 100%;
+            background: transparent;
+            url <=> root.url;
+            loading: root.loading;
+            status-text: root.status-text;
+            error: root.error;
+            auth-required: root.auth-required;
+            cookie-browsers: root.cookie-browsers;
+            selected-browser <=> root.selected-browser;
+            title: root.title;
+            extractor: root.extractor;
+            duration: root.duration;
+            live-badge: root.live-badge;
+            thumbnail: root.thumbnail;
+            qualities: root.qualities;
+            selected-quality <=> root.selected-quality;
+            subtitles: root.subtitles;
+            show-subtitles: root.show-subtitles;
+            tab <=> root.tab;
+            close => { root.close(); }
+            refetch(u) => { root.refetch(u); }
+            retry-with-browser(i) => { root.retry-with-browser(i); }
+            pick-cookies-file => { root.pick-cookies-file(); }
+            toggle-subtitle(i) => { root.toggle-subtitle(i); }
+            set-all-subtitles(v) => { root.set-all-subtitles(v); }
+            submit => { root.submit(); }
         }
     }
 }

@@ -29,6 +29,8 @@ pub fn data_dir() -> PathBuf {
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Request {
     Ping,
+    /// Return the dynamic list of yt-dlp extractor hosts/names for the browser extension.
+    Extractors,
     /// Bring the window to the front.
     Show,
     /// Ask the running instance to shut down cleanly (used by Windows ARP uninstall).
@@ -43,6 +45,9 @@ pub enum Request {
         /// True when intercepted from an active browser download that can be resumed if SDM declines.
         #[serde(default)]
         intercept: bool,
+        /// True when an explicit browser click should open the Video Download Options dialog.
+        #[serde(default)]
+        open_dialog: bool,
     },
 }
 
@@ -77,6 +82,12 @@ pub struct Reply {
     /// Only set by the native host: is the SDM app itself running?
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domains: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub names: Option<Vec<String>>,
 }
 
 impl Reply {
@@ -172,13 +183,13 @@ pub fn ensure_running(dir: &Path, launch: impl FnOnce() -> io::Result<()>, wait:
     }
     launch()?;
     let end = Instant::now() + wait;
-    let mut delay = Duration::from_millis(10);
+    let mut delay = Duration::from_millis(5);
     while Instant::now() < end {
         if is_running(dir) {
             return Ok(());
         }
         std::thread::sleep(delay);
-        delay = (delay * 2).min(Duration::from_millis(50));
+        delay = (delay * 2).min(Duration::from_millis(25));
     }
     Err(io::Error::new(io::ErrorKind::TimedOut, "SDM didn't start in time"))
 }

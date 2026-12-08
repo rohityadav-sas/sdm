@@ -45,8 +45,11 @@ fn app_path() -> PathBuf {
         .unwrap_or_else(|| "sdm".into())
 }
 
-fn launch_app() -> io::Result<()> {
+fn launch_app(background: bool) -> io::Result<()> {
     let mut c = Command::new(app_path());
+    if background {
+        c.arg("--background");
+    }
     c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     // Keep the app alive even if the browser tears down our process group.
     #[cfg(unix)]
@@ -96,16 +99,44 @@ fn handle(dir: &Path, msg: Message) -> Reply {
         // Checking the connection must not start the app.
         return match ipc::send(dir, &msg, Duration::from_secs(3)) {
             Ok(r) if r.ok => Reply { running: Some(true), ..r },
-            _ => Reply { ok: true, version: Some(ipc::VERSION.into()), running: Some(false), error: None },
+            _ => Reply { ok: true, version: Some(ipc::VERSION.into()), running: Some(false), ..Default::default() },
+        };
+    }
+    if msg.req == Request::Extractors {
+        // Reading cached extractor lists must not start the app.
+        let (stamp, domains, names) = crate::ytdlp::export_extractor_lists();
+        return Reply {
+            ok: true,
+            stamp: Some(stamp),
+            domains: Some(domains),
+            names: Some(names),
+            ..Default::default()
         };
     }
     match ipc::try_send(dir, &msg, Duration::from_secs(10)) {
         Ok(r) => r,
         Err(ipc::SendError::Connect(_)) => {
-            if let Err(e) = ipc::ensure_running(dir, launch_app, Duration::from_secs(15)) {
+            let start_bg = matches!(msg.req, Request::Add { open_dialog: true, .. });
+            if let Err(e) = launch_app(start_bg) {
                 return Reply::err(format!("Couldn't start SDM: {e}"));
             }
-            ipc::send(dir, &msg, Duration::from_secs(10)).unwrap_or_else(|e| Reply::err(format!("Couldn't reach SDM: {e}")))
+            // Retry the actual request directly as soon as the socket binds, avoiding
+            // a redundant Ping roundtrip before delivering the user's click.
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            let mut delay = Duration::from_millis(2);
+            loop {
+                match ipc::try_send(dir, &msg, Duration::from_secs(10)) {
+                    Ok(r) => return r,
+                    Err(ipc::SendError::Connect(e)) => {
+                        if std::time::Instant::now() >= deadline {
+                            return Reply::err(format!("Couldn't start SDM: SDM didn't start in time ({e})"));
+                        }
+                        std::thread::sleep(delay);
+                        delay = (delay * 2).min(Duration::from_millis(12));
+                    }
+                    Err(ipc::SendError::Io(e)) => return Reply::err(format!("Couldn't reach SDM: {e}")),
+                }
+            }
         }
         Err(ipc::SendError::Io(e)) => Reply::err(format!("Couldn't reach SDM: {e}")),
     }
@@ -129,11 +160,13 @@ pub fn run() {
                 let what = match &m.req {
                     Request::Add { url, .. } => format!("add {}", safe_url_for_log(url)),
                     Request::Ping => "ping".into(),
+                    Request::Extractors => "extractors".into(),
                     Request::Show => "show".into(),
                     Request::Quit => "quit".into(),
                 };
+                let t0 = std::time::Instant::now();
                 let r = handle(&dir, m);
-                log(&dir, &format!("{what} -> ok={} {}", r.ok, r.error.as_deref().unwrap_or_default()));
+                log(&dir, &format!("{what} -> ok={} ({}ms) {}", r.ok, t0.elapsed().as_millis(), r.error.as_deref().unwrap_or_default()));
                 r
             }
             Err(e) => Reply::err(format!("bad message: {e}")),

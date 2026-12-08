@@ -319,6 +319,7 @@ test('background listeners skip Save Image As and defer suggest until SDM answer
   delete require.cache[require.resolve('../background.js')];
   require('../background.js');
   await new Promise((r) => setImmediate(r));
+  const addCalls = () => calls.native.filter((c) => c.msg.type === 'add');
 
   // 1) Mark an extensionless image URL via contextmenu ("Save image as...")
   listeners.message[0]({ type: 'sdm-mark-save-as', urls: ['https://cdn.example.com/media/12345'] }, {}, () => {});
@@ -331,7 +332,7 @@ test('background listeners skip Save Image As and defer suggest until SDM answer
   }, () => { suggested = true; });
   assert.equal(ret1, undefined);
   assert.equal(suggested, true);
-  assert.equal(calls.native.length, 0);
+  assert.equal(addCalls().length, 0);
 
   // 2) Normal small download waits for SDM before suggest(), then cancels & erases
   let smallSuggested = false;
@@ -346,7 +347,7 @@ test('background listeners skip Save Image As and defer suggest until SDM answer
   assert.equal(smallSuggested, false, 'must defer suggest until SDM accepts');
   await new Promise((r) => setTimeout(r, 30));
   assert.equal(smallSuggested, true);
-  assert.equal(calls.native.length, 1);
+  assert.equal(addCalls().length, 1);
   assert.deepEqual(calls.cancel, [51]);
   assert.deepEqual(calls.erase, [{ id: 51 }]);
 
@@ -358,7 +359,7 @@ test('background listeners skip Save Image As and defer suggest until SDM answer
     state: 'in_progress',
   });
   assert.equal(calls.pause.length, 1); // only id 51 from test 2
-  assert.equal(calls.native.length, 1);
+  assert.equal(addCalls().length, 1);
 
   // 4) Pre-paused download whose MIME turns out to be image/png is resumed and suggested
   listeners.created[0]({
@@ -378,5 +379,89 @@ test('background listeners skip Save Image As and defer suggest until SDM answer
   assert.equal(ret4, undefined);
   assert.equal(imgSuggested, true);
   assert.deepEqual(calls.resume, [53]);
-  assert.equal(calls.native.length, 1);
+  assert.equal(addCalls().length, 1);
+});
+
+test('syncExtractors and isSupportedVideoPage detect yt-dlp sites in O(1) and wire 1-click action', async () => {
+  const { V, calls, chrome } = load({
+    cookies: [{ name: 'sid', value: 'secret' }],
+    reply: {
+      ok: true,
+      stamp: 'v-new',
+      domains: ['youtube.com', '24tv.ua'],
+      names: ['pornhub', 'xvideos', 'futurenewsite'],
+    },
+  });
+  const actionState = { popups: [], titles: [], clicked: [] };
+  const listeners = { created: [], determining: [], message: [], installed: [], startup: [], menuClicked: [] };
+  chrome.runtime.onMessage = { addListener: (fn) => listeners.message.push(fn) };
+  chrome.runtime.onInstalled = { addListener: (fn) => listeners.installed.push(fn) };
+  chrome.runtime.onStartup = { addListener: (fn) => listeners.startup.push(fn) };
+  chrome.contextMenus = { removeAll: (cb) => cb && cb(), create: () => {}, onClicked: { addListener: (fn) => listeners.menuClicked.push(fn) } };
+  chrome.downloads.onCreated = { addListener: (fn) => listeners.created.push(fn) };
+  chrome.downloads.onDeterminingFilename = { addListener: (fn) => listeners.determining.push(fn) };
+  chrome.action = {
+    setPopup: (o) => actionState.popups.push(o),
+    setTitle: (o) => actionState.titles.push(o),
+    onClicked: { addListener: (fn) => actionState.clicked.push(fn) },
+  };
+
+  assert.equal(await V.syncExtractors(), true);
+  assert.equal(V.isSupportedVideoPage('https://www.pornhub.com/view_video.php?viewkey=6ad755e88a4c8'), true);
+  assert.equal(V.isSupportedVideoPage('https://www.youtube.com/watch?v=NiVVvkUCWZo'), true);
+  assert.equal(V.isSupportedVideoPage('https://www.youtube.com/'), false);
+  assert.equal(V.isSupportedVideoPage('https://www.futurenewsite.io/watch/99'), true);
+  assert.equal(V.isSupportedVideoPage('https://24tv.ua/news/1'), true);
+  assert.equal(V.isSupportedVideoPage('https://www.pornhub.com/'), false);
+  assert.equal(V.isSupportedVideoPage('https://www.dropbox.com/s/123/file'), false);
+  assert.equal(V.isSupportedVideoPage('https://example.com/movie.mp4'), false);
+
+  assert.equal(await V.openInSdm('https://www.pornhub.com/view_video.php?viewkey=1', { incognito: false }), true);
+  assert.equal(calls.native.at(-1).msg.open_dialog, true);
+  assert.equal(calls.native.at(-1).msg.headers.Cookie, 'sid=secret');
+
+  assert.equal(await V.openInSdm('https://www.pornhub.com/view_video.php?viewkey=2', { incognito: true }), true);
+  assert.equal(calls.native.at(-1).msg.open_dialog, true);
+  assert.equal(calls.native.at(-1).msg.headers.Cookie, undefined);
+
+  const tabListeners = { updated: [], activated: [] };
+  chrome.tabs = {
+    onRemoved: { addListener: () => {} },
+    onUpdated: { addListener: (fn) => tabListeners.updated.push(fn) },
+    onActivated: { addListener: (fn) => tabListeners.activated.push(fn) },
+    get: (id, cb) => cb({ id, url: 'https://www.youtube.com/watch?v=NiVVvkUCWZo' }),
+  };
+
+  delete require.cache[require.resolve('../background.js')];
+  require('../background.js');
+  await new Promise((r) => setTimeout(r, 30));
+
+  listeners.message[0]({ type: 'sdm-tab-url', url: 'https://www.pornhub.com/view_video.php?viewkey=abc' }, { tab: { id: 10 } }, () => {});
+  assert.deepEqual(actionState.popups.at(-1), { tabId: 10, popup: '' });
+  assert.deepEqual(actionState.titles.at(-1), { tabId: 10, title: 'Open in SDM' });
+
+  // Reloading / navigating a second supported URL on the same tab must re-apply setPopup (never skip due to stale cache).
+  const countBefore = actionState.popups.length;
+  listeners.message[0]({ type: 'sdm-tab-url', url: 'https://www.youtube.com/watch?v=NiVVvkUCWZo' }, { tab: { id: 10 } }, () => {});
+  assert.equal(actionState.popups.length, countBefore + 1);
+  assert.deepEqual(actionState.popups.at(-1), { tabId: 10, popup: '' });
+
+  // tabs.onUpdated and tabs.onActivated also re-apply per-tab popup after Chrome resets it.
+  tabListeners.updated[0](10, { status: 'complete' }, { id: 10, url: 'https://www.youtube.com/watch?v=NiVVvkUCWZo' });
+  assert.equal(actionState.popups.length, countBefore + 2);
+  assert.deepEqual(actionState.popups.at(-1), { tabId: 10, popup: '' });
+
+  tabListeners.activated[0]({ tabId: 10 });
+  assert.equal(actionState.popups.length, countBefore + 3);
+  assert.deepEqual(actionState.popups.at(-1), { tabId: 10, popup: '' });
+
+  listeners.message[0]({ type: 'sdm-tab-url', url: 'https://github.com/rust-lang/rust' }, { tab: { id: 10 } }, () => {});
+  assert.deepEqual(actionState.popups.at(-1), { tabId: 10, popup: 'popup.html' });
+  assert.deepEqual(actionState.titles.at(-1), { tabId: 10, title: 'SDM' });
+
+  actionState.clicked[0]({ id: 10, url: 'https://www.pornhub.com/view_video.php?viewkey=abc', incognito: false });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(calls.native.at(-1).msg.type, 'add');
+  assert.equal(calls.native.at(-1).msg.open_dialog, true);
+  assert.equal(calls.native.at(-1).msg.url, 'https://www.pornhub.com/view_video.php?viewkey=abc');
 });

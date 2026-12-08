@@ -3,7 +3,7 @@ import { Theme } from "theme.slint";
 import { DownloadItem, Status, FileKind, UpdateState, ExtState, ResizeDir, VideoQualityOption, VideoSubtitleItem, ToolItem, ToolState } from "types.slint";
 import { IconButton, Button, Entry, Card, SidebarItem, MenuItem, MenuButton, TipState } from "components.slint";
 import { DownloadRow } from "row.slint";
-import { AddDialog, VideoDialog, ToolsSetupDialog, UninstallDialog, DeleteDialog, Toast } from "overlays.slint";
+import { AddDialog, VideoDialog, VideoDialogPanel, ToolsSetupDialog, UninstallDialog, DeleteDialog, Toast } from "overlays.slint";
 import { PreferencesPage, ExtensionPage } from "pages.slint";
 
 export { Theme, DownloadItem, Status, FileKind, UpdateState, ExtState, ResizeDir, VideoQualityOption, VideoSubtitleItem, ToolItem, ToolState }
@@ -577,6 +577,101 @@ export component MainWindow inherits Window {
             font-weight: 500;
             horizontal-alignment: center;
             vertical-alignment: center;
+        }
+    }
+}
+
+/// Standalone Video Download Options dialog opened directly from the browser extension
+/// without raising the full main window until Download is clicked.
+export component VideoDialogWindow inherits Window {
+    title: "Video Download Options";
+    icon: @image-url("../../../packaging/icons/sdm-256.png");
+    min-width: 620px;
+    min-height: 520px;
+    preferred-width: 760px;
+    preferred-height: 630px;
+    no-frame: root.custom-frame;
+    background: root.custom-frame ? transparent : Theme.window;
+    default-font-size: 14px;
+
+    in-out property <bool> custom-frame: true;
+    in-out property <string> video-dialog-url;
+    in property <bool> video-dialog-loading: false;
+    in property <string> video-dialog-status;
+    in property <string> video-dialog-error;
+    in property <bool> video-dialog-auth-required: false;
+    in property <[string]> cookie-browsers;
+    in-out property <int> video-dialog-selected-browser: 0;
+    in property <string> video-dialog-title;
+    in property <string> video-dialog-extractor;
+    in property <string> video-dialog-duration;
+    in property <string> video-dialog-live-badge;
+    in property <image> video-dialog-thumbnail;
+    in property <[VideoQualityOption]> video-dialog-qualities;
+    in-out property <int> video-dialog-selected-quality: 0;
+    in property <[VideoSubtitleItem]> video-dialog-subtitles;
+    in property <bool> video-dialog-show-subtitles: false;
+    in-out property <int> video-dialog-tab: 0;
+
+    callback inspect-video(string);
+    callback retry-video-with-browser(int);
+    callback pick-video-cookies-file();
+    callback toggle-video-subtitle(int);
+    callback set-all-video-subtitles(bool);
+    callback submit-video-dialog();
+    callback cancel-video-dialog();
+    callback begin-drag();
+    callback begin-resize(ResizeDir);
+
+    Rectangle {
+        width: root.width;
+        height: root.height;
+        background: Theme.window;
+        border-radius: root.custom-frame ? 16px : 0px;
+        border-width: root.custom-frame ? 1px : 0px;
+        border-color: Theme.border;
+        clip: true;
+
+        VideoDialogPanel {
+            width: 100%;
+            height: 100%;
+            background: transparent;
+            url <=> root.video-dialog-url;
+            loading: root.video-dialog-loading;
+            status-text: root.video-dialog-status;
+            error: root.video-dialog-error;
+            auth-required: root.video-dialog-auth-required;
+            cookie-browsers: root.cookie-browsers;
+            selected-browser <=> root.video-dialog-selected-browser;
+            title: root.video-dialog-title;
+            extractor: root.video-dialog-extractor;
+            duration: root.video-dialog-duration;
+            live-badge: root.video-dialog-live-badge;
+            thumbnail: root.video-dialog-thumbnail;
+            qualities: root.video-dialog-qualities;
+            selected-quality <=> root.video-dialog-selected-quality;
+            subtitles: root.video-dialog-subtitles;
+            show-subtitles: root.video-dialog-show-subtitles;
+            tab <=> root.video-dialog-tab;
+            close => { root.cancel-video-dialog(); }
+            refetch(u) => { root.inspect-video(u); }
+            retry-with-browser(i) => { root.retry-video-with-browser(i); }
+            pick-cookies-file => { root.pick-video-cookies-file(); }
+            toggle-subtitle(i) => { root.toggle-video-subtitle(i); }
+            set-all-subtitles(v) => { root.set-all-video-subtitles(v); }
+            submit => { root.submit-video-dialog(); }
+            begin-drag => { root.begin-drag(); }
+        }
+
+        if root.custom-frame : Rectangle {
+            Grip { x: 14px; y: 0px; width: parent.width - 28px; height: 5px; mouse-cursor: ns-resize; dir: ResizeDir.n; resize(d) => { root.begin-resize(d); } }
+            Grip { x: 14px; y: parent.height - 5px; width: parent.width - 28px; height: 5px; mouse-cursor: ns-resize; dir: ResizeDir.s; resize(d) => { root.begin-resize(d); } }
+            Grip { x: 0px; y: 14px; width: 5px; height: parent.height - 28px; mouse-cursor: ew-resize; dir: ResizeDir.w; resize(d) => { root.begin-resize(d); } }
+            Grip { x: parent.width - 5px; y: 14px; width: 5px; height: parent.height - 28px; mouse-cursor: ew-resize; dir: ResizeDir.e; resize(d) => { root.begin-resize(d); } }
+            Grip { x: 0px; y: 0px; width: 14px; height: 14px; mouse-cursor: nwse-resize; dir: ResizeDir.nw; resize(d) => { root.begin-resize(d); } }
+            Grip { x: parent.width - 14px; y: 0px; width: 14px; height: 14px; mouse-cursor: nesw-resize; dir: ResizeDir.ne; resize(d) => { root.begin-resize(d); } }
+            Grip { x: 0px; y: parent.height - 14px; width: 14px; height: 14px; mouse-cursor: nesw-resize; dir: ResizeDir.sw; resize(d) => { root.begin-resize(d); } }
+            Grip { x: parent.width - 14px; y: parent.height - 14px; width: 14px; height: 14px; mouse-cursor: nwse-resize; dir: ResizeDir.se; resize(d) => { root.begin-resize(d); } }
         }
     }
 }
