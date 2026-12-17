@@ -82,6 +82,7 @@ pub enum ArchiveKind {
     RawExecutable,
     Zip,
     TarXz,
+    ZipBundle,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,12 +206,13 @@ fn normalize_version(v: &str) -> &str {
     v.trim().trim_start_matches('v')
 }
 
-fn ytdlp_asset_name() -> &'static str {
+fn ytdlp_asset() -> (&'static str, ArchiveKind) {
     match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("windows", "aarch64") => "yt-dlp_arm64.exe",
-        ("windows", _) => "yt-dlp.exe",
-        ("linux", "aarch64") => "yt-dlp_linux_aarch64",
-        _ => "yt-dlp_linux",
+        // One-dir zip avoids PyInstaller's per-run DLL extraction + Windows Defender rescanning.
+        ("windows", "aarch64") => ("yt-dlp_win_arm64.zip", ArchiveKind::ZipBundle),
+        ("windows", _) => ("yt-dlp_win.zip", ArchiveKind::ZipBundle),
+        ("linux", "aarch64") => ("yt-dlp_linux_aarch64", ArchiveKind::RawExecutable),
+        _ => ("yt-dlp_linux", ArchiveKind::RawExecutable),
     }
 }
 
@@ -478,10 +480,14 @@ async fn check_tool_with_sources(client: &Client, dir: &Path, tool: Tool, src: &
     let (latest_version, url, sha256, archive, fast_up_to_date) = match tool {
         Tool::YtDlp => {
             let tag = resolve_github_latest_tag(client, &src.ytdlp_repo).await?;
-            let asset = ytdlp_asset_name();
+            let (asset, archive) = ytdlp_asset();
             let url = format!("{}/releases/download/{tag}/{asset}", src.ytdlp_repo);
-            if installed && installed_version.as_deref().is_some_and(|v| normalize_version(v) == normalize_version(&tag)) {
-                (tag, url, stored_sha, ArchiveKind::RawExecutable, true)
+            let has_bundle = archive != ArchiveKind::ZipBundle || dir.join("_internal").is_dir();
+            if installed
+                && has_bundle
+                && installed_version.as_deref().is_some_and(|v| normalize_version(v) == normalize_version(&tag))
+            {
+                (tag, url, stored_sha, archive, true)
             } else {
                 let sha256 = match fetch_github_asset_digest(client, &src.ytdlp_repo, &tag, asset).await {
                     Some((digest, _)) => digest,
@@ -492,7 +498,7 @@ async fn check_tool_with_sources(client: &Client, dir: &Path, tool: Tool, src: &
                             .ok_or_else(|| format!("SHA2-256SUMS has no entry for {asset}"))?
                     }
                 };
-                (tag, url, sha256, ArchiveKind::RawExecutable, false)
+                (tag, url, sha256, archive, false)
             }
         }
         Tool::Ffmpeg => {
@@ -548,7 +554,7 @@ async fn check_tool_with_sources(client: &Client, dir: &Path, tool: Tool, src: &
 
     let is_newer = if fast_up_to_date {
         false
-    } else if !installed {
+    } else if !installed || (tool == Tool::YtDlp && archive == ArchiveKind::ZipBundle && !dir.join("_internal").is_dir()) {
         true
     } else if let Some(m) = &meta {
         !m.sha256.eq_ignore_ascii_case(&sha256)
@@ -579,13 +585,55 @@ pub async fn check_all_tools(client: &Client) -> Vec<(Tool, Result<ToolUpdateInf
     vec![(Tool::YtDlp, r0), (Tool::Ffmpeg, r1), (Tool::Deno, r2)]
 }
 
-struct TempCleanup(Vec<PathBuf>);
+struct TempCleanup {
+    files: Vec<PathBuf>,
+    dirs: Vec<PathBuf>,
+}
 impl Drop for TempCleanup {
     fn drop(&mut self) {
-        for p in &self.0 {
+        for p in &self.files {
             let _ = std::fs::remove_file(p);
         }
+        for d in &self.dirs {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
+}
+
+fn extract_bundle_from_zip(archive_path: &Path, stage_dir: &Path, main_exe: &str) -> Result<PathBuf, String> {
+    let file = File::open(archive_path).map_err(|e| format!("Failed opening archive: {e}"))?;
+    let mut zip = zip::ZipArchive::new(BufReader::new(file)).map_err(|e| format!("Invalid zip archive: {e}"))?;
+    std::fs::create_dir_all(stage_dir).map_err(|e| e.to_string())?;
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i).map_err(|e| format!("Zip read error: {e}"))?;
+        let Some(rel) = entry.enclosed_name().map(PathBuf::from) else {
+            continue;
+        };
+        let dest = stage_dir.join(&rel);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+            continue;
+        }
+        if !entry.is_file() {
+            continue;
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut f = OpenOptions::new().write(true).create(true).truncate(true).open(&dest).map_err(|e| e.to_string())?;
+        io::copy(&mut entry, &mut f).map_err(|e| format!("Failed extracting {}: {e}", rel.display()))?;
+        #[cfg(unix)]
+        if rel == Path::new(main_exe) {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+        }
+    }
+    let exe = stage_dir.join(main_exe);
+    let len = std::fs::metadata(&exe).map(|m| m.len()).unwrap_or(0);
+    if !exe.is_file() || len == 0 {
+        return Err(format!("Archive did not contain valid {main_exe}"));
+    }
+    Ok(stage_dir.to_path_buf())
 }
 
 fn extract_from_zip(archive_path: &Path, stage_dir: &Path, wanted: &[&str]) -> Result<Vec<(String, PathBuf)>, String> {
@@ -660,6 +708,7 @@ fn unpack_binaries(archive_path: &Path, dir: &Path, info: &ToolUpdateInfo) -> Re
         }
         ArchiveKind::Zip => extract_from_zip(archive_path, dir, &wanted)?,
         ArchiveKind::TarXz => extract_from_tar_xz(archive_path, dir, &wanted)?,
+        ArchiveKind::ZipBundle => unreachable!("ZipBundle is installed via unpack_and_install_bundle"),
     };
 
     if !extracted.iter().any(|(n, _)| n == main_exe) {
@@ -711,7 +760,10 @@ pub async fn install_or_update_in(
     let mut json = part_path.as_os_str().to_os_string();
     json.push(".json");
     let json_path = PathBuf::from(json);
-    let mut cleanup = TempCleanup(vec![tmp.clone(), part_path.clone(), json_path.clone()]);
+    let mut cleanup = TempCleanup {
+        files: vec![tmp.clone(), part_path.clone(), json_path.clone()],
+        dirs: Vec::new(),
+    };
     let _ = std::fs::remove_file(&tmp);
     let _ = std::fs::remove_file(&part_path);
     let _ = std::fs::remove_file(&json_path);
@@ -749,22 +801,62 @@ pub async fn install_or_update_in(
     let dir_owned = dir.to_path_buf();
     let info_owned = info.clone();
     let dl_extract = downloaded.clone();
-    let staged = tokio::task::spawn_blocking(move || unpack_binaries(&dl_extract, &dir_owned, &info_owned))
-        .await
-        .map_err(|e| e.to_string())??;
-    for (_, p) in &staged {
-        cleanup.0.push(p.clone());
-    }
+    let main_dest = if info.archive == ArchiveKind::ZipBundle {
+        let stage_dir = dir.join(format!(".extract-bundle-{}-{}", std::process::id(), seq));
+        cleanup.dirs.push(stage_dir.clone());
+        let main_exe = info.tool.exe_name().to_string();
+        let stage_clone = stage_dir.clone();
+        tokio::task::spawn_blocking(move || extract_bundle_from_zip(&dl_extract, &stage_clone, &main_exe))
+            .await
+            .map_err(|e| e.to_string())??;
 
-    let mut main_dest = None;
-    for (name, src) in staged {
-        let dest = dir.join(&name);
-        std::fs::rename(&src, &dest).map_err(|e| format!("Could not install {name}: {e}"))?;
-        if name == info.tool.exe_name() {
-            main_dest = Some(dest);
+        let staged_internal = stage_dir.join("_internal");
+        let dest_internal = dir.join("_internal");
+        let mut backup_internal = None;
+        if staged_internal.is_dir() {
+            if dest_internal.exists() {
+                let bak = dir.join(format!(".old-internal-{}-{}", std::process::id(), seq));
+                let _ = std::fs::remove_dir_all(&bak);
+                std::fs::rename(&dest_internal, &bak).map_err(|e| format!("Could not replace _internal: {e}"))?;
+                backup_internal = Some(bak);
+            }
+            if let Err(e) = std::fs::rename(&staged_internal, &dest_internal) {
+                if let Some(ref bak) = backup_internal {
+                    let _ = std::fs::rename(bak, &dest_internal);
+                }
+                return Err(format!("Could not install _internal: {e}"));
+            }
         }
-    }
-    let main_dest = main_dest.ok_or_else(|| format!("Missing installed {}", info.tool.exe_name()))?;
+        let dest_exe = dir.join(info.tool.exe_name());
+        if let Err(e) = std::fs::rename(stage_dir.join(info.tool.exe_name()), &dest_exe) {
+            if let Some(ref bak) = backup_internal {
+                let _ = std::fs::remove_dir_all(&dest_internal);
+                let _ = std::fs::rename(bak, &dest_internal);
+            }
+            return Err(format!("Could not install {}: {e}", info.tool.exe_name()));
+        }
+        if let Some(bak) = backup_internal {
+            let _ = std::fs::remove_dir_all(bak);
+        }
+        dest_exe
+    } else {
+        let staged = tokio::task::spawn_blocking(move || unpack_binaries(&dl_extract, &dir_owned, &info_owned))
+            .await
+            .map_err(|e| e.to_string())??;
+        for (_, p) in &staged {
+            cleanup.files.push(p.clone());
+        }
+
+        let mut main_dest = None;
+        for (name, src) in staged {
+            let dest = dir.join(&name);
+            std::fs::rename(&src, &dest).map_err(|e| format!("Could not install {name}: {e}"))?;
+            if name == info.tool.exe_name() {
+                main_dest = Some(dest);
+            }
+        }
+        main_dest.ok_or_else(|| format!("Missing installed {}", info.tool.exe_name()))?
+    };
     write_meta_in(
         dir,
         info.tool,
@@ -962,7 +1054,13 @@ mod tests {
 
         // 1. Raw executable (yt-dlp style)
         let raw_bin = b"#!/bin/sh\necho yt-dlp-2026.12.01\n".to_vec();
-        let raw_sha = sha256_bytes(&raw_bin);
+        let (yt_asset, yt_archive) = ytdlp_asset();
+        let yt_payload = if yt_archive == ArchiveKind::ZipBundle {
+            make_zip(&[(Tool::YtDlp.exe_name(), &raw_bin), ("_internal/python.dll", b"py-v1")])
+        } else {
+            raw_bin.clone()
+        };
+        let yt_sha = sha256_bytes(&yt_payload);
 
         // 2. Zip archive with nested bin/ (deno + ffmpeg windows/mac style)
         let ff_exe = Tool::Ffmpeg.exe_name();
@@ -980,12 +1078,18 @@ mod tests {
         let tarxz_bytes = make_tar_xz(&[(&format!("ffmpeg-master/bin/{ff_exe}"), &ff_v2)]);
         let tarxz_sha = sha256_bytes(&tarxz_bytes);
 
-        let yt_asset = ytdlp_asset_name();
         let deno_asset = deno_asset_name();
         let (ff_asset, _) = ffmpeg_asset();
         let deno_bin = b"deno-binary-v2.9.8".to_vec();
         let deno_zip = make_zip(&[(Tool::Deno.exe_name(), &deno_bin)]);
         let deno_sha = sha256_bytes(&deno_zip);
+
+        // 4. Explicit ZipBundle (Windows --onedir layout) install & upgrade
+        let bundle_v1 = make_zip(&[(Tool::YtDlp.exe_name(), &raw_bin), ("_internal/python.dll", b"py-v1")]);
+        let bundle_v1_sha = sha256_bytes(&bundle_v1);
+        let bundle_v2_bin = b"#!/bin/sh\necho yt-dlp-bundle-v2\n".to_vec();
+        let bundle_v2 = make_zip(&[(Tool::YtDlp.exe_name(), &bundle_v2_bin), ("_internal/python.dll", b"py-v2")]);
+        let bundle_v2_sha = sha256_bytes(&bundle_v2);
 
         let (base, srv) = serve_mock(vec![
             ("/yt/releases/latest".into(), 302, vec![("Location".into(), "/yt/releases/tag/2026.12.01".into())], vec![]),
@@ -994,9 +1098,11 @@ mod tests {
                 "/yt/releases/download/2026.12.01/SHA2-256SUMS".into(),
                 200,
                 vec![],
-                format!("{raw_sha}  {yt_asset}\n").into_bytes(),
+                format!("{yt_sha}  {yt_asset}\n").into_bytes(),
             ),
-            (format!("/yt/releases/download/2026.12.01/{yt_asset}"), 200, vec![], raw_bin.clone()),
+            (format!("/yt/releases/download/2026.12.01/{yt_asset}"), 200, vec![], yt_payload),
+            ("/bundle/v1.zip".into(), 200, vec![], bundle_v1),
+            ("/bundle/v2.zip".into(), 200, vec![], bundle_v2),
             ("/deno/releases/latest".into(), 302, vec![("Location".into(), "/deno/releases/tag/v2.9.8".into())], vec![]),
             ("/deno/releases/tag/v2.9.8".into(), 200, vec![], vec![]),
             (
@@ -1082,6 +1188,35 @@ mod tests {
         assert!(install_or_update_in(&client, &dir, &bad_info, &UpdateProgress::new(), &cancel).await.is_err());
         assert_eq!(std::fs::read(&yt_path).unwrap(), raw_bin);
 
+        // Verify ZipBundle install + atomic _internal/ upgrade on all platforms
+        let bdir = temp_dir("zip-bundle");
+        let b1_info = ToolUpdateInfo {
+            tool: Tool::YtDlp,
+            installed: false,
+            installed_version: None,
+            latest_version: "2026.12.01".into(),
+            is_newer: true,
+            url: format!("{base}/bundle/v1.zip"),
+            sha256: bundle_v1_sha,
+            archive: ArchiveKind::ZipBundle,
+        };
+        let b_exe = install_or_update_in(&client, &bdir, &b1_info, &UpdateProgress::new(), &cancel).await.unwrap();
+        assert_eq!(std::fs::read(&b_exe).unwrap(), raw_bin);
+        assert_eq!(std::fs::read(bdir.join("_internal/python.dll")).unwrap(), b"py-v1");
+
+        let b2_info = ToolUpdateInfo {
+            installed: true,
+            installed_version: Some("2026.12.01".into()),
+            latest_version: "2026.12.02".into(),
+            url: format!("{base}/bundle/v2.zip"),
+            sha256: bundle_v2_sha,
+            ..b1_info
+        };
+        let b_exe2 = install_or_update_in(&client, &bdir, &b2_info, &UpdateProgress::new(), &cancel).await.unwrap();
+        assert_eq!(std::fs::read(&b_exe2).unwrap(), bundle_v2_bin);
+        assert_eq!(std::fs::read(bdir.join("_internal/python.dll")).unwrap(), b"py-v2");
+        let _ = std::fs::remove_dir_all(&bdir);
+
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1095,14 +1230,19 @@ mod tests {
         let cancel = CancellationToken::new();
 
         let raw_bin = b"#!/bin/sh\necho yt-dlp\n".to_vec();
-        let raw_sha = sha256_bytes(&raw_bin);
-        let yt_asset = ytdlp_asset_name();
+        let (yt_asset, yt_archive) = ytdlp_asset();
+        let yt_payload = if yt_archive == ArchiveKind::ZipBundle {
+            make_zip(&[(Tool::YtDlp.exe_name(), &raw_bin), ("_internal/python.dll", b"py")])
+        } else {
+            raw_bin.clone()
+        };
+        let raw_sha = sha256_bytes(&yt_payload);
         let deno_asset = deno_asset_name();
         let (ff_asset, ff_archive) = ffmpeg_asset();
         let deno_zip = make_zip(&[(Tool::Deno.exe_name(), b"deno-bin")]);
         let deno_sha = sha256_bytes(&deno_zip);
         let ff_payload = match ff_archive {
-            ArchiveKind::Zip => make_zip(&[(Tool::Ffmpeg.exe_name(), b"ff-bin")]),
+            ArchiveKind::Zip | ArchiveKind::ZipBundle => make_zip(&[(Tool::Ffmpeg.exe_name(), b"ff-bin")]),
             ArchiveKind::TarXz => make_tar_xz(&[(Tool::Ffmpeg.exe_name(), b"ff-bin")]),
             ArchiveKind::RawExecutable => b"ff-bin".to_vec(),
         };
@@ -1182,6 +1322,9 @@ mod tests {
 
         // Pre-seed installed binaries + matching metadata at latest versions.
         std::fs::write(dir.join(Tool::YtDlp.exe_name()), &raw_bin).unwrap();
+        if yt_archive == ArchiveKind::ZipBundle {
+            std::fs::create_dir_all(dir.join("_internal")).unwrap();
+        }
         std::fs::write(dir.join(Tool::Deno.exe_name()), b"deno-bin").unwrap();
         std::fs::write(dir.join(Tool::Ffmpeg.exe_name()), b"ff-bin").unwrap();
         #[cfg(unix)]
@@ -1221,7 +1364,7 @@ mod tests {
         let dir = temp_dir("expanded-assets");
         let client = engine::client().unwrap();
 
-        let yt_asset = ytdlp_asset_name();
+        let (yt_asset, _) = ytdlp_asset();
         let (ff_asset, _) = ffmpeg_asset();
         let yt_sha = "1".repeat(64);
         let ff_sha = "2".repeat(64);

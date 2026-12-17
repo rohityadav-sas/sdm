@@ -147,9 +147,16 @@ fn windows_host_reg_key(b: &Browser) -> String {
 const WIN_UNINSTALL_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\SDM";
 
 #[cfg(windows)]
+fn no_window(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW)
+}
+
+#[cfg(windows)]
 fn reg_add(key: &str, name: Option<&str>, kind: &str, val: &str) -> io::Result<()> {
     let mut cmd = std::process::Command::new("reg");
-    cmd.args(["add", key]);
+    no_window(&mut cmd).args(["add", key]);
     match name {
         Some(n) => {
             cmd.args(["/v", n]);
@@ -164,7 +171,8 @@ fn reg_add(key: &str, name: Option<&str>, kind: &str, val: &str) -> io::Result<(
 
 #[cfg(windows)]
 fn reg_delete(key: &str) -> bool {
-    std::process::Command::new("reg").args(["delete", key, "/f"]).status().is_ok_and(|s| s.success())
+    let mut cmd = std::process::Command::new("reg");
+    no_window(&mut cmd).args(["delete", key, "/f"]).status().is_ok_and(|s| s.success())
 }
 
 #[cfg(windows)]
@@ -206,7 +214,8 @@ fn remove_from_user_path(dir: &Path) {
          [Environment]::SetEnvironmentVariable('Path', $n, 'User') }}",
         target.replace('\'', "''")
     );
-    let _ = std::process::Command::new("powershell")
+    let mut cmd = std::process::Command::new("powershell");
+    let _ = no_window(&mut cmd)
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .status();
 }
@@ -529,6 +538,10 @@ mod desktop {
         let dir_str = dir.to_string_lossy();
         let _ = reg_add(APP_PATHS_KEY, None, "REG_SZ", &exe_str);
         let _ = reg_add(APP_PATHS_KEY, Some("Path"), "REG_SZ", &dir_str);
+        let _ = std::process::Command::new("ie4uinit.exe")
+            .arg("-show")
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
         Ok(())
     }
 

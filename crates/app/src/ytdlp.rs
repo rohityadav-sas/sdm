@@ -2507,14 +2507,14 @@ async fn prefer_ipv4_for_ytdlp(url: &str) -> bool {
     {
         let guard = lock.lock().await;
         if let Some((cached, at)) = *guard
-            && at.elapsed() < Duration::from_secs(120)
+            && at.elapsed() < Duration::from_secs(600)
         {
             return cached;
         }
     }
 
     let port = parsed.port_or_known_default().unwrap_or(443);
-    let Ok(Ok(addrs)) = tokio::time::timeout(Duration::from_millis(800), tokio::net::lookup_host((host, port))).await else {
+    let Ok(Ok(addrs)) = tokio::time::timeout(Duration::from_millis(500), tokio::net::lookup_host((host, port))).await else {
         return false;
     };
     let mut first_v4 = None;
@@ -2529,14 +2529,27 @@ async fn prefer_ipv4_for_ytdlp(url: &str) -> bool {
     let (Some(v4), Some(v6)) = (first_v4, first_v6) else {
         return false;
     };
-    let (r6, r4) = tokio::join!(
-        tokio::time::timeout(Duration::from_millis(800), tokio::net::TcpStream::connect(v6)),
-        tokio::time::timeout(Duration::from_millis(1500), tokio::net::TcpStream::connect(v4)),
-    );
-    let v6_ok = matches!(r6, Ok(Ok(_)));
-    let v4_ok = matches!(r4, Ok(Ok(_)));
-    let force_v4 = !v6_ok && v4_ok;
-    if v6_ok || v4_ok {
+    let v6_fut = tokio::time::timeout(Duration::from_millis(300), tokio::net::TcpStream::connect(v6));
+    let v4_fut = tokio::time::timeout(Duration::from_millis(1000), tokio::net::TcpStream::connect(v4));
+    tokio::pin!(v6_fut, v4_fut);
+    let mut v4_res = None;
+    let v6_ok = tokio::select! {
+        r6 = &mut v6_fut => matches!(r6, Ok(Ok(_))),
+        r4 = &mut v4_fut => {
+            v4_res = Some(r4);
+            matches!(v6_fut.await, Ok(Ok(_)))
+        }
+    };
+    let force_v4 = if v6_ok {
+        false
+    } else {
+        let r4 = match v4_res {
+            Some(r) => r,
+            None => v4_fut.await,
+        };
+        matches!(r4, Ok(Ok(_)))
+    };
+    if v6_ok || force_v4 {
         *lock.lock().await = Some((force_v4, std::time::Instant::now()));
     }
     force_v4
@@ -2644,7 +2657,12 @@ fn apply_ytdlp_common(
 fn set_process_group(cmd: &mut Command) {
     #[cfg(unix)]
     cmd.process_group(0);
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = cmd;
 }
 
@@ -3199,6 +3217,7 @@ async fn mux_and_embed(
     let mux_tmp = with_suffix(dest, &format!(".sdm-mux.{ext}"));
     let mut guards = Vec::new();
     let mut cmd = Command::new(ffmpeg);
+    set_process_group(&mut cmd);
     cmd.args(["-y", "-v", "error"]);
 
     let mut next_input = match inputs {

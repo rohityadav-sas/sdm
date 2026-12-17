@@ -1,7 +1,20 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use sdm_app::ipc::{self, Message, Request, Source};
 use sdm_app::{App, Config, MainWindow, format, host, install, update};
 use slint::ComponentHandle;
 use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+fn attach_parent_console_if_cli() {
+    unsafe extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
 
 const HELP: &str = "SDM - Smart Download Manager
 
@@ -19,6 +32,13 @@ fn main() {
     // Started by a browser for the extension: relay messages, no UI.
     if host::is_host_invocation(&args) {
         return host::run();
+    }
+    if matches!(
+        args.first().map(String::as_str),
+        Some("-h" | "--help" | "-V" | "-v" | "--version" | "-U" | "--update" | "--install")
+    ) {
+        #[cfg(windows)]
+        attach_parent_console_if_cli();
     }
     match args.first().map(String::as_str) {
         Some("-h" | "--help") => println!("{HELP}"),
