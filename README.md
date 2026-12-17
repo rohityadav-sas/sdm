@@ -6,6 +6,8 @@
 
 **A blazing-fast, lightweight multi-connection download manager with seamless browser integration.**
 
+</div>
+
 ## 📦 Installation
 
 ### Quick Install (Linux)
