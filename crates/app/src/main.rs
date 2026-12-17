@@ -176,6 +176,7 @@ fn run_gui(url: Option<String>, background: bool) -> Result<(), Box<dyn std::err
         app.set_background(true);
     } else {
         ui.show()?;
+        app.center_main_window(&ui);
     }
     #[cfg(target_os = "linux")]
     slint::winit_030::winit::platform::startup_notify::reset_activation_token_env();
@@ -184,7 +185,13 @@ fn run_gui(url: Option<String>, background: bool) -> Result<(), Box<dyn std::err
     let restart = app.restart_requested();
     drop(app); // releases the single-instance lock before the new copy starts
     if restart {
-        std::process::Command::new(update::exe()?).spawn()?;
+        let mut cmd = std::process::Command::new(update::exe()?);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        cmd.spawn()?;
     }
     Ok(())
 }

@@ -630,18 +630,140 @@ fn with_ctl(f: impl FnOnce(&mut Ctl) + 'static) {
     f(&mut c);
 }
 
+fn centered_origin(mon_x: i32, mon_y: i32, mon_w: i32, mon_h: i32, win_w: i32, win_h: i32) -> (i32, i32) {
+    (mon_x + ((mon_w - win_w) / 2).max(0), mon_y + ((mon_h - win_h) / 2).max(0))
+}
+
+#[cfg(windows)]
+fn windows_work_area_and_dpi() -> Option<(i32, i32, i32, i32, f64)> {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct POINT {
+        x: i32,
+        y: i32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct RECT {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    #[repr(C)]
+    struct MONITORINFO {
+        cb_size: u32,
+        rc_monitor: RECT,
+        rc_work: RECT,
+        dw_flags: u32,
+    }
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
+    unsafe extern "system" {
+        fn GetCursorPos(lp_point: *mut POINT) -> i32;
+        fn MonitorFromPoint(pt: POINT, dw_flags: u32) -> isize;
+        fn GetMonitorInfoW(h_monitor: isize, lpmi: *mut MONITORINFO) -> i32;
+        fn GetDpiForSystem() -> u32;
+    }
+    unsafe {
+        let mut pt = POINT { x: 0, y: 0 };
+        let hmon = if GetCursorPos(&mut pt) != 0 {
+            MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
+        } else {
+            MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+        };
+        if hmon == 0 {
+            return None;
+        }
+        let mut mi = MONITORINFO {
+            cb_size: std::mem::size_of::<MONITORINFO>() as u32,
+            rc_monitor: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+            rc_work: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+            dw_flags: 0,
+        };
+        if GetMonitorInfoW(hmon, &mut mi) == 0 {
+            return None;
+        }
+        let dpi = GetDpiForSystem().max(96) as f64;
+        let w = mi.rc_work.right - mi.rc_work.left;
+        let h = mi.rc_work.bottom - mi.rc_work.top;
+        Some((mi.rc_work.left, mi.rc_work.top, w, h, dpi / 96.0))
+    }
+}
+
+fn winit_monitor_rect(win: &slint::Window) -> Option<(i32, i32, i32, i32, f64)> {
+    win.with_winit_window(|w| {
+        let mon = w.current_monitor().or_else(|| w.primary_monitor())?;
+        let pos = mon.position();
+        let sz = mon.size();
+        Some((pos.x, pos.y, sz.width as i32, sz.height as i32, w.scale_factor()))
+    })
+    .flatten()
+}
+
+fn center_slint_window<T: slint::ComponentHandle>(handle: &T, fallback_logical: (f32, f32), anchor: Option<&MainWindow>) {
+    let win = handle.window();
+    let monitor = {
+        #[cfg(windows)]
+        {
+            let mut rect = windows_work_area_and_dpi();
+            if let Some((_, _, _, _, ref mut scale)) = rect
+                && let Some(sf) = win.with_winit_window(|w| w.scale_factor())
+            {
+                *scale = sf;
+            }
+            rect.or_else(|| winit_monitor_rect(win))
+                .or_else(|| anchor.and_then(|a| winit_monitor_rect(a.window())))
+        }
+        #[cfg(not(windows))]
+        {
+            winit_monitor_rect(win).or_else(|| anchor.and_then(|a| winit_monitor_rect(a.window())))
+        }
+    };
+    let Some((mon_x, mon_y, mon_w, mon_h, scale)) = monitor else {
+        return;
+    };
+    let (win_w, win_h) = win
+        .with_winit_window(|w| {
+            let sz = w.outer_size();
+            (sz.width as i32, sz.height as i32)
+        })
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .unwrap_or_else(|| {
+            let phys = win.size();
+            if phys.width > 0 && phys.height > 0 {
+                (phys.width as i32, phys.height as i32)
+            } else {
+                ((fallback_logical.0 as f64 * scale).round() as i32, (fallback_logical.1 as f64 * scale).round() as i32)
+            }
+        });
+    let (x, y) = centered_origin(mon_x, mon_y, mon_w, mon_h, win_w, win_h);
+    win.set_position(slint::PhysicalPosition::new(x, y));
+}
+
 /// Show, unminimize, and immediately raise `handle` above any active browser
 /// window (using a brief `AlwaysOnTop` pulse so XWayland/Mutter places it in
 /// front immediately instead of suppressing focus behind native Wayland Chrome).
-fn present_slint_window<T: slint::ComponentHandle + 'static>(handle: &T) {
+fn present_slint_window<T: slint::ComponentHandle + 'static>(
+    handle: &T,
+    center_logical: Option<(f32, f32)>,
+    anchor: Option<&MainWindow>,
+) {
     let win = handle.window();
     win.set_minimized(false);
-    // Set AlwaysOnTop before show() so initial map enters the above-layer directly,
-    // and pulse it on already-mapped windows to override focus-stealing suppression.
+    if let Some(sz) = center_logical {
+        center_slint_window(handle, sz, anchor);
+    }
     win.with_winit_window(|w| w.set_window_level(winit::window::WindowLevel::AlwaysOnTop));
     let _ = handle.show();
+    if let Some(sz) = center_logical {
+        center_slint_window(handle, sz, anchor);
+    }
     win.request_redraw();
-    win.with_winit_window(|w| w.focus_window());
+    win.with_winit_window(|w| {
+        w.set_window_level(winit::window::WindowLevel::AlwaysOnTop);
+        w.focus_window();
+    });
 
     let seq = RAISE_SEQ.with(|s| {
         let next = s.get().wrapping_add(1);
@@ -1273,6 +1395,7 @@ impl Ctl {
             return Some(vw);
         }
         let vw = VideoDialogWindow::new().ok()?;
+        vw.window().set_size(slint::LogicalSize::new(760.0, 630.0));
         vw.set_custom_frame(std::env::var_os("SDM_SYSTEM_TITLEBAR").is_none());
         if let Some(ui) = self.ui.upgrade() {
             vw.set_cookie_browsers(ui.get_cookie_browsers());
@@ -1340,7 +1463,7 @@ impl Ctl {
             && existing.get_video_dialog_error().is_empty()
         {
             match existing {
-                VideoUi::Dialog(ref vw) => present_slint_window(vw),
+                VideoUi::Dialog(ref vw) => present_slint_window(vw, Some((760.0, 630.0)), self.ui.upgrade().as_ref()),
                 VideoUi::Main(_) => self.raise(),
             }
             return;
@@ -1402,7 +1525,7 @@ impl Ctl {
         target.set_video_dialog_tab(0);
         match target {
             VideoUi::Main(ref ui) => ui.set_video_dialog_open(true),
-            VideoUi::Dialog(ref vw) => present_slint_window(vw),
+            VideoUi::Dialog(ref vw) => present_slint_window(vw, Some((760.0, 630.0)), self.ui.upgrade().as_ref()),
         }
 
         {
@@ -2062,7 +2185,11 @@ impl Ctl {
         self.sync_all();
         self.refresh_stats();
         if let Some(ui) = self.ui.upgrade() {
-            present_slint_window(&ui);
+            let center = ui.window().with_winit_window(|_| ()).is_none().then(|| {
+                let (w, h) = self.win_size;
+                (w.max(800) as f32, h.max(560) as f32)
+            });
+            present_slint_window(&ui, center, None);
         }
         self.maybe_show_whats_new();
         if was_background && self.cfg.ipc && update::should_check_background(&self.cfg.data_dir) {
@@ -2706,8 +2833,14 @@ impl App {
         ui.set_background_mode(s.keep_running);
         ui.set_custom_frame(std::env::var_os("SDM_SYSTEM_TITLEBAR").is_none());
         ui.set_version(ipc::VERSION.into());
-        if s.window_width >= 760 && s.window_height >= 560 {
+        let main_logical = if s.window_width >= 760 && s.window_height >= 560 {
             ui.window().set_size(slint::LogicalSize::new(s.window_width as f32, s.window_height as f32));
+            (s.window_width as f32, s.window_height as f32)
+        } else {
+            (1100.0, 720.0)
+        };
+        if cfg.ipc {
+            center_slint_window(ui, main_logical, None);
         }
         ui.global::<Theme>().set_mode(s.theme.clamp(0, 2));
         ui.set_ext_state(if install::is_installed() { ExtState::Ready } else { ExtState::NotSetUp });
@@ -2926,6 +3059,11 @@ impl App {
     /// so only the standalone video dialog opens without showing the main window).
     pub fn set_background(&self, background: bool) {
         self.ctl.borrow_mut().background = background;
+    }
+
+    pub fn center_main_window(&self, ui: &MainWindow) {
+        let (w, h) = self.ctl.borrow().win_size;
+        center_slint_window(ui, (w.max(800) as f32, h.max(560) as f32), None);
     }
 
     /// Cancel and close the standalone video dialog if open (used by tests).
@@ -3405,5 +3543,12 @@ mod tests {
         }
         let expected = (rem as f64 / fast_speed).round() as u64;
         assert!((latest as i64 - expected as i64).abs() <= 2, "expected ~{expected}s after speedup, got {latest}s");
+    }
+
+    #[test]
+    fn centered_origin_centers_and_clamps_to_monitor_work_area() {
+        assert_eq!(centered_origin(0, 0, 1920, 1032, 760, 630), (580, 201));
+        assert_eq!(centered_origin(1920, 40, 2560, 1400, 1100, 720), (2650, 380));
+        assert_eq!(centered_origin(100, 50, 600, 400, 800, 600), (100, 50));
     }
 }
