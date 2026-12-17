@@ -13,8 +13,6 @@
   <img alt="GPL-3.0 licensed" src="https://img.shields.io/badge/license-GPL--3.0-1F9D55?style=for-the-badge">
 </p>
 
-[Installation](#-installation) · [Usage & Updates](#-usage--updates) · [Browser Extension](#-browser-extension-setup) · [Shortcuts](#️-keyboard-shortcuts) · [Build from Source](#️-build-from-source) · [Architecture](#-architecture)
-
 <br>
 
 <picture>
