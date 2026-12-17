@@ -21,12 +21,6 @@ curl -fsSL https://raw.githubusercontent.com/rohityadav-sas/sdm/main/scripts/ins
 ```powershell
 irm https://raw.githubusercontent.com/rohityadav-sas/sdm/main/scripts/install.ps1 | iex
 ```
-
-| Platform | Default Install Path |
-| :--- | :--- |
-| **Linux** | `~/.local/bin/sdm` |
-| **Windows** | `%LOCALAPPDATA%\Programs\sdm\sdm.exe` |
-
 ---
 
 <br>
