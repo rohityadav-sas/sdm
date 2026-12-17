@@ -1,6 +1,10 @@
 <div align="center">
 
-![Smart Download Manager](assets/banner.svg)
+<img src="packaging/icons/sdm-128.png" alt="SDM icon" width="72" height="72">
+
+# SDM — Smart Download Manager
+
+**A blazing-fast, lightweight multi-connection download manager with seamless browser integration.**
 
 <p>
   <img alt="Written in Rust" src="https://img.shields.io/badge/Written_in-Rust-1A5FB4?style=for-the-badge&logo=rust&logoColor=white">
@@ -9,48 +13,17 @@
   <img alt="GPL-3.0 licensed" src="https://img.shields.io/badge/license-GPL--3.0-1F9D55?style=for-the-badge">
 </p>
 
-**A blazing-fast, lightweight multi-connection download manager with seamless browser integration.**
+[Installation](#-installation) · [Usage & Updates](#-usage--updates) · [Browser Extension](#-browser-extension-setup) · [Shortcuts](#️-keyboard-shortcuts) · [Build from Source](#️-build-from-source) · [Architecture](#-architecture)
 
-[Features](#-features) · [Installation](#-installation) · [Usage & Updates](#-usage--updates) · [Browser Extension](#-browser-extension-setup) · [Shortcuts](#️-keyboard-shortcuts) · [Build from Source](#️-build-from-source) · [Architecture](#-architecture)
+<br>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/preview-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/preview-light.png">
+  <img alt="Smart Download Manager" src="assets/preview-light.png" width="860">
+</picture>
 
 </div>
-
----
-
-## ✨ Features
-
-<table>
-  <tr>
-    <td width="50%">
-      <h3>⚡ 32-Stream Parallel Engine</h3>
-      <p>Saturates high-bandwidth links with up to 32 concurrent HTTP/1.1 range connections and 512 KiB positional write buffers.</p>
-    </td>
-    <td width="50%">
-      <h3>🔄 Dynamic Work Stealing</h3>
-      <p>Idle workers automatically split the largest remaining segment in half, eliminating slow straggler connections at the tail of a download.</p>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%">
-      <h3>💾 Crash-Safe Resume</h3>
-      <p>Persists byte-exact segment progress and ETag/Last-Modified validators so interrupted transfers resume cleanly without corruption.</p>
-    </td>
-    <td width="50%">
-      <h3>🧩 Native Browser Integration</h3>
-      <p>Intercepts downloads from Chrome, Chromium, Brave, Edge, Vivaldi, and Opera via native messaging, forwarding cookies, referers, and filenames.</p>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%">
-      <h3>🎨 Adaptive Desktop UI</h3>
-      <p>Libadwaita-inspired Slint interface with automatic system light/dark theme switching, live sparkline graph, and queue controls.</p>
-    </td>
-    <td width="50%">
-      <h3>🚀 Background & Self-Updating</h3>
-      <p>Continues transfers silently when the window is closed and supports one-click in-app or CLI atomic self-updates (<code>sdm -U</code>).</p>
-    </td>
-  </tr>
-</table>
 
 ---
 
@@ -160,9 +133,3 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for a deep dive into the segment-stealing
 ## 📄 License
 
 Copyright © 2026 Rohit Yadav. Released under the [GNU General Public License v3.0](LICENSE).
-
-<div align="center">
-
-![Footer](assets/footer.svg)
-
-</div>
