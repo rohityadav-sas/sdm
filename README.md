@@ -6,25 +6,6 @@
 
 **A blazing-fast, lightweight multi-connection download manager with seamless browser integration.**
 
-<p>
-  <img alt="Written in Rust" src="https://img.shields.io/badge/Written_in-Rust-1A5FB4?style=for-the-badge&logo=rust&logoColor=white">
-  <img alt="Latest release" src="https://img.shields.io/github/v/release/rohityadav-sas/sdm?style=for-the-badge&color=0284C7&logo=github&logoColor=white">
-  <img alt="Platforms" src="https://img.shields.io/badge/Platform-Linux_%7C_Windows-0F315C?style=for-the-badge">
-  <img alt="GPL-3.0 licensed" src="https://img.shields.io/badge/license-GPL--3.0-1F9D55?style=for-the-badge">
-</p>
-
-<br>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/preview-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="assets/preview-light.png">
-  <img alt="Smart Download Manager" src="assets/preview-light.png" width="860">
-</picture>
-
-</div>
-
----
-
 ## 📦 Installation
 
 ### Quick Install (Linux)
@@ -43,6 +24,18 @@ irm https://raw.githubusercontent.com/rohityadav-sas/sdm/main/scripts/install.ps
 | :--- | :--- |
 | **Linux** | `~/.local/bin/sdm` |
 | **Windows** | `%LOCALAPPDATA%\Programs\sdm\sdm.exe` |
+
+---
+
+<br>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/preview-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/preview-light.png">
+  <img alt="Smart Download Manager" src="assets/preview-light.png" width="860">
+</picture>
+
+</div>
 
 ---
 
