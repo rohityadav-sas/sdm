@@ -155,13 +155,34 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: CHANGELOG.md
+          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@v8
         with: { path: dist, pattern: 'sdm-*', merge-multiple: true }
       - run: cd dist && sha256sum sdm-* > SHA256SUMS
-      - run: gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --generate-notes
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          notes=""
+          if [ -f CHANGELOG.md ]; then
+            awk -v tag="$TAG" '
+              $0 ~ "^##[[:space:]]+" tag "([[:space:]]|$)" { found=1; next }
+              found && /^##[[:space:]]+/ { exit }
+              found { print }
+            ' CHANGELOG.md > release_notes.md
+            if [ -s release_notes.md ] && grep -q '[^[:space:]]' release_notes.md; then
+              notes="release_notes.md"
+            fi
+          fi
+          if [ -n "$notes" ]; then
+            gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --notes-file "$notes"
+          else
+            gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --generate-notes
+          fi
 
   # Packages the prebuilt Linux binary instead of recompiling the workspace inside Fedora.
   rpm:

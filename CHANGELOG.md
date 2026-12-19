@@ -1,0 +1,18 @@
+# Changelog
+
+## v2.0.11
+
+- Capture embedded video streams and subtitles from any website automatically.
+- Select multiple audio tracks, video qualities, and subtitles with checkboxes.
+- Show accurate video sizes up front without fluctuating totals during HLS downloads.
+- Keep full multi-connection speed on resumed HLS downloads and near completion.
+- Display specific post-download progress labels while merging or converting streams.
+- Optimize HTTP connection pooling and buffering for full ISP speed utilization.
+- Silence harmless browser extension tab errors on closed or prerendered tabs.
+
+## v2.0.10
+
+- Capture embedded HLS/DASH streams and subtitle tracks across websites.
+- Add multi-audio and subtitle checkbox selection in Video Download Options.
+- Stabilize HLS size probing, resume recovery, and tail download speeds.
+- Fix an HLS resume bug that could drop downloads to a single connection.
