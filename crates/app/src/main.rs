@@ -125,6 +125,14 @@ fn prefer_x11(selector: slint::BackendSelector) -> slint::BackendSelector {
     if std::env::var_os("DISPLAY").is_none() || std::env::var("SDM_NATIVE_WAYLAND").is_ok_and(|v| v != "0") {
         return selector;
     }
+    // Under XWayland (e.g., GNOME Mutter), Mesa's DRI3 glXSwapBuffers with
+    // swap interval 1 synchronously blocks the single-threaded Slint event loop
+    // in xcb_wait_for_special_event whenever an occluded or minimized window
+    // (such as MainWindow behind Chrome during an active download) repaints,
+    // freezing VideoDialogWindow at 0-1 FPS or a black frame. Slint's
+    // TimerBasedFrameThrottle already paces X11 redraws to the monitor refresh
+    // rate and the Wayland compositor composites XWayland buffers at vblank.
+    sdm_app::sys::disable_x11_blocking_vblank();
     // Chosen on the event loop, not by editing the environment, so programs SDM
     // opens still see the Wayland session.
     let mut event_loop = EventLoop::with_user_event();

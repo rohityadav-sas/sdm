@@ -3130,11 +3130,27 @@ fn innertube_hls_to_extract_json(
         }
     }
 
+    let mut audio_fid_counts: HashMap<String, usize> = HashMap::new();
+    for a in &parsed_hls.audios {
+        let Some(url) = a.url.as_deref() else { continue };
+        let base = youtube_hls_itag(url).or_else(|| a.format_id.clone()).unwrap_or_else(|| "hls-a".into());
+        *audio_fid_counts.entry(base).or_insert(0) += 1;
+    }
+    let mut audio_fid_seen: HashMap<String, usize> = HashMap::new();
+
     let mut formats = Vec::new();
     for a in parsed_hls.audios {
         let Some(url) = a.url.as_deref() else { continue };
         let itag = youtube_hls_itag(url);
-        let fid = itag.clone().or(a.format_id).unwrap_or_else(|| "hls-a".into());
+        let base_fid = itag.clone().or(a.format_id).unwrap_or_else(|| "hls-a".into());
+        let fid = if audio_fid_counts.get(&base_fid).copied().unwrap_or(0) > 1 {
+            let n = audio_fid_seen.entry(base_fid.clone()).or_insert(0);
+            let out = format!("{base_fid}-{n}");
+            *n += 1;
+            out
+        } else {
+            base_fid
+        };
         let is_low = itag.as_deref() == Some("233");
         let abr = if is_low { 48.0 } else { 128.0 };
         let est_sz = if is_low {
@@ -3163,9 +3179,25 @@ fn innertube_hls_to_extract_json(
         }));
     }
 
+    let mut video_fid_counts: HashMap<String, usize> = HashMap::new();
+    for v in &parsed_hls.variants {
+        let Some(url) = v.url.as_deref() else { continue };
+        let base = youtube_hls_itag(url).or_else(|| v.format_id.clone()).unwrap_or_else(|| "hls-v".into());
+        *video_fid_counts.entry(base).or_insert(0) += 1;
+    }
+    let mut video_fid_seen: HashMap<String, usize> = HashMap::new();
+
     for v in parsed_hls.variants {
         let Some(url) = v.url.as_deref() else { continue };
-        let fid = youtube_hls_itag(url).or(v.format_id).unwrap_or_else(|| "hls-v".into());
+        let base_fid = youtube_hls_itag(url).or(v.format_id).unwrap_or_else(|| "hls-v".into());
+        let fid = if video_fid_counts.get(&base_fid).copied().unwrap_or(0) > 1 {
+            let n = video_fid_seen.entry(base_fid.clone()).or_insert(0);
+            let out = format!("{base_fid}-{n}");
+            *n += 1;
+            out
+        } else {
+            base_fid
+        };
         let fam = codec_family_tag(v.vcodec.as_deref());
         let hfr = v.fps.unwrap_or(0.0) >= 48.0;
         let est_sz = v
@@ -3571,7 +3603,7 @@ fn parse_hls_master(base_url: &str, text: &str) -> Option<ParsedHlsMaster> {
                 fps,
                 tbr: bw_kbps,
                 abr: None,
-                format_note: height.map(|h| format!("{h}p")),
+                format_note: None,
                 http_headers: None,
                 language: None,
                 language_preference: None,
@@ -6967,6 +6999,42 @@ fn is_url_past_expiry(url: &str) -> bool {
     now.as_secs() >= exp.saturating_sub(5)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn unique_track_path_and_key(
+    dest: &Path,
+    prefix: &str,
+    fid: &str,
+    f_ext: &str,
+    idx: usize,
+    base_key: Option<String>,
+    used_paths: &mut HashSet<PathBuf>,
+    used_keys: &mut HashSet<String>,
+) -> (PathBuf, Option<String>) {
+    let mut path = with_suffix(dest, &format!(".sdm-{prefix}.{fid}.{f_ext}"));
+    if !used_paths.insert(path.clone()) {
+        path = with_suffix(dest, &format!(".sdm-{prefix}.{fid}-{idx}.{f_ext}"));
+        let mut n = idx + 1;
+        while !used_paths.insert(path.clone()) {
+            path = with_suffix(dest, &format!(".sdm-{prefix}.{fid}-{n}.{f_ext}"));
+            n += 1;
+        }
+    }
+    let key = base_key.map(|k| {
+        if used_keys.insert(k.clone()) {
+            k
+        } else {
+            let mut candidate = format!("{k}:{idx}");
+            let mut n = idx + 1;
+            while !used_keys.insert(candidate.clone()) {
+                candidate = format!("{k}:{n}");
+                n += 1;
+            }
+            candidate
+        }
+    });
+    (path, key)
+}
+
 /// Wait out the site's post-extraction cooldown (YouTube TV client rejects googlevideo requests
 /// in the first ~4-5s after extraction with 403) before retrying the same extracted URLs.
 fn cooldown_delay(urls: &[&str], extracted_at: Option<std::time::Instant>) -> Option<Duration> {
@@ -7243,8 +7311,8 @@ async fn download_with_tools(
         };
         let mut known_track_sizes: HashMap<String, (u64, bool)> = HashMap::new();
         let mut hls_bg_probes: Vec<(String, String, engine::HeaderMap)> = Vec::new();
-        for t in &tracks {
-            let key = t.format_id.clone().unwrap_or_default();
+        for (idx, t) in tracks.iter().enumerate() {
+            let key = format!("{idx}:{}", t.format_id.as_deref().unwrap_or_default());
             let (sz_opt, _) = fmt_effective_size(t);
             if let Some((sz, ap)) = sz_opt {
                 known_track_sizes.insert(key.clone(), (sz, ap));
@@ -7298,13 +7366,23 @@ async fn download_with_tools(
             let a_conns = v_conns.min(4);
             let budget = TrackBudget::new(v_conns, tracks.len());
 
+            let mut used_paths: HashSet<PathBuf> = HashSet::with_capacity(tracks.len());
+            let mut used_keys: HashSet<String> = HashSet::with_capacity(tracks.len());
             for (idx, fmt) in tracks.iter().enumerate() {
                 let is_video = idx == 0;
                 let fid = engine::sanitize(fmt.format_id.as_deref().unwrap_or(if is_video { "v" } else { "a" }));
                 let f_ext = fmt.ext.as_deref().unwrap_or(if is_video { "mp4" } else { "m4a" });
                 let prefix = if is_video { "v" } else { "a" };
-                let t_path = with_suffix(&dest, &format!(".sdm-{prefix}.{fid}.{f_ext}"));
-                let t_key = make_key(fmt, prefix);
+                let (t_path, t_key) = unique_track_path_and_key(
+                    &dest,
+                    prefix,
+                    &fid,
+                    f_ext,
+                    idx,
+                    make_key(fmt, prefix),
+                    &mut used_paths,
+                    &mut used_keys,
+                );
                 if tracks.len() == 2 {
                     adopt_legacy_track(&t_path, &with_suffix(&dest, &format!(".sdm-{prefix}.{f_ext}")), t_key.as_deref(), fmt.filesize);
                 }
@@ -9808,6 +9886,50 @@ exit 1
         assert!(details[1].starts_with("2560×1280"));
         assert!(details[2].starts_with("1920×960"));
         assert!(details[3].starts_with("720×1280"));
+
+        // HLS master playlists (including VisionOS YouTube fast-path) must leave
+        // `format_note` unset on video variants so `quality_tier` computes standard
+        // 16:9-normalized tiers (2160p/1440p/1080p/720p) instead of raw height (1920p/1280p/960p/640p).
+        let m3u8 = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,URI=\"https://example.com/itag/234/a.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=18000000,RESOLUTION=3840x1920,FRAME-RATE=60.000,CODECS=\"vp09.00.51.08\",AUDIO=\"a\"
+https://example.com/itag/628/v.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=9000000,RESOLUTION=2560x1280,FRAME-RATE=60.000,CODECS=\"vp09.00.50.08\",AUDIO=\"a\"
+https://example.com/itag/623/v.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x960,FRAME-RATE=60.000,CODECS=\"avc1.64002a\",AUDIO=\"a\"
+https://example.com/itag/312/v.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x640,FRAME-RATE=60.000,CODECS=\"avc1.4d4020\",AUDIO=\"a\"
+https://example.com/itag/311/v.m3u8
+";
+        let parsed = parse_hls_master("https://example.com/master.m3u8", m3u8).unwrap();
+        let mut fmts = parsed.variants;
+        fmts.extend(parsed.audios);
+        let synth = Extract {
+            id: Some("uw".into()),
+            title: Some("Ultrawide HLS".into()),
+            ext: Some("mp4".into()),
+            filesize: None,
+            filesize_approx: None,
+            url: None,
+            protocol: Some("m3u8_native".into()),
+            http_headers: None,
+            requested_formats: None,
+            uploader: None,
+            channel: None,
+            duration: Some(600.0),
+            duration_string: None,
+            thumbnail: None,
+            extractor_key: Some("YouTube".into()),
+            is_live: None,
+            was_live: None,
+            subtitles: None,
+            chapters: None,
+            formats: Some(fmts),
+        };
+        let hls_q = build_qualities("https://www.youtube.com/watch?v=uw", &synth, b"{}");
+        let hls_labels: Vec<&str> = hls_q.iter().map(|q| q.label.as_str()).collect();
+        assert_eq!(hls_labels, vec!["2160p · VP9", "1440p · VP9", "1080p · H.264", "720p · H.264", "Audio only · AAC"]);
     }
 
     #[cfg(unix)]
@@ -11069,5 +11191,61 @@ https://manifest.googlevideo.com/api/manifest/hls_playlist/id/abc/itag/270/playl
         println!("N--EfYqRz7g downloaded cleanly in {:.2}s -> {} ({:.2} MiB)", dl_dt, path.display(), sz as f64 / 1_048_576.0);
         assert!(sz > 10 * 1024 * 1024, "must download full > 10 MiB video without 403 cap (got {sz})");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_audio_hls_tracks_get_unique_format_ids_and_temp_paths() {
+        let data = serde_json::json!({
+            "videoDetails": { "title": "Multi Audio Video", "lengthSeconds": "600" },
+            "streamingData": { "adaptiveFormats": [] }
+        });
+        let m3u8 = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"234\",NAME=\"Hindi original\",LANGUAGE=\"hi\",DEFAULT=YES,URI=\"https://example.com/itag/234/lang/hi/a.m3u8\"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"234\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=NO,URI=\"https://example.com/itag/234/lang/en/a.m3u8\"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"234\",NAME=\"Tamil\",LANGUAGE=\"ta\",DEFAULT=NO,URI=\"https://example.com/itag/234/lang/ta/a.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x960,FRAME-RATE=60.000,CODECS=\"vp09.00.50.08\",AUDIO=\"234\"
+https://example.com/itag/617/v.m3u8
+";
+        let (mut ext, raw) = innertube_hls_to_extract_json("vid12345678", "UA", &data, "https://example.com/master.m3u8", m3u8).unwrap();
+        let info = parse_inspection("https://www.youtube.com/watch?v=vid12345678", &raw).unwrap();
+        let a_ids: Vec<&str> = info.audio_tracks.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(a_ids.len(), 3);
+        let uniq: HashSet<&str> = a_ids.iter().copied().collect();
+        assert_eq!(uniq.len(), 3, "every audio language must get a unique format_id: {a_ids:?}");
+        assert!(a_ids.iter().all(|id| id.starts_with("234-")), "expected 234-N IDs, got {a_ids:?}");
+
+        let (pre, expr, _) = apply_selected_audio(&info.qualities[0], &info.audio_tracks);
+        let pre = pre.unwrap();
+        assert_eq!(pre.tracks.len(), 4);
+        assert!(select_innertube_format_expr(&mut ext, &expr));
+        let resolved = ext.requested_formats.unwrap();
+        assert_eq!(resolved.len(), 4);
+        let audio_urls: HashSet<&str> = resolved[1..].iter().filter_map(|f| f.url.as_deref()).collect();
+        assert_eq!(audio_urls.len(), 3, "format_expr {expr} must resolve all 3 distinct audio playlists");
+
+        // Even if duplicate format_ids arrive from an external extractor or legacy saved item,
+        // `unique_track_path_and_key` must never hand two concurrent tracks the same temp file.
+        let dest = PathBuf::from("/tmp/Multi Audio Video.mkv");
+        let mut used_paths = HashSet::new();
+        let mut used_keys = HashSet::new();
+        let mut got_paths = Vec::new();
+        let mut got_keys = Vec::new();
+        for idx in 1..=3 {
+            let (p, k) = unique_track_path_and_key(
+                &dest,
+                "a",
+                "234",
+                "m4a",
+                idx,
+                Some("ytdlp:vid12345678:234:a".into()),
+                &mut used_paths,
+                &mut used_keys,
+            );
+            got_paths.push(p);
+            got_keys.push(k.unwrap());
+        }
+        assert_eq!(got_paths.iter().collect::<HashSet<_>>().len(), 3);
+        assert_eq!(got_keys.iter().collect::<HashSet<_>>().len(), 3);
     }
 }

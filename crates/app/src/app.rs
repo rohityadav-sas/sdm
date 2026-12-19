@@ -1889,16 +1889,16 @@ impl Ctl {
                 self.toast("That download is already in your list");
                 return;
             }
-            if self.items[i].video_format.as_deref() != Some(q.format_expr.as_str()) {
+            if self.items[i].video_format.as_deref() != Some(format_expr.as_str()) {
                 if let Some(old_path) = self.items[i].path.take() {
                     ytdlp::cleanup(&old_path);
                 }
                 self.items[i].done = 0;
                 self.items[i].total = 0;
             }
-            self.items[i].video_format = Some(q.format_expr.clone());
+            self.items[i].video_format = Some(format_expr);
             self.items[i].video_prefs = Some(prefs);
-            self.items[i].video_pre_extract = q.pre_extract.clone();
+            self.items[i].video_pre_extract = pre_extract;
             self.items[i].video_thumb = thumb;
             if !state.headers.is_empty() {
                 self.items[i].headers = state.headers;

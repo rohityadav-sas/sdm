@@ -2,10 +2,43 @@
 //! and desktop notifications.
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(target_os = "linux")]
+static INJECTED_VBLANK_MODE: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "linux")]
+static INJECTED_NVIDIA_VBLANK: AtomicBool = AtomicBool::new(false);
+
+/// Disable blocking GLX swap-interval waits for SDM's own Linux X11/XWayland
+/// process without overriding user-supplied values. Must be called once on the
+/// main thread before any worker threads or OpenGL contexts are created.
+#[cfg(target_os = "linux")]
+pub fn disable_x11_blocking_vblank() {
+    if std::env::var_os("vblank_mode").is_none() {
+        // SAFETY: invoked during single-threaded startup before threads/GL init.
+        unsafe { std::env::set_var("vblank_mode", "0") };
+        INJECTED_VBLANK_MODE.store(true, Ordering::Relaxed);
+    }
+    if std::env::var_os("__GL_SYNC_TO_VBLANK").is_none() {
+        // SAFETY: invoked during single-threaded startup before threads/GL init.
+        unsafe { std::env::set_var("__GL_SYNC_TO_VBLANK", "0") };
+        INJECTED_NVIDIA_VBLANK.store(true, Ordering::Relaxed);
+    }
+}
 
 /// Start a helper program without waiting for it, but reap it once it exits
 /// (otherwise every call would leave a zombie process behind).
 fn spawn(mut c: Command) {
+    #[cfg(target_os = "linux")]
+    {
+        if INJECTED_VBLANK_MODE.load(Ordering::Relaxed) {
+            c.env_remove("vblank_mode");
+        }
+        if INJECTED_NVIDIA_VBLANK.load(Ordering::Relaxed) {
+            c.env_remove("__GL_SYNC_TO_VBLANK");
+        }
+    }
     c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     if let Ok(mut child) = c.spawn() {
         std::thread::spawn(move || child.wait());

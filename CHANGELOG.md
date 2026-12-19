@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.1.0
+
+- Fix Video Download Options opening as a black screen or hanging on Linux XWayland while a download is running behind the browser.
+- Cut main-window CPU usage during active downloads by removing continuous full-window progress bar repaints.
+- Show standard 2160p/1440p/1080p/720p quality labels for ultrawide and portrait HLS streams.
+- Fix multi-audio YouTube HLS downloads corrupting audio tracks or failing with write/mux errors when multiple languages share an itag.
+
 ## v2.0.12
 
 - List YouTube video qualities in under a second using a fast native extractor with automatic yt-dlp fallback.
