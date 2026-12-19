@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.0.12
+
+- List YouTube video qualities in under a second using a fast native extractor with automatic yt-dlp fallback.
+- Highlight and select the downloaded file when clicking Show in Folder on Linux, Windows, and macOS.
+- Prioritize the default language audio track when choosing YouTube audio streams.
+
 ## v2.0.11
 
 - Capture embedded video streams and subtitles from any website automatically.

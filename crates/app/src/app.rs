@@ -2129,6 +2129,11 @@ impl Ctl {
 
     fn open_folder(&self, id: i32) {
         let Some(it) = self.idx(id).map(|i| &self.items[i]) else { return };
+        if let Some(p) = it.path.as_ref().filter(|p| p.exists()) {
+            self.toast("Opening folder…");
+            sys::reveal_in_folder(p);
+            return;
+        }
         let dir = it.path.as_ref().and_then(|p| p.parent()).unwrap_or(&it.dir);
         if dir.exists() {
             self.toast("Opening folder…");
