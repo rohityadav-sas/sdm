@@ -143,16 +143,133 @@
     notifyBackground({ type: 'sdm-tab-url', url: u });
   }
 
+  function collectPageMediaStreams() {
+    const urls = [];
+    const seen = new Set();
+    const add = (raw) => {
+      if (typeof raw !== 'string') return;
+      let resolved = '';
+      try {
+        resolved = new URL(raw, location.href).href;
+      } catch (_) {
+        return;
+      }
+      if (!isCapturableUrl(resolved) || seen.has(resolved)) return;
+      seen.add(resolved);
+      urls.push(resolved);
+    };
+    for (const el of document.querySelectorAll('video, source')) {
+      if (el.tagName === 'VIDEO') {
+        add(el.currentSrc);
+        add(el.src);
+      } else if (el.closest('video')) {
+        add(el.src || el.getAttribute('src'));
+      }
+    }
+    return urls;
+  }
+
+  let lastFrameSig = '';
+  function collectPageSubtitles() {
+    const out = [];
+    const seen = new Set();
+    try {
+      for (const el of document.querySelectorAll('track[src]')) {
+        const kind = (el.getAttribute('kind') || '').trim().toLowerCase();
+        if (kind && kind !== 'subtitles' && kind !== 'captions') continue;
+        const src = el.src || el.getAttribute('src') || '';
+        if (!isCapturableUrl(src) || seen.has(src)) continue;
+        seen.add(src);
+        const extMatch = src.split(/[?#]/)[0].match(/\.(vtt|srt)$/i);
+        out.push({
+          url: src,
+          lang: (el.srclang || el.getAttribute('srclang') || '').trim(),
+          name: (el.label || el.getAttribute('label') || '').trim(),
+          ext: extMatch ? extMatch[1].toLowerCase() : '',
+        });
+        if (out.length >= 20) break;
+      }
+    } catch (_) { /* ignore */ }
+    return out;
+  }
+
+  function reportFrameMedia(force) {
+    const mediaUrls = collectPageMediaStreams();
+    const subtitles = collectPageSubtitles();
+    const title = typeof document.title === 'string' ? document.title.trim() : '';
+    const sig = title + '\n' + mediaUrls.join('\n') + '\n--\n' + subtitles.map((s) => s.url).join('\n');
+    if (!force && sig === lastFrameSig) return;
+    lastFrameSig = sig;
+    if (!title && mediaUrls.length === 0 && subtitles.length === 0) return;
+    notifyBackground({
+      type: 'sdm-frame-media',
+      title,
+      frameUrl: location.href,
+      mediaUrls,
+      subtitles,
+    });
+  }
+
   reportTopUrl(true);
+  document.addEventListener('__sdm_manifest__', (e) => {
+    try {
+      const data = e && typeof e.detail === 'string' ? JSON.parse(e.detail) : null;
+      if (!data || !isCapturableUrl(data.url)) return;
+      notifyBackground({
+        type: 'sdm-detected-manifest',
+        url: data.url,
+        kind: data.kind || 'hls',
+        isMaster: !!data.isMaster,
+        title: typeof document.title === 'string' ? document.title.trim() : '',
+        frameUrl: location.href,
+      });
+    } catch (_) { /* ignore */ }
+  });
+  document.addEventListener('__sdm_subtitle__', (e) => {
+    try {
+      const data = e && typeof e.detail === 'string' ? JSON.parse(e.detail) : null;
+      if (!data || !isCapturableUrl(data.url)) return;
+      notifyBackground({
+        type: 'sdm-detected-subtitle',
+        url: data.url,
+        ext: data.ext || '',
+        lang: data.lang || '',
+        name: data.name || '',
+        ignore: !!data.ignore,
+        frameUrl: location.href,
+      });
+    } catch (_) { /* ignore */ }
+  });
   if (window === window.top) {
     if (typeof navigation !== 'undefined' && typeof navigation.addEventListener === 'function') {
       navigation.addEventListener('navigatesuccess', () => reportTopUrl(false));
     }
-    window.addEventListener('DOMContentLoaded', () => reportTopUrl(true), true);
-    window.addEventListener('pageshow', () => reportTopUrl(true), true);
+    window.addEventListener('DOMContentLoaded', () => { reportTopUrl(true); reportFrameMedia(false); }, true);
+    window.addEventListener('pageshow', () => { reportTopUrl(true); reportFrameMedia(false); }, true);
     window.addEventListener('popstate', () => reportTopUrl(false), true);
     window.addEventListener('hashchange', () => reportTopUrl(false), true);
     window.addEventListener('yt-navigate-finish', () => reportTopUrl(true), true);
+  } else {
+    window.addEventListener('DOMContentLoaded', () => reportFrameMedia(false), true);
+    window.addEventListener('pageshow', () => reportFrameMedia(false), true);
+  }
+  document.addEventListener('loadedmetadata', (e) => {
+    if (e && e.target && e.target.tagName === 'VIDEO') reportFrameMedia(false);
+  }, true);
+  document.addEventListener('play', (e) => {
+    if (e && e.target && e.target.tagName === 'VIDEO') reportFrameMedia(false);
+  }, true);
+
+  if (api.runtime.onMessage) {
+    api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+      if (!msg || msg.type !== 'sdm-probe-frame') return;
+      sendResponse({
+        title: typeof document.title === 'string' ? document.title.trim() : '',
+        frameUrl: location.href,
+        mediaUrls: collectPageMediaStreams(),
+        subtitles: collectPageSubtitles(),
+      });
+    });
   }
 
   if (inIncognito) return;

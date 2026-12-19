@@ -450,3 +450,396 @@ test('syncExtractors and isSupportedVideoPage detect yt-dlp sites in O(1) and wi
   assert.equal(calls.native.at(-1).msg.open_dialog, true);
   assert.equal(calls.native.at(-1).msg.url, 'https://www.pornhub.com/view_video.php?viewkey=abc');
 });
+
+test('captures embedded HLS/video streams from arbitrary sites via webRequest and frame title hints', async () => {
+  const { V, calls, chrome } = load({
+    cookies: [{ name: 'cf_clearance', value: 'ok123' }],
+    reply: { ok: true },
+  });
+  assert.equal(V.isStreamManifestUrl('https://cdn.justfingram.com/hls/123/master.m3u8?x=1'), true);
+  assert.equal(V.isStreamManifestUrl('https://cdn.example.com/movie.mp4'), false);
+  assert.equal(V.isVideoStreamUrl('https://segments.justfingram.com/hls/123/seg_0000.ts'), false);
+  assert.equal(V.isVideoStreamUrl('https://rr1---sn.googlevideo.com/videoplayback?mime=video/mp4'), false);
+  assert.equal(V.cleanTitleHint('Redirecting...'), '');
+  assert.equal(V.cleanTitleHint('  Bigg Boss 20  17th December 2026  '), 'Bigg Boss 20 17th December 2026');
+
+  const best = V.pickBestMedia([
+    V.classifyMediaCandidate({ url: 'https://cdn.example.com/teaser.mp4', contentLength: 200000, ts: 1 }),
+    V.classifyMediaCandidate({ url: 'https://cdn.justfingram.com/hls/123/master.m3u8', frameId: 5, referer: 'https://justfingram.com/', ts: 2 }),
+    V.classifyMediaCandidate({ url: 'https://cdn.justfingram.com/hls/123/level0.m3u8', frameId: 5, referer: 'https://justfingram.com/', ts: 3 }),
+  ]);
+  assert.equal(best.url, 'https://cdn.justfingram.com/hls/123/master.m3u8');
+
+  const actionState = { popups: [], titles: [], clicked: [] };
+  const listeners = { message: [], beforeReq: [], sendHdrs: [], recvHdrs: [], updated: [] };
+  chrome.runtime.onMessage = { addListener: (fn) => listeners.message.push(fn) };
+  chrome.runtime.onInstalled = { addListener: () => {} };
+  chrome.runtime.onStartup = { addListener: () => {} };
+  chrome.downloads.onCreated = { addListener: () => {} };
+  chrome.downloads.onDeterminingFilename = { addListener: () => {} };
+  chrome.tabs = {
+    onRemoved: { addListener: () => {} },
+    onUpdated: { addListener: (fn) => listeners.updated.push(fn) },
+    onActivated: { addListener: () => {} },
+  };
+  chrome.action = {
+    setPopup: (o) => actionState.popups.push(o),
+    setTitle: (o) => actionState.titles.push(o),
+    onClicked: { addListener: (fn) => actionState.clicked.push(fn) },
+  };
+  chrome.webRequest = {
+    onBeforeRequest: { addListener: (fn, filter) => listeners.beforeReq.push({ fn, types: filter.types }) },
+    onBeforeSendHeaders: { addListener: (fn) => listeners.sendHdrs.push(fn) },
+    onHeadersReceived: { addListener: (fn) => listeners.recvHdrs.push(fn) },
+  };
+
+  delete require.cache[require.resolve('../background.js')];
+  require('../background.js');
+  await new Promise((r) => setTimeout(r, 20));
+
+  const mainBefore = listeners.beforeReq.find((l) => l.types.includes('main_frame')).fn;
+  const subBefore = listeners.beforeReq.find((l) => l.types.includes('xmlhttprequest')).fn;
+
+  // 1. User opens cloaked host mediagraming.com -> initially popup.html.
+  mainBefore({ tabId: 42, url: 'https://mediagraming.com/article/' });
+  assert.deepEqual(actionState.popups.at(-1), { tabId: 42, popup: 'popup.html' });
+
+  // 2. Iframe frameId=7 reports its real title, then loads master.m3u8 with Referer.
+  listeners.message[0](
+    { type: 'sdm-frame-media', title: 'Bigg Boss 20 17th December 2026', frameUrl: 'https://justfingram.com/play.php?id=abc', mediaUrls: [] },
+    { tab: { id: 42 }, frameId: 7 },
+    () => {},
+  );
+  subBefore({
+    requestId: 'r-1',
+    tabId: 42,
+    frameId: 7,
+    url: 'https://cdn.justfingram.com/hls/1902889f/master.m3u8',
+    initiator: 'https://justfingram.com',
+  });
+  assert.deepEqual(actionState.popups.at(-1), { tabId: 42, popup: '' });
+  assert.deepEqual(actionState.titles.at(-1), { tabId: 42, title: 'Open in SDM' });
+
+  listeners.sendHdrs[0]({
+    requestId: 'r-1',
+    tabId: 42,
+    frameId: 7,
+    url: 'https://cdn.justfingram.com/hls/1902889f/master.m3u8',
+    requestHeaders: [{ name: 'Referer', value: 'https://justfingram.com/' }],
+  });
+  listeners.recvHdrs[0]({
+    requestId: 'r-1',
+    tabId: 42,
+    frameId: 7,
+    statusCode: 200,
+    url: 'https://cdn.justfingram.com/hls/1902889f/master.m3u8',
+    responseHeaders: [{ name: 'Content-Type', value: 'application/vnd.apple.mpegurl' }],
+  });
+
+  // 3. Clicking the extension captures master.m3u8 with frame Referer and episode title.
+  actionState.clicked[0]({ id: 42, url: 'https://mediagraming.com/article/', title: 'PE Article', incognito: false });
+  await new Promise((r) => setTimeout(r, 30));
+  const msg = calls.native.at(-1).msg;
+  assert.equal(msg.url, 'https://cdn.justfingram.com/hls/1902889f/master.m3u8');
+  assert.equal(msg.open_dialog, true);
+  assert.equal(msg.media, true);
+  assert.equal(msg.filename, 'Bigg Boss 20 17th December 2026');
+  assert.equal(msg.headers.Referer, 'https://justfingram.com/');
+  assert.equal(msg.headers.Cookie, 'cf_clearance=ok123');
+
+  // 4. Extensionless video response detected purely via Content-Type: video/mp4 also captures cleanly.
+  mainBefore({ tabId: 42, url: 'https://example.com/blog-post' });
+  assert.deepEqual(actionState.popups.at(-1), { tabId: 42, popup: 'popup.html' });
+  subBefore({ requestId: 'r-2', tabId: 42, frameId: 0, url: 'https://cdn.example.com/stream?id=99' });
+  listeners.sendHdrs[0]({
+    requestId: 'r-2',
+    tabId: 42,
+    frameId: 0,
+    url: 'https://cdn.example.com/stream?id=99',
+    requestHeaders: [{ name: 'Referer', value: 'https://example.com/blog-post' }, { name: 'Origin', value: 'https://example.com' }],
+  });
+  listeners.recvHdrs[0]({
+    requestId: 'r-2',
+    tabId: 42,
+    frameId: 0,
+    statusCode: 200,
+    url: 'https://cdn.example.com/stream?id=99',
+    responseHeaders: [{ name: 'Content-Type', value: 'video/mp4' }, { name: 'Content-Length', value: '50000000' }],
+  });
+  assert.deepEqual(actionState.popups.at(-1), { tabId: 42, popup: '' });
+  actionState.clicked[0]({ id: 42, url: 'https://example.com/blog-post', title: 'My Video Title', incognito: false });
+  await new Promise((r) => setTimeout(r, 30));
+  const msg2 = calls.native.at(-1).msg;
+  assert.equal(msg2.url, 'https://cdn.example.com/stream?id=99');
+  assert.equal(msg2.media, true);
+  assert.equal(msg2.filename, 'My Video Title');
+  assert.equal(msg2.headers.Referer, 'https://example.com/blog-post');
+  assert.equal(msg2.headers.Origin, 'https://example.com');
+
+  // 5. Disguised .html / text/html HLS master manifest reported via hook.js preserves Referer & stays sticky.
+  mainBefore({ tabId: 42, url: 'https://embed.example.net/watch/tt999' });
+  assert.deepEqual(actionState.popups.at(-1), { tabId: 42, popup: 'popup.html' });
+  subBefore({ requestId: 'r-m', tabId: 42, frameId: 0, url: 'https://cdn.example.net/range/abc123.html' });
+  listeners.sendHdrs[0]({
+    requestId: 'r-m',
+    tabId: 42,
+    frameId: 0,
+    url: 'https://cdn.example.net/range/abc123.html',
+    requestHeaders: [{ name: 'Referer', value: 'https://embed.example.net/' }, { name: 'Origin', value: 'https://embed.example.net' }],
+  });
+  listeners.recvHdrs[0]({
+    requestId: 'r-m',
+    tabId: 42,
+    frameId: 0,
+    statusCode: 200,
+    url: 'https://cdn.example.net/range/abc123.html',
+    responseHeaders: [{ name: 'Content-Type', value: 'text/html; charset=utf-8' }],
+  });
+  assert.deepEqual(actionState.popups.at(-1), { tabId: 42, popup: 'popup.html' });
+
+  listeners.message[0](
+    { type: 'sdm-detected-manifest', url: 'https://cdn.example.net/range/abc123.html', kind: 'hls', isMaster: true },
+    { tab: { id: 42 }, frameId: 0 },
+    () => {},
+  );
+  assert.deepEqual(actionState.popups.at(-1), { tabId: 42, popup: '' });
+  assert.deepEqual(actionState.titles.at(-1), { tabId: 42, title: 'Open in SDM' });
+
+  // External subtitles discovered via DOM <track>, webRequest Content-Type, or hook.js attach cleanly,
+  // while sprite/thumbnail VTTs (#xywh= or thumbnails.vtt) are ignored or evicted.
+  listeners.recvHdrs[0]({
+    requestId: 'r-sub-sprite',
+    tabId: 42,
+    frameId: 0,
+    statusCode: 200,
+    url: 'https://cdn.example.net/vtt/sprites_01.vtt',
+    responseHeaders: [{ name: 'Content-Type', value: 'text/vtt' }],
+  });
+  listeners.recvHdrs[0]({
+    requestId: 'r-sub-thumb',
+    tabId: 42,
+    frameId: 0,
+    statusCode: 200,
+    url: 'https://cdn.example.net/vtt/thumbnails.vtt',
+    responseHeaders: [{ name: 'Content-Type', value: 'text/vtt' }],
+  });
+  listeners.message[0](
+    { type: 'sdm-detected-subtitle', url: 'https://cdn.example.net/vtt/sprites_01.vtt', ignore: true },
+    { tab: { id: 42 }, frameId: 0 },
+    () => {},
+  );
+  listeners.message[0](
+    {
+      type: 'sdm-frame-media',
+      title: 'Sample Movie — Watch',
+      frameUrl: 'https://embed.example.net/watch/tt999',
+      mediaUrls: [],
+      subtitles: [{ url: 'https://cdn.example.net/sub/english.vtt', lang: 'en', name: 'English', ext: 'vtt' }],
+    },
+    { tab: { id: 42 }, frameId: 0 },
+    () => {},
+  );
+  listeners.message[0](
+    { type: 'sdm-detected-subtitle', url: 'https://cdn.example.net/sub/spanish_es.txt', ext: 'srt' },
+    { tab: { id: 42 }, frameId: 0 },
+    () => {},
+  );
+
+  // Child playlist and subsequent text/html header callbacks must not replace or evict the verified master.
+  listeners.message[0](
+    { type: 'sdm-detected-manifest', url: 'https://cdn.example.net/range/v720.js', kind: 'hls', isMaster: false },
+    { tab: { id: 42 }, frameId: 0 },
+    () => {},
+  );
+  listeners.recvHdrs[0]({
+    requestId: 'r-m2',
+    tabId: 42,
+    frameId: 0,
+    statusCode: 200,
+    url: 'https://cdn.example.net/range/abc123.html',
+    responseHeaders: [{ name: 'Content-Type', value: 'text/html' }],
+  });
+
+  actionState.clicked[0]({ id: 42, url: 'https://embed.example.net/watch/tt999', title: 'Sample Movie — Watch', incognito: false });
+  await new Promise((r) => setTimeout(r, 30));
+  const msg3 = calls.native.at(-1).msg;
+  assert.equal(msg3.url, 'https://cdn.example.net/range/abc123.html');
+  assert.equal(msg3.media, true);
+  assert.equal(msg3.filename, 'Sample Movie — Watch');
+  assert.equal(msg3.headers.Referer, 'https://embed.example.net/');
+  assert.equal(msg3.headers.Origin, 'https://embed.example.net');
+  assert.deepEqual(msg3.subtitles, [
+    { url: 'https://cdn.example.net/sub/english.vtt', lang: 'en', name: 'English', ext: 'vtt' },
+    { url: 'https://cdn.example.net/sub/spanish_es.txt', lang: 'es', name: 'ES', ext: 'srt' },
+  ]);
+
+  assert.equal(SdmCommon.classifySubtitleCandidate({ url: 'https://cdn.example.com/thumbs/thumbnails.vtt' }), null);
+  assert.deepEqual(
+    (() => {
+      const s = SdmCommon.classifySubtitleCandidate({ url: 'https://cdn.example.com/sub/cc_english.vtt', contentType: 'text/vtt; charset=utf-8' });
+      return s && { lang: s.lang, ext: s.ext };
+    })(),
+    { lang: 'en', ext: 'vtt' },
+  );
+});
+
+test('hook.js observes disguised HLS and DASH responses via XHR and fetch without duplicates', async () => {
+  const prevWindow = global.window;
+  const prevDocument = global.document;
+  const prevCustomEvent = global.CustomEvent;
+  const events = [];
+
+  class MockXHR {
+    constructor() {
+      this._listeners = [];
+      this.status = 200;
+      this.responseType = '';
+      this.responseURL = '';
+      this.responseText = '';
+      this.response = null;
+    }
+    addEventListener(type, fn) {
+      if (type === 'load') this._listeners.push(fn);
+    }
+    send() {
+      for (const fn of this._listeners) fn.call(this);
+    }
+  }
+
+  let nextFetchRes = null;
+  const mockWindow = {
+    XMLHttpRequest: MockXHR,
+    fetch: async () => nextFetchRes,
+  };
+  global.window = mockWindow;
+  global.CustomEvent = class CustomEvent {
+    constructor(type, init) {
+      this.type = type;
+      this.detail = init && init.detail;
+    }
+  };
+  global.document = {
+    dispatchEvent(ev) {
+      events.push({ type: ev.type, detail: JSON.parse(ev.detail) });
+    },
+  };
+
+  try {
+    delete require.cache[require.resolve('../hook.js')];
+    require('../hook.js');
+
+    // 1. Disguised .html HLS master over XHR text + duplicate suppression.
+    for (let i = 0; i < 2; i++) {
+      const xhr = new MockXHR();
+      xhr.responseURL = 'https://cdn.example.net/range/master.html';
+      xhr.responseText = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2500000\nv0.js\n';
+      xhr.send();
+    }
+    assert.equal(events.length, 1);
+    assert.deepEqual(events[0], {
+      type: '__sdm_manifest__',
+      detail: { url: 'https://cdn.example.net/range/master.html', kind: 'hls', isMaster: true },
+    });
+
+    // 2. XHR arraybuffer variant playlist.
+    const xhrBuf = new MockXHR();
+    xhrBuf.responseType = 'arraybuffer';
+    xhrBuf.responseURL = 'https://cdn.example.net/range/v0.js';
+    xhrBuf.response = new TextEncoder().encode('#EXTM3U\n#EXTINF:6.0,\nseg0.css\n').buffer;
+    xhrBuf.send();
+    assert.equal(events.length, 2);
+    assert.deepEqual(events[1].detail, {
+      url: 'https://cdn.example.net/range/v0.js',
+      kind: 'hls',
+      isMaster: false,
+    });
+
+    // 3. Regular HTML over XHR is ignored.
+    const xhrHtml = new MockXHR();
+    xhrHtml.responseURL = 'https://example.com/page.html';
+    xhrHtml.responseText = '<!doctype html><html><body>Hello</body></html>';
+    xhrHtml.send();
+    assert.equal(events.length, 2);
+
+    // 4. Disguised .png DASH MPD over fetch stream.
+    let dashCanceled = false;
+    const mpdChunk = new TextEncoder().encode('<?xml version="1.0"?><MPD type="static"><Period/></MPD>');
+    const makeRes = (url, chunk, onCancel) => ({
+      ok: true,
+      url,
+      headers: { get: () => String(chunk.byteLength) },
+      clone() {
+        let read = false;
+        return {
+          body: {
+            getReader() {
+              return {
+                async read() {
+                  if (read) return { done: true, value: undefined };
+                  read = true;
+                  return { done: false, value: chunk };
+                },
+                async cancel() {
+                  if (onCancel) onCancel();
+                },
+              };
+            },
+          },
+        };
+      },
+    });
+    nextFetchRes = makeRes('https://cdn.example.net/dash/manifest.png', mpdChunk, () => { dashCanceled = true; });
+    await mockWindow.fetch('https://cdn.example.net/dash/manifest.png');
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(dashCanceled, true);
+    assert.equal(events.length, 3);
+    assert.deepEqual(events[2].detail, {
+      url: 'https://cdn.example.net/dash/manifest.png',
+      kind: 'dash',
+      isMaster: true,
+    });
+
+    // 5. HTML over fetch cancels early and emits nothing.
+    let htmlCanceled = false;
+    nextFetchRes = makeRes('https://example.com/api.html', new TextEncoder().encode('<html><body>no</body></html>'), () => { htmlCanceled = true; });
+    await mockWindow.fetch('https://example.com/api.html');
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(htmlCanceled, true);
+    assert.equal(events.length, 3);
+
+    // 6. WEBVTT and SRT subtitle capture (skipping storyboard #xywh= VTT sprites).
+    const xhrVtt = new MockXHR();
+    xhrVtt.responseURL = 'https://cdn.example.net/subs/en.vtt';
+    xhrVtt.responseText = 'WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nHello world\n';
+    xhrVtt.send();
+    assert.equal(events.length, 4);
+    assert.deepEqual(events[3], {
+      type: '__sdm_subtitle__',
+      detail: { url: 'https://cdn.example.net/subs/en.vtt', ext: 'vtt' },
+    });
+
+    const xhrSprite = new MockXHR();
+    xhrSprite.responseURL = 'https://cdn.example.net/subs/seek.vtt';
+    xhrSprite.responseText = 'WEBVTT\n\n00:00:00.000 --> 00:00:05.000\n/sprites/s0.jpg#xywh=0,0,160,90\n';
+    xhrSprite.send();
+    assert.equal(events.length, 5);
+    assert.deepEqual(events[4], {
+      type: '__sdm_subtitle__',
+      detail: { url: 'https://cdn.example.net/subs/seek.vtt', ignore: true },
+    });
+
+    const xhrSrt = new MockXHR();
+    xhrSrt.responseURL = 'https://cdn.example.net/subs/track.txt';
+    xhrSrt.responseText = '1\r\n00:00:01,000 --> 00:00:03,000\r\nLine 1\r\n';
+    xhrSrt.send();
+    assert.equal(events.length, 6);
+    assert.deepEqual(events[5], {
+      type: '__sdm_subtitle__',
+      detail: { url: 'https://cdn.example.net/subs/track.txt', ext: 'srt' },
+    });
+  } finally {
+    global.window = prevWindow;
+    global.document = prevDocument;
+    global.CustomEvent = prevCustomEvent;
+  }
+});

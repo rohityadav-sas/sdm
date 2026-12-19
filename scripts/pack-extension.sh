@@ -8,7 +8,7 @@ ext="$root/extension"
 out="$root/dist"
 mkdir -p "$out"
 stage=$(mktemp -d)
-cp "$ext/common.js" "$ext/content.js" "$ext/background.js" "$ext/popup.html" "$ext/popup.js" "$stage/"
+cp "$ext/common.js" "$ext/content.js" "$ext/hook.js" "$ext/background.js" "$ext/popup.html" "$ext/popup.js" "$stage/"
 cp -r "$ext/icons" "$stage/icons"
 python3 - "$ext/manifest.chromium.json" "$stage/manifest.json" "$ver" << 'PY'
 import json, sys

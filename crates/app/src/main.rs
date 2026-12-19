@@ -136,7 +136,7 @@ fn run_gui(url: Option<String>, background: bool) -> Result<(), Box<dyn std::err
     update::exe()?; // remember the path before any self-update replaces the file
 
     let req = match url.clone() {
-        Some(url) => Request::Add { url, headers: Default::default(), filename: None, intercept: false, verified: false, open_dialog: false },
+        Some(url) => Request::Add { url, headers: Default::default(), filename: None, intercept: false, verified: false, open_dialog: false, media: false, subtitles: Vec::new() },
         None => Request::Show,
     };
     let msg = Message::new(req, Some(Source::Cli));

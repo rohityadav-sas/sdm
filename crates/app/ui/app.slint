@@ -1,12 +1,12 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { DownloadItem, Status, FileKind, UpdateState, ExtState, ResizeDir, VideoQualityOption, VideoSubtitleItem, ToolItem, ToolState } from "types.slint";
+import { DownloadItem, Status, FileKind, UpdateState, ExtState, ResizeDir, VideoQualityOption, VideoAudioItem, VideoSubtitleItem, ToolItem, ToolState } from "types.slint";
 import { IconButton, Button, Entry, Card, SidebarItem, MenuItem, MenuButton, TipState } from "components.slint";
 import { DownloadRow } from "row.slint";
 import { AddDialog, VideoDialog, VideoDialogPanel, ToolsSetupDialog, UninstallDialog, DeleteDialog, UpdatedDialog, Toast } from "overlays.slint";
 import { PreferencesPage, ExtensionPage } from "pages.slint";
 
-export { Theme, DownloadItem, Status, FileKind, UpdateState, ExtState, ResizeDir, VideoQualityOption, VideoSubtitleItem, ToolItem, ToolState }
+export { Theme, DownloadItem, Status, FileKind, UpdateState, ExtState, ResizeDir, VideoQualityOption, VideoAudioItem, VideoSubtitleItem, ToolItem, ToolState }
 
 /// One header bar (title and buttons on the right). Dragging it moves the window.
 component HeaderBar inherits Rectangle {
@@ -107,8 +107,12 @@ export component MainWindow inherits Window {
     in-out property <image> video-dialog-thumbnail;
     in-out property <[VideoQualityOption]> video-dialog-qualities;
     in-out property <int> video-dialog-selected-quality: 0;
+    in-out property <[VideoAudioItem]> video-dialog-audios;
+    in-out property <bool> video-dialog-show-audio: false;
+    in-out property <int> video-dialog-audio-selected-count: 0;
     in-out property <[VideoSubtitleItem]> video-dialog-subtitles;
     in-out property <bool> video-dialog-show-subtitles: false;
+    in-out property <int> video-dialog-subtitle-selected-count: 0;
     in-out property <int> video-dialog-tab: 0;
     in property <[ToolItem]> tools;
     in property <bool> tools-any-missing: false;
@@ -139,6 +143,8 @@ export component MainWindow inherits Window {
     callback inspect-video(string);
     callback retry-video-with-browser(int);
     callback pick-video-cookies-file();
+    callback toggle-video-audio(int);
+    callback set-all-video-audio(bool);
     callback toggle-video-subtitle(int);
     callback set-all-video-subtitles(bool);
     callback submit-video-dialog();
@@ -495,13 +501,19 @@ export component MainWindow inherits Window {
         thumbnail: root.video-dialog-thumbnail;
         qualities: root.video-dialog-qualities;
         selected-quality <=> root.video-dialog-selected-quality;
+        audios: root.video-dialog-audios;
+        show-audio: root.video-dialog-show-audio;
+        audio-selected-count: root.video-dialog-audio-selected-count;
         subtitles: root.video-dialog-subtitles;
         show-subtitles: root.video-dialog-show-subtitles;
+        subtitle-selected-count: root.video-dialog-subtitle-selected-count;
         tab <=> root.video-dialog-tab;
         close => { root.cancel-video-dialog(); }
         refetch(u) => { root.inspect-video(u); }
         retry-with-browser(i) => { root.retry-video-with-browser(i); }
         pick-cookies-file => { root.pick-video-cookies-file(); }
+        toggle-audio(i) => { root.toggle-video-audio(i); }
+        set-all-audio(v) => { root.set-all-video-audio(v); }
         toggle-subtitle(i) => { root.toggle-video-subtitle(i); }
         set-all-subtitles(v) => { root.set-all-video-subtitles(v); }
         submit => { root.submit-video-dialog(); }
@@ -612,13 +624,19 @@ export component VideoDialogWindow inherits Window {
     in property <image> video-dialog-thumbnail;
     in property <[VideoQualityOption]> video-dialog-qualities;
     in-out property <int> video-dialog-selected-quality: 0;
+    in property <[VideoAudioItem]> video-dialog-audios;
+    in property <bool> video-dialog-show-audio: false;
+    in property <int> video-dialog-audio-selected-count: 0;
     in property <[VideoSubtitleItem]> video-dialog-subtitles;
     in property <bool> video-dialog-show-subtitles: false;
+    in property <int> video-dialog-subtitle-selected-count: 0;
     in-out property <int> video-dialog-tab: 0;
 
     callback inspect-video(string);
     callback retry-video-with-browser(int);
     callback pick-video-cookies-file();
+    callback toggle-video-audio(int);
+    callback set-all-video-audio(bool);
     callback toggle-video-subtitle(int);
     callback set-all-video-subtitles(bool);
     callback submit-video-dialog();
@@ -653,13 +671,19 @@ export component VideoDialogWindow inherits Window {
             thumbnail: root.video-dialog-thumbnail;
             qualities: root.video-dialog-qualities;
             selected-quality <=> root.video-dialog-selected-quality;
+            audios: root.video-dialog-audios;
+            show-audio: root.video-dialog-show-audio;
+            audio-selected-count: root.video-dialog-audio-selected-count;
             subtitles: root.video-dialog-subtitles;
             show-subtitles: root.video-dialog-show-subtitles;
+            subtitle-selected-count: root.video-dialog-subtitle-selected-count;
             tab <=> root.video-dialog-tab;
             close => { root.cancel-video-dialog(); }
             refetch(u) => { root.inspect-video(u); }
             retry-with-browser(i) => { root.retry-video-with-browser(i); }
             pick-cookies-file => { root.pick-video-cookies-file(); }
+            toggle-audio(i) => { root.toggle-video-audio(i); }
+            set-all-audio(v) => { root.set-all-video-audio(v); }
             toggle-subtitle(i) => { root.toggle-video-subtitle(i); }
             set-all-subtitles(v) => { root.set-all-video-subtitles(v); }
             submit => { root.submit-video-dialog(); }

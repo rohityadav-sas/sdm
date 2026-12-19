@@ -286,6 +286,302 @@
     return /^https?:\/\//i.test(url || '') && !LOCAL_DECRYPT_URL_RE.test(url);
   }
 
+  const MEDIA_MANIFEST_EXT_RE = /\.(?:m3u8|mpd)$/i;
+  const MEDIA_VIDEO_EXT_RE = /\.(?:mp4|m4v|webm|mkv|mov|flv)$/i;
+  const SUBTITLE_EXT_RE = /\.(vtt|srt)(?:$)/i;
+  const SUBTITLE_ANY_EXT_RE = /\.[a-z0-9]{1,6}$/i;
+  const SUBTITLE_IGNORE_PATH_RE = /(?:^|[\/_-])(?:thumb(?:nail)?s?|sprites?|storyboard|previews?|scrubber)(?:[\/_.-]|$)/i;
+  const NON_LANG_TOKENS = new Set(['txt', 'sub', 'vtt', 'srt', 'ass', 'ssa', 'cc', 'sdh', 'hd', 'sd', 'tv', 'av', 'ok', 'go', 'id', 'bin', 'raw', 'dat', 'key', 'hls', 'mp4', 'm4s', 'ts', 'js', 'css', 'php', 'asp', 'xml', 'end', 'seg', 'vid']);
+  const SUBTITLE_LANG_MAP = {
+    english: 'en', eng: 'en', en: 'en',
+    spanish: 'es', espanol: 'es', spa: 'es', es: 'es',
+    french: 'fr', francais: 'fr', fre: 'fr', fra: 'fr', fr: 'fr',
+    german: 'de', deutsch: 'de', ger: 'de', deu: 'de', de: 'de',
+    hindi: 'hi', hin: 'hi', hi: 'hi',
+    urdu: 'ur', urd: 'ur', ur: 'ur',
+    punjabi: 'pa', pan: 'pa', pa: 'pa',
+    bengali: 'bn', ben: 'bn', bn: 'bn',
+    tamil: 'ta', tam: 'ta', ta: 'ta',
+    telugu: 'te', tel: 'te', te: 'te',
+    marathi: 'mr', mar: 'mr', mr: 'mr',
+    gujarati: 'gu', guj: 'gu', gu: 'gu',
+    kannada: 'kn', kan: 'kn', kn: 'kn',
+    malayalam: 'ml', mal: 'ml', ml: 'ml',
+    nepali: 'ne', nep: 'ne', ne: 'ne',
+    arabic: 'ar', ara: 'ar', ar: 'ar',
+    persian: 'fa', fas: 'fa', per: 'fa', fa: 'fa',
+    hebrew: 'he', heb: 'he', he: 'he',
+    portuguese: 'pt', por: 'pt', pt: 'pt',
+    japanese: 'ja', jpn: 'ja', ja: 'ja',
+    korean: 'ko', kor: 'ko', ko: 'ko',
+    chinese: 'zh', chi: 'zh', zho: 'zh', zh: 'zh',
+    russian: 'ru', rus: 'ru', ru: 'ru',
+    ukrainian: 'uk', ukr: 'uk', uk: 'uk',
+    italian: 'it', ita: 'it', it: 'it',
+    turkish: 'tr', tur: 'tr', tr: 'tr',
+    dutch: 'nl', nld: 'nl', nl: 'nl',
+    polish: 'pl', pol: 'pl', pl: 'pl',
+    vietnamese: 'vi', vie: 'vi', vi: 'vi',
+    thai: 'th', tha: 'th', th: 'th',
+    indonesian: 'id', ind: 'id',
+    swedish: 'sv', swe: 'sv', sv: 'sv',
+    norwegian: 'no', nor: 'no', no: 'no',
+    danish: 'da', dan: 'da', da: 'da',
+    finnish: 'fi', fin: 'fi', fi: 'fi',
+    czech: 'cs', ces: 'cs', cs: 'cs',
+    romanian: 'ro', ron: 'ro', ro: 'ro',
+    hungarian: 'hu', hun: 'hu', hu: 'hu',
+    greek: 'el', ell: 'el', el: 'el',
+  };
+  const SEGMENT_EXT_RE = /\.(?:ts|m2ts|m4s|vtt|srt|ass|png|jpe?g|webp|gif|svg|css|js|woff2?|json)$/i;
+  const IGNORED_STREAM_HOST_RE = /(?:^|\.)(?:googlevideo\.com|doubleclick\.net|googlesyndication\.com|google-analytics\.com|googletagmanager\.com|sharethis\.com|cloudflareinsights\.com)$/i;
+  const GENERIC_TITLES_RE = /^(?:redirecting\.{0,3}|loading\.{0,3}|player|video player|embed|untitled|about:blank)$/i;
+
+  function urlPathname(url) {
+    if (!url) return '';
+    try {
+      return new URL(url).pathname || '';
+    } catch (_) {
+      return String(url).split(/[?#]/)[0];
+    }
+  }
+
+  function isStreamManifestUrl(url) {
+    return isCapturableUrl(url) && MEDIA_MANIFEST_EXT_RE.test(urlPathname(url));
+  }
+
+  function isVideoStreamUrl(url) {
+    if (!isCapturableUrl(url)) return false;
+    let u;
+    try {
+      u = new URL(url);
+    } catch (_) {
+      return false;
+    }
+    const host = (u.hostname || '').toLowerCase();
+    const path = u.pathname || '';
+    if (!host || IGNORED_STREAM_HOST_RE.test(host) || SEGMENT_EXT_RE.test(path)) return false;
+    return MEDIA_MANIFEST_EXT_RE.test(path) || MEDIA_VIDEO_EXT_RE.test(path);
+  }
+
+  function cleanTitleHint(raw) {
+    if (typeof raw !== 'string') return '';
+    const s = raw.replace(/\s+/g, ' ').trim();
+    if (!s || /^https?:\/\//i.test(s) || GENERIC_TITLES_RE.test(s)) return '';
+    return s.length > 160 ? s.slice(0, 159).trimEnd() + '…' : s;
+  }
+
+  function classifyMediaCandidate(info) {
+    const url = info && info.url;
+    if (!isCapturableUrl(url)) return null;
+    let u;
+    try {
+      u = new URL(url);
+    } catch (_) {
+      return null;
+    }
+    const host = (u.hostname || '').toLowerCase();
+    const path = u.pathname || '';
+    if (!host || IGNORED_STREAM_HOST_RE.test(host)) return null;
+
+    const verifiedManifest = Boolean(info && info.verifiedManifest);
+    if (verifiedManifest) {
+      const kind = info.kind === 'dash' ? 'dash' : 'hls';
+      const isMaster = Boolean(info.isMaster);
+      return {
+        url,
+        kind,
+        verifiedManifest: true,
+        isMaster,
+        score: kind === 'dash' ? 420 : (isMaster ? 500 : 310),
+        contentLength: 0,
+        frameId: typeof (info && info.frameId) === 'number' ? info.frameId : 0,
+        referer: (info && info.referer) || '',
+        origin: (info && info.origin) || '',
+        documentUrl: (info && info.documentUrl) || '',
+        ts: Number(info && info.ts) || Date.now(),
+      };
+    }
+
+    if (SEGMENT_EXT_RE.test(path)) return null;
+
+    const ct = String((info && info.contentType) || '').toLowerCase().split(';')[0].trim();
+    if (ct && /^(?:text\/(?:html|plain|css|vtt)|image\/|application\/(?:javascript|json|font-)|font\/)/.test(ct)) {
+      return null;
+    }
+
+    let kind = '';
+    if (MEDIA_MANIFEST_EXT_RE.test(path)) {
+      kind = path.toLowerCase().endsWith('.mpd') ? 'dash' : 'hls';
+    } else if (ct === 'application/vnd.apple.mpegurl' || ct === 'application/x-mpegurl' || ct === 'audio/mpegurl') {
+      kind = 'hls';
+    } else if (ct === 'application/dash+xml') {
+      kind = 'dash';
+    } else if (MEDIA_VIDEO_EXT_RE.test(path) || ct.startsWith('video/')) {
+      kind = 'video';
+    }
+    if (!kind) return null;
+
+    const size = Number(info && info.contentLength) || 0;
+    // Skip tiny ad bumpers/beacons when direct video length is known.
+    if (kind === 'video' && size > 0 && size < 150 * 1024) return null;
+
+    const lowerBase = basename(path).toLowerCase();
+    let score = 150;
+    if (kind === 'hls') {
+      score = /(?:master|playlist|index)\.m3u8$/i.test(lowerBase) ? 400 : 300;
+    } else if (kind === 'dash') {
+      score = 350;
+    } else if (size >= 2 * 1024 * 1024) {
+      score = 260 + Math.min(40, Math.floor(Math.log10(size)));
+    } else if (size > 0) {
+      score = 200;
+    }
+
+    return {
+      url,
+      kind,
+      verifiedManifest: false,
+      isMaster: false,
+      score,
+      contentLength: size,
+      frameId: typeof (info && info.frameId) === 'number' ? info.frameId : 0,
+      referer: (info && info.referer) || '',
+      origin: (info && info.origin) || '',
+      documentUrl: (info && info.documentUrl) || '',
+      ts: Number(info && info.ts) || Date.now(),
+    };
+  }
+
+  function normalizeSubLangToken(raw, strictCode) {
+    if (!raw) return '';
+    const cleaned = String(raw).trim().replace(/_/g, '-');
+    if (!cleaned) return '';
+    const lower = cleaned.toLowerCase();
+    const baseLower = lower.split('-')[0];
+    if (NON_LANG_TOKENS.has(baseLower)) return '';
+    if (SUBTITLE_LANG_MAP[lower]) return SUBTITLE_LANG_MAP[lower];
+    const re = strictCode ? /^[a-z]{2}(?:-[a-z0-9]{2,4})?$/i : /^[a-z]{2,3}(?:-[a-z0-9]{2,8})?$/i;
+    if (re.test(cleaned)) {
+      const mapped = SUBTITLE_LANG_MAP[baseLower] || baseLower;
+      return cleaned.includes('-') ? mapped + '-' + cleaned.slice(cleaned.indexOf('-') + 1) : mapped;
+    }
+    return '';
+  }
+
+  function classifySubtitleCandidate(info) {
+    const url = info && info.url;
+    if (!isCapturableUrl(url)) return null;
+    let u;
+    try {
+      u = new URL(url);
+    } catch (_) {
+      return null;
+    }
+    const host = (u.hostname || '').toLowerCase();
+    const path = u.pathname || '';
+    if (!host || IGNORED_STREAM_HOST_RE.test(host) || SUBTITLE_IGNORE_PATH_RE.test(path)) return null;
+
+    const rawName = cleanTitleHint(info && info.name ? String(info.name) : '');
+    if (rawName && SUBTITLE_IGNORE_PATH_RE.test('/' + rawName)) return null;
+
+    const verifiedSubtitle = Boolean(info && info.verifiedSubtitle);
+    const ct = String((info && info.contentType) || '').toLowerCase().split(';')[0].trim();
+    if (!verifiedSubtitle && ct && /^(?:text\/(?:html|css)|image\/|video\/|audio\/|application\/(?:javascript|json|font-|vnd\.apple\.mpegurl|x-mpegurl|dash\+xml)|font\/)/.test(ct)) {
+      return null;
+    }
+
+    let ext = (info && typeof info.ext === 'string') ? info.ext.toLowerCase().trim() : '';
+    if (ext !== 'vtt' && ext !== 'srt') {
+      const m = path.match(SUBTITLE_EXT_RE);
+      if (m) ext = m[1].toLowerCase();
+      else if (ct === 'text/vtt') ext = 'vtt';
+      else if (ct === 'text/srt' || ct === 'application/x-subrip' || ct === 'application/srt') ext = 'srt';
+      else ext = '';
+    }
+    if (!ext) return null;
+
+    let lang = normalizeSubLangToken(info && info.lang);
+    if (!lang && u.searchParams) {
+      for (const key of ['lang', 'language', 'srclang', 'locale']) {
+        lang = normalizeSubLangToken(u.searchParams.get(key));
+        if (lang) break;
+      }
+    }
+    if (!lang && rawName) {
+      for (const part of rawName.split(/[\s(),\[\]\/_-]+/)) {
+        lang = normalizeSubLangToken(part);
+        if (lang) break;
+      }
+    }
+    if (!lang) {
+      const stem = basename(path).replace(SUBTITLE_ANY_EXT_RE, '');
+      const parts = stem.split(/[._-]+/).filter(Boolean);
+      for (let i = parts.length - 1; i >= 0; i--) {
+        lang = normalizeSubLangToken(parts[i], true);
+        if (lang) break;
+      }
+    }
+
+    return {
+      url,
+      lang: lang || 'und',
+      name: rawName || (lang ? lang.toUpperCase() : ''),
+      ext,
+      verifiedSubtitle,
+      frameId: typeof (info && info.frameId) === 'number' ? info.frameId : 0,
+      ts: Number(info && info.ts) || Date.now(),
+    };
+  }
+
+  function sanitizeSubtitlesForPayload(list) {
+    if (!Array.isArray(list) || list.length === 0) return [];
+    const byUrl = new Map();
+    for (const item of list) {
+      if (!item || !isCapturableUrl(item.url)) continue;
+      const ext = (item.ext === 'vtt' || item.ext === 'srt') ? item.ext : '';
+      const lang = String(item.lang || '').trim();
+      const name = String(item.name || '').trim();
+      const prev = byUrl.get(item.url);
+      if (!prev) {
+        byUrl.set(item.url, {
+          url: item.url,
+          lang: lang || undefined,
+          name: name || undefined,
+          ext: ext || undefined,
+        });
+      } else {
+        if ((!prev.lang || prev.lang === 'und') && lang && lang !== 'und') prev.lang = lang;
+        if (!prev.name && name) prev.name = name;
+        if (!prev.ext && ext) prev.ext = ext;
+      }
+      if (byUrl.size >= 20) break;
+    }
+    return Array.from(byUrl.values());
+  }
+
+  function pickBestMedia(entries) {
+    if (!Array.isArray(entries) || entries.length === 0) return null;
+    let best = null;
+    for (const entry of entries) {
+      if (!entry || !entry.url) continue;
+      if (!best) {
+        best = entry;
+        continue;
+      }
+      if ((entry.score || 0) !== (best.score || 0)) {
+        if ((entry.score || 0) > (best.score || 0)) best = entry;
+        continue;
+      }
+      if ((entry.referer ? 1 : 0) !== (best.referer ? 1 : 0)) {
+        if (entry.referer) best = entry;
+        continue;
+      }
+      if ((entry.ts || 0) > (best.ts || 0)) best = entry;
+    }
+    return best;
+  }
+
   function isBrowserAssetName(name) {
     return !!name && BROWSER_EXT_RE.test(basename(name).trim());
   }
@@ -336,10 +632,27 @@
     }
   }
 
-  async function cookieHeader(url) {
+  async function cookieHeaderForRequest(url, extraUrl) {
     try {
       const cookies = await invoke(api().cookies, 'getAll', { url });
-      return (cookies || []).map((c) => c.name + '=' + c.value).join('; ');
+      const seen = new Map();
+      for (const c of cookies || []) {
+        if (c && c.name) seen.set(c.name, c.value || '');
+      }
+      if (extraUrl && isCapturableUrl(extraUrl)) {
+        try {
+          const uHost = new URL(url).hostname.toLowerCase();
+          const eHost = new URL(extraUrl).hostname.toLowerCase();
+          // Merge host-only cookies only when stream and embed frame share the same site.
+          if (uHost && eHost && hostRegistrableLabel(uHost) && hostRegistrableLabel(uHost) === hostRegistrableLabel(eHost)) {
+            const extraCookies = await invoke(api().cookies, 'getAll', { url: extraUrl });
+            for (const c of extraCookies || []) {
+              if (c && c.name && !seen.has(c.name)) seen.set(c.name, c.value || '');
+            }
+          }
+        } catch (_) { /* ignore */ }
+      }
+      return Array.from(seen.entries()).map(([k, v]) => k + '=' + v).join('; ');
     } catch (_) {
       return '';
     }
@@ -353,16 +666,20 @@
   async function buildPayload(url, extra) {
     const headers = {};
     if (!(extra && extra.skipCookies)) {
-      const cookie = await cookieHeader(url);
+      const cookie = await cookieHeaderForRequest(url, extra && (extra.cookieUrl || extra.referrer));
       if (cookie) headers['Cookie'] = cookie;
     }
     if (extra && extra.referrer) headers['Referer'] = extra.referrer;
+    if (extra && extra.origin) headers['Origin'] = extra.origin;
     if (typeof navigator !== 'undefined' && navigator.userAgent) headers['User-Agent'] = navigator.userAgent;
     const payload = { type: 'add', url, headers, source: 'extension' };
-    if (extra && extra.filename) payload.filename = basename(extra.filename);
+    if (extra && extra.filename) payload.filename = extra.media ? String(extra.filename).trim() : basename(extra.filename);
     if (extra && extra.intercept) payload.intercept = true;
     if (extra && extra.verified) payload.verified = true;
     if (extra && extra.openDialog) payload.open_dialog = true;
+    if (extra && extra.media) payload.media = true;
+    const subtitles = sanitizeSubtitlesForPayload(extra && extra.subtitles);
+    if (subtitles.length > 0) payload.subtitles = subtitles;
     return payload;
   }
 
@@ -530,7 +847,12 @@
     const incognito = !!(opts && opts.incognito);
     const payload = await buildPayload(url, {
       referrer: opts && opts.referrer,
+      origin: opts && opts.origin,
+      cookieUrl: opts && opts.cookieUrl,
+      filename: opts && opts.filename,
       openDialog: true,
+      media: !!(opts && opts.media),
+      subtitles: opts && opts.subtitles,
       skipCookies: incognito,
     });
     try {
@@ -553,6 +875,8 @@
   const exported = {
     HOST, DEFAULTS, getSettings, getSettingsSync, setSettings,
     isCapturableUrl, isBrowserHandledDownload, isDirectDownloadLink, isSupportedVideoPage,
+    isStreamManifestUrl, isVideoStreamUrl, classifyMediaCandidate, pickBestMedia, cleanTitleHint,
+    classifySubtitleCandidate,
     applyExtractorLists, loadExtractors, syncExtractors, isExtractorsStale,
     captureDownload, captureClick, captureLink, openInSdm,
     ping, buildPayload, basename, disconnectNative, setIdleDisconnectMs,

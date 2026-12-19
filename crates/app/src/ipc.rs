@@ -25,6 +25,18 @@ pub fn data_dir() -> PathBuf {
         .unwrap_or_else(|| dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("sdm"))
 }
 
+/// A subtitle track hint discovered by the browser extension.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SubtitleHint {
+    pub url: String,
+    #[serde(default)]
+    pub lang: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub ext: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Request {
@@ -51,6 +63,12 @@ pub enum Request {
         /// True when an explicit browser click should open the Video Download Options dialog.
         #[serde(default)]
         open_dialog: bool,
+        /// True when the extension captured an active media stream/video element from the tab.
+        #[serde(default)]
+        media: bool,
+        /// Subtitle tracks discovered in the active tab / player frame.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        subtitles: Vec<SubtitleHint>,
     },
 }
 

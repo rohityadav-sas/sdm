@@ -258,7 +258,7 @@ export component ProgressBar inherits Rectangle {
         height: root.height;
         border-radius: 3px;
         background: root.tone;
-        animate width { duration: 300ms; easing: ease-out; }
+        animate width { duration: 200ms; easing: ease-out; }
         animate background { duration: 200ms; }
     }
 }
@@ -388,5 +388,23 @@ export component MenuButton inherits Rectangle {
                 @children
             }
         }
+    }
+}
+
+/// Crisp rounded checkbox using the shared white checkmark icon.
+export component CheckBox inherits Rectangle {
+    in property <bool> checked: false;
+    width: 18px;
+    height: 18px;
+    border-radius: 5px;
+    border-width: root.checked ? 0px : 1.5px;
+    border-color: Theme.dim;
+    background: root.checked ? Theme.accent : transparent;
+    animate background { duration: 120ms; }
+    if root.checked : Image {
+        source: @image-url("icons/check.svg");
+        width: 12px;
+        height: 12px;
+        colorize: Theme.accent-fg;
     }
 }

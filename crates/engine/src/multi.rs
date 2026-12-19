@@ -29,7 +29,7 @@ const TAIL_STALL: Duration = Duration::from_secs(3); // shorter silence threshol
 const TAIL_TRICKLE_WINDOW: Duration = Duration::from_millis(1500);
 const MAX_TRICKLE_RETRIES: u32 = 3;
 const MIN_INIT_SEG: u64 = 1 << 20; // don't start segments smaller than 1 MiB
-const MIN_SPLIT: u64 = 512 * 1024; // remaining bytes required to split a segment
+const MIN_SPLIT: u64 = 256 * 1024; // remaining bytes required to split a segment
 const MAX_RETRIES: u32 = 12;
 
 /// A byte range [written, end) owned by at most one worker.
@@ -121,7 +121,12 @@ impl Ctx {
     }
 
     fn is_tail(&self) -> bool {
-        self.sched().live <= 2
+        let s = self.sched();
+        if s.live <= 4 {
+            return true;
+        }
+        let rem: u64 = s.segs.iter().map(|seg| seg.end.saturating_sub(seg.pos)).sum();
+        self.total > 0 && rem > 0 && rem.saturating_mul(20) <= self.total
     }
 
     fn header_timeout(&self) -> Duration {

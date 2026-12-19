@@ -28,7 +28,7 @@ fn request(data: &Path, msg: Message) -> Reply {
 }
 
 fn add(url: &str, source: Option<Source>) -> Message {
-    Message::new(Request::Add { url: url.into(), headers: BTreeMap::new(), filename: None, intercept: false, verified: false, open_dialog: false }, source)
+    Message::new(Request::Add { url: url.into(), headers: BTreeMap::new(), filename: None, intercept: false, verified: false, open_dialog: false, media: false, subtitles: Vec::new() }, source)
 }
 
 #[test]
@@ -70,6 +70,8 @@ fn browser_extension_and_cli_requests() {
             intercept: true,
             verified: false,
             open_dialog: false,
+            media: false,
+            subtitles: Vec::new(),
         },
         Some(Source::Extension),
     );
@@ -98,6 +100,8 @@ fn browser_extension_and_cli_requests() {
                 intercept: true,
                 verified: false,
                 open_dialog: false,
+                media: false,
+                subtitles: Vec::new(),
             },
             Some(Source::Extension),
         ),
@@ -117,6 +121,8 @@ fn browser_extension_and_cli_requests() {
             intercept: true,
             verified: false,
             open_dialog: false,
+            media: false,
+            subtitles: Vec::new(),
         },
         Some(Source::Extension),
     );
@@ -128,7 +134,7 @@ fn browser_extension_and_cli_requests() {
     // Chrome restores interrupted downloads after a crash and offers them
     // again. A finished URL must not be downloaded a second time.
     let again = Message::new(
-        Request::Add { url: site.url("files/secret.bin"), headers: BTreeMap::new(), filename: Some("secret.bin".into()), intercept: true, verified: false, open_dialog: false },
+        Request::Add { url: site.url("files/secret.bin"), headers: BTreeMap::new(), filename: Some("secret.bin".into()), intercept: true, verified: false, open_dialog: false, media: false, subtitles: Vec::new() },
         Some(Source::Extension),
     );
     assert!(request(&data, again).ok);
@@ -158,6 +164,8 @@ fn browser_extension_and_cli_requests() {
             intercept: false,
             verified: false,
             open_dialog: false,
+            media: false,
+            subtitles: Vec::new(),
         },
         Some(Source::Extension),
     );
@@ -196,6 +204,8 @@ fn browser_extension_and_cli_requests() {
             intercept: false,
             verified: false,
             open_dialog: true,
+            media: false,
+            subtitles: Vec::new(),
         },
         Some(Source::Extension),
     );
@@ -219,11 +229,33 @@ fn browser_extension_and_cli_requests() {
             intercept: false,
             verified: false,
             open_dialog: true,
+            media: false,
+            subtitles: Vec::new(),
         },
         Some(Source::Extension),
     );
     assert!(request(&data, other_video_msg).ok);
     assert_ne!(_app.video_dialog_seq(), seq_first, "different URL must inspect the new video");
+
+    // Captured embedded media stream (e.g. HLS .m3u8 with title hint + Referer)
+    // opens the standalone video dialog even on non-extractor hosts.
+    let seq_before_hls = _app.video_dialog_seq();
+    let captured_hls_msg = Message::new(
+        Request::Add {
+            url: "https://cdn.justfingram.com/hls/abc/master.m3u8".into(),
+            headers: BTreeMap::from([("Referer".into(), "https://justfingram.com/".into())]),
+            filename: Some("Bigg Boss 20 17th December 2026".into()),
+            intercept: false,
+            verified: false,
+            open_dialog: true,
+            media: true,
+            subtitles: Vec::new(),
+        },
+        Some(Source::Extension),
+    );
+    assert!(request(&data, captured_hls_msg).ok);
+    assert!(_app.is_standalone_video_dialog_open(), "captured stream must open standalone VideoDialogWindow");
+    assert_ne!(_app.video_dialog_seq(), seq_before_hls);
 
     _app.close_standalone_video_dialog();
     assert!(!_app.is_standalone_video_dialog_open());
@@ -249,6 +281,8 @@ fn browser_extension_and_cli_requests() {
                 intercept: true,
                 verified: true,
                 open_dialog: false,
+                media: false,
+                subtitles: Vec::new(),
             },
             Some(Source::Extension),
         ),
@@ -291,6 +325,20 @@ fn garbage_is_answered_with_an_error() {
         let r: Reply = serde_json::from_str(&raw_send(&dir, payload)).unwrap();
         assert!(!r.ok, "{payload}");
     }
+
+    // Add requests serialize/deserialize both with and without extension subtitle hints.
+    let no_subs: Message = serde_json::from_str(r#"{"type":"add","url":"https://e.com/v.mp4"}"#).unwrap();
+    assert!(matches!(no_subs.req, Request::Add { subtitles, .. } if subtitles.is_empty()));
+
+    let with_subs: Message = serde_json::from_str(
+        r#"{"type":"add","url":"https://e.com/master.m3u8","open_dialog":true,"media":true,"subtitles":[{"url":"https://e.com/en.vtt","lang":"en","name":"English","ext":"vtt"}]}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        &with_subs.req,
+        Request::Add { open_dialog: true, media: true, subtitles, .. }
+            if subtitles.len() == 1 && subtitles[0].url == "https://e.com/en.vtt" && subtitles[0].ext.as_deref() == Some("vtt")
+    ));
 }
 
 /// Talk to the socket without the typed client.

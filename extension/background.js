@@ -16,32 +16,251 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
 
   const actionApi = api.action;
   const tabUrls = new Map();
+  const tabMedia = new Map();
+  const tabSubtitles = new Map();
+  const ignoredSubUrls = new Set();
+  const frameMeta = new Map();
+  const reqMeta = new Map();
+  const recentUrlHeaders = new Map();
+  const MAX_MEDIA_PER_TAB = 24;
+  const MAX_SUBTITLES_PER_TAB = 20;
+  const MAX_TRACKED_TABS = 60;
+  const MAX_REQ_META = 200;
+  let sessionSaveTimer = null;
+
+  function stripHash(url) {
+    if (!url) return '';
+    const idx = url.indexOf('#');
+    return idx === -1 ? url : url.slice(0, idx);
+  }
+
+  function hasCapturedMedia(tabId) {
+    const list = tabMedia.get(tabId);
+    return Array.isArray(list) && list.length > 0;
+  }
+
+  function pruneOldest(map, maxSize) {
+    while (map.size > maxSize) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }
+
+  function scheduleSessionSave() {
+    const session = api.storage && api.storage.session;
+    if (!session || typeof session.set !== 'function') return;
+    if (sessionSaveTimer !== null) return;
+    sessionSaveTimer = setTimeout(() => {
+      sessionSaveTimer = null;
+      const mediaOut = [];
+      for (const [tid, list] of tabMedia) {
+        if (Array.isArray(list) && list.length > 0) mediaOut.push([tid, list.slice(0, 8)]);
+      }
+      const framesOut = [];
+      for (const [tid, fMap] of frameMeta) {
+        if (fMap && fMap.size > 0) framesOut.push([tid, Array.from(fMap.entries()).slice(0, 12)]);
+      }
+      const subsOut = [];
+      for (const [tid, list] of tabSubtitles) {
+        if (Array.isArray(list) && list.length > 0) subsOut.push([tid, list.slice(0, MAX_SUBTITLES_PER_TAB)]);
+      }
+      try {
+        session.set({ sdmTabMedia: mediaOut, sdmFrameMeta: framesOut, sdmTabSubs: subsOut }, () => {
+          void (api.runtime && api.runtime.lastError);
+        });
+      } catch (_) { /* ignore */ }
+    }, 150);
+  }
+
+  const mediaReady = (() => {
+    const session = api.storage && api.storage.session;
+    if (!session || typeof session.get !== 'function') return Promise.resolve();
+    return new Promise((resolve) => {
+      try {
+        session.get({ sdmTabMedia: [], sdmFrameMeta: [], sdmTabSubs: [] }, (res) => {
+          void (api.runtime && api.runtime.lastError);
+          if (res && Array.isArray(res.sdmTabMedia)) {
+            for (const [tid, list] of res.sdmTabMedia) {
+              if (typeof tid === 'number' && Array.isArray(list) && !tabMedia.has(tid)) {
+                tabMedia.set(tid, list);
+              }
+            }
+          }
+          if (res && Array.isArray(res.sdmFrameMeta)) {
+            for (const [tid, entries] of res.sdmFrameMeta) {
+              if (typeof tid === 'number' && Array.isArray(entries) && !frameMeta.has(tid)) {
+                frameMeta.set(tid, new Map(entries));
+              }
+            }
+          }
+          if (res && Array.isArray(res.sdmTabSubs)) {
+            for (const [tid, list] of res.sdmTabSubs) {
+              if (typeof tid === 'number' && Array.isArray(list) && !tabSubtitles.has(tid)) {
+                tabSubtitles.set(tid, list);
+              }
+            }
+          }
+          resolve();
+        });
+      } catch (_) {
+        resolve();
+      }
+    });
+  })();
+
+  function clearTabMedia(tabId) {
+    if (typeof tabId !== 'number' || tabId < 0) return;
+    const hadMedia = tabMedia.delete(tabId);
+    const hadFrames = frameMeta.delete(tabId);
+    const hadSubs = tabSubtitles.delete(tabId);
+    if (hadMedia || hadFrames || hadSubs) scheduleSessionSave();
+  }
+
+  function recordMediaCandidate(tabId, rawInfo) {
+    if (typeof tabId !== 'number' || tabId < 0) return false;
+    const cand = V.classifyMediaCandidate(rawInfo);
+    if (!cand) return false;
+    let list = tabMedia.get(tabId);
+    const wasEmpty = !list || list.length === 0;
+    if (!list) {
+      list = [];
+      tabMedia.set(tabId, list);
+      pruneOldest(tabMedia, MAX_TRACKED_TABS);
+    }
+    const existing = list.find((item) => item.url === cand.url);
+    if (existing) {
+      if (cand.score > existing.score) existing.score = cand.score;
+      if (cand.verifiedManifest) existing.verifiedManifest = true;
+      if (cand.isMaster) existing.isMaster = true;
+      if (cand.kind && (!existing.kind || cand.verifiedManifest)) existing.kind = cand.kind;
+      if (cand.contentLength > existing.contentLength) existing.contentLength = cand.contentLength;
+      if (cand.referer) existing.referer = cand.referer;
+      if (cand.origin) existing.origin = cand.origin;
+      if (cand.documentUrl && !existing.documentUrl) existing.documentUrl = cand.documentUrl;
+      if (cand.frameId >= 0) existing.frameId = cand.frameId;
+      existing.ts = Math.max(existing.ts || 0, cand.ts || 0);
+    } else {
+      list.push(cand);
+    }
+    list.sort((a, b) => (b.score - a.score) || ((b.ts || 0) - (a.ts || 0)));
+    if (list.length > MAX_MEDIA_PER_TAB) list.length = MAX_MEDIA_PER_TAB;
+    scheduleSessionSave();
+    if (wasEmpty) applyTabAction(tabId);
+    return true;
+  }
+
+  function removeMediaCandidate(tabId, url) {
+    const list = tabMedia.get(tabId);
+    if (!list || !url) return;
+    const idx = list.findIndex((item) => item.url === url);
+    if (idx === -1 || list[idx].verifiedManifest) return;
+    list.splice(idx, 1);
+    if (list.length === 0) tabMedia.delete(tabId);
+    scheduleSessionSave();
+    applyTabAction(tabId);
+  }
+
+  function recordSubtitleCandidate(tabId, rawInfo) {
+    if (typeof tabId !== 'number' || tabId < 0) return false;
+    if (rawInfo && rawInfo.url && ignoredSubUrls.has(tabId + '\n' + rawInfo.url)) return false;
+    const cand = V.classifySubtitleCandidate(rawInfo);
+    if (!cand) return false;
+    let list = tabSubtitles.get(tabId);
+    if (!list) {
+      list = [];
+      tabSubtitles.set(tabId, list);
+      pruneOldest(tabSubtitles, MAX_TRACKED_TABS);
+    }
+    const existing = list.find((item) => item.url === cand.url);
+    if (existing) {
+      if (cand.verifiedSubtitle) existing.verifiedSubtitle = true;
+      if (cand.lang && cand.lang !== 'und' && (!existing.lang || existing.lang === 'und')) existing.lang = cand.lang;
+      if (cand.name && !existing.name) existing.name = cand.name;
+      if (cand.ext && !existing.ext) existing.ext = cand.ext;
+      if (cand.frameId >= 0) existing.frameId = cand.frameId;
+      existing.ts = Math.max(existing.ts || 0, cand.ts || 0);
+    } else {
+      list.push(cand);
+      if (list.length > MAX_SUBTITLES_PER_TAB) list.length = MAX_SUBTITLES_PER_TAB;
+    }
+    scheduleSessionSave();
+    return true;
+  }
+
+  function removeSubtitleCandidate(tabId, url) {
+    if (typeof tabId !== 'number' || tabId < 0 || !url) return;
+    if (ignoredSubUrls.size > 200) ignoredSubUrls.clear();
+    ignoredSubUrls.add(tabId + '\n' + url);
+    const list = tabSubtitles.get(tabId);
+    if (!list) return;
+    const idx = list.findIndex((item) => item.url === url);
+    if (idx === -1) return;
+    list.splice(idx, 1);
+    if (list.length === 0) tabSubtitles.delete(tabId);
+    scheduleSessionSave();
+  }
+
+  function subtitlesForTab(tabId) {
+    const list = tabSubtitles.get(tabId);
+    if (!Array.isArray(list) || list.length === 0) return undefined;
+    return list.map(({ url, lang, name, ext }) => ({ url, lang, name, ext }));
+  }
+
+  function resolveTitleHint(tab, entry) {
+    const fMap = frameMeta.get(tab.id);
+    if (fMap && entry && typeof entry.frameId === 'number') {
+      const f = fMap.get(entry.frameId);
+      const cleanFrameTitle = V.cleanTitleHint(f && f.title);
+      if (cleanFrameTitle) return cleanFrameTitle;
+    }
+    return V.cleanTitleHint(tab && tab.title);
+  }
+
+  function swallowError() {
+    void (api.runtime && api.runtime.lastError);
+  }
+
+  function safeCall(fn, arg) {
+    if (typeof fn !== 'function') return;
+    try {
+      const ret = fn.call(actionApi, arg, swallowError);
+      if (ret && typeof ret.catch === 'function') ret.catch(() => {});
+    } catch (_) { /* ignore */ }
+  }
 
   function applyTabAction(tabId, url) {
     if (!actionApi || typeof tabId !== 'number' || tabId < 0) return;
     if (url) {
-      if (tabUrls.size > 200) tabUrls.clear();
+      pruneOldest(tabUrls, 200);
       tabUrls.set(tabId, url);
     }
     const targetUrl = url || tabUrls.get(tabId) || '';
-    const supported = V.isSupportedVideoPage(targetUrl);
+    const supported = V.isSupportedVideoPage(targetUrl) || hasCapturedMedia(tabId);
     // Always re-apply without skipping: Chrome resets per-tab popup/title
     // state back to default on every navigation commit.
-    try {
-      actionApi.setPopup({ tabId, popup: supported ? '' : 'popup.html' });
-      if (typeof actionApi.setBadgeText === 'function') actionApi.setBadgeText({ tabId, text: '' });
-      if (typeof actionApi.setTitle === 'function') actionApi.setTitle({ tabId, title: supported ? 'Open in SDM' : 'SDM' });
-    } catch (_) { /* ignore */ }
+    // Pass a callback + swallow promise rejections because prerendered or
+    // just-closed tabs reject with "No tab with id: ...".
+    safeCall(actionApi.setPopup, { tabId, popup: supported ? '' : 'popup.html' });
+    safeCall(actionApi.setBadgeText, { tabId, text: '' });
+    safeCall(actionApi.setTitle, { tabId, title: supported ? 'Open in SDM' : 'SDM' });
   }
 
   if (api.tabs) {
     if (api.tabs.onRemoved) {
-      api.tabs.onRemoved.addListener((tabId) => tabUrls.delete(tabId));
+      api.tabs.onRemoved.addListener((tabId) => {
+        tabUrls.delete(tabId);
+        clearTabMedia(tabId);
+      });
     }
     if (api.tabs.onUpdated) {
       api.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
         if (!changeInfo || (!changeInfo.status && !changeInfo.url)) return;
-        const url = changeInfo.url || (tab && tab.url) || tabUrls.get(tabId) || '';
+        const prevUrl = tabUrls.get(tabId) || '';
+        const url = changeInfo.url || (tab && tab.url) || prevUrl;
+        if (changeInfo.url && prevUrl && stripHash(changeInfo.url) !== stripHash(prevUrl)) {
+          clearTabMedia(tabId);
+        }
         if (url) applyTabAction(tabId, url);
       });
     }
@@ -51,17 +270,167 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
         try {
           api.tabs.get(info.tabId, (tab) => {
             void (api.runtime && api.runtime.lastError);
-            if (tab && tab.url) applyTabAction(tab.id, tab.url);
+            if (tab && tab.url) {
+              applyTabAction(tab.id, tab.url);
+              mediaReady.then(() => {
+                if (hasCapturedMedia(tab.id)) applyTabAction(tab.id, tab.url);
+              }).catch(() => {});
+            }
           });
         } catch (_) { /* ignore */ }
       });
     }
   }
   if (actionApi && actionApi.onClicked) {
-    actionApi.onClicked.addListener((tab) => {
+    actionApi.onClicked.addListener(async (tab) => {
       if (!tab || !V.isCapturableUrl(tab.url)) return;
-      V.openInSdm(tab.url, { incognito: Boolean(tab.incognito) }).catch(() => {});
+      const incognito = Boolean(tab.incognito);
+      if (V.isSupportedVideoPage(tab.url)) {
+        await mediaReady.catch(() => {});
+        V.openInSdm(tab.url, { incognito, subtitles: subtitlesForTab(tab.id) }).catch(() => {});
+        return;
+      }
+      await mediaReady.catch(() => {});
+      const best = V.pickBestMedia(tabMedia.get(tab.id));
+      if (!best) return;
+      const titleHint = resolveTitleHint(tab, best);
+      V.openInSdm(best.url, {
+        incognito,
+        referrer: best.referer || best.documentUrl || tab.url,
+        origin: best.origin || '',
+        cookieUrl: best.referer || best.documentUrl || '',
+        filename: titleHint,
+        media: true,
+        subtitles: subtitlesForTab(tab.id),
+      }).catch(() => {});
     });
+  }
+
+  if (api.webRequest) {
+    const streamFilter = { urls: ['http://*/*', 'https://*/*'], types: ['xmlhttprequest', 'media', 'other', 'object'] };
+    if (api.webRequest.onBeforeRequest) {
+      api.webRequest.onBeforeRequest.addListener((details) => {
+        if (details && details.tabId >= 0) {
+          clearTabMedia(details.tabId);
+          applyTabAction(details.tabId, details.url);
+        }
+      }, { urls: ['http://*/*', 'https://*/*'], types: ['main_frame'] });
+
+      api.webRequest.onBeforeRequest.addListener((details) => {
+        if (!details || details.tabId < 0 || !V.isCapturableUrl(details.url)) return;
+        const docUrl = details.documentUrl || details.initiator || '';
+        const info = {
+          url: details.url,
+          tabId: details.tabId,
+          frameId: details.frameId,
+          documentUrl: docUrl,
+          referer: '',
+          origin: '',
+          ts: Date.now(),
+        };
+        if (reqMeta.size >= MAX_REQ_META) pruneOldest(reqMeta, MAX_REQ_META - 1);
+        reqMeta.set(details.requestId, info);
+        if (V.isVideoStreamUrl(details.url)) {
+          recordMediaCandidate(details.tabId, info);
+        }
+      }, streamFilter);
+    }
+
+    if (api.webRequest.onBeforeSendHeaders) {
+      const onSendHeaders = (details) => {
+        if (!details || details.tabId < 0) return;
+        let referer = '';
+        let origin = '';
+        for (const h of details.requestHeaders || []) {
+          const name = (h && h.name ? h.name : '').toLowerCase();
+          if (name === 'referer' && h.value) referer = h.value;
+          else if (name === 'origin' && h.value) origin = h.value;
+        }
+        if (!referer && !origin) return;
+        const meta = reqMeta.get(details.requestId);
+        if (meta) {
+          if (referer) meta.referer = referer;
+          if (origin) meta.origin = origin;
+        } else {
+          if (reqMeta.size >= MAX_REQ_META) pruneOldest(reqMeta, MAX_REQ_META - 1);
+          reqMeta.set(details.requestId, {
+            url: details.url,
+            tabId: details.tabId,
+            frameId: details.frameId,
+            documentUrl: details.documentUrl || details.initiator || '',
+            referer,
+            origin,
+            ts: Date.now(),
+          });
+        }
+        if (recentUrlHeaders.size >= MAX_REQ_META) pruneOldest(recentUrlHeaders, MAX_REQ_META - 1);
+        recentUrlHeaders.set(details.tabId + '\n' + details.url, {
+          referer,
+          origin,
+          documentUrl: details.documentUrl || details.initiator || '',
+          frameId: details.frameId,
+          ts: Date.now(),
+        });
+        const list = tabMedia.get(details.tabId);
+        const existing = list && list.find((item) => item.url === details.url);
+        if (existing) {
+          if (referer) existing.referer = referer;
+          if (origin) existing.origin = origin;
+          scheduleSessionSave();
+        }
+      };
+      try {
+        api.webRequest.onBeforeSendHeaders.addListener(onSendHeaders, streamFilter, ['requestHeaders', 'extraHeaders']);
+      } catch (_) {
+        api.webRequest.onBeforeSendHeaders.addListener(onSendHeaders, streamFilter, ['requestHeaders']);
+      }
+    }
+
+    if (api.webRequest.onHeadersReceived) {
+      api.webRequest.onHeadersReceived.addListener((details) => {
+        const meta = reqMeta.get(details.requestId);
+        reqMeta.delete(details.requestId);
+        if (!details || details.tabId < 0) return;
+        if (typeof details.statusCode === 'number' && details.statusCode >= 400) return;
+        let contentType = '';
+        let contentLength = 0;
+        for (const h of details.responseHeaders || []) {
+          const name = (h && h.name ? h.name : '').toLowerCase();
+          if (name === 'content-type' && h.value) contentType = h.value;
+          else if (name === 'content-length' && h.value) contentLength = Number(h.value) || 0;
+        }
+        const ct = contentType.toLowerCase().split(';')[0].trim();
+        if (ct === 'text/vtt' || ct === 'text/srt' || ct === 'application/x-subrip' || ct === 'application/srt'
+            || (V.classifySubtitleCandidate({ url: details.url, contentType }) && (!ct || ct === 'text/plain' || ct === 'application/octet-stream'))) {
+          removeMediaCandidate(details.tabId, details.url);
+          recordSubtitleCandidate(details.tabId, {
+            url: details.url,
+            contentType,
+            frameId: details.frameId,
+            ts: (meta && meta.ts) || Date.now(),
+          });
+          return;
+        }
+        if (ct && /^(?:text\/(?:html|plain|css|vtt)|image\/|application\/(?:javascript|json|font-)|font\/)/.test(ct)) {
+          removeMediaCandidate(details.tabId, details.url);
+          return;
+        }
+        if (contentLength > 0 && contentLength < 150 * 1024 && !V.isStreamManifestUrl(details.url) && ct !== 'application/vnd.apple.mpegurl' && ct !== 'application/x-mpegurl' && ct !== 'application/dash+xml') {
+          removeMediaCandidate(details.tabId, details.url);
+          return;
+        }
+        recordMediaCandidate(details.tabId, {
+          url: details.url,
+          contentType,
+          contentLength,
+          frameId: details.frameId,
+          referer: (meta && meta.referer) || '',
+          origin: (meta && meta.origin) || '',
+          documentUrl: (meta && meta.documentUrl) || details.documentUrl || details.initiator || '',
+          ts: (meta && meta.ts) || Date.now(),
+        });
+      }, streamFilter, ['responseHeaders']);
+    }
   }
 
   const pendingResume = new Map();
@@ -177,6 +546,10 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
       if (msg.type === 'sdm-tab-url') {
         const tabId = sender && sender.tab && sender.tab.id;
         const url = msg.url || (sender && sender.tab && sender.tab.url) || '';
+        const prevUrl = typeof tabId === 'number' ? (tabUrls.get(tabId) || '') : '';
+        if (typeof tabId === 'number' && url && prevUrl && stripHash(url) !== stripHash(prevUrl)) {
+          clearTabMedia(tabId);
+        }
         applyTabAction(tabId, url);
         extractorsReady
           .then(() => (V.isExtractorsStale() ? V.syncExtractors() : false))
@@ -184,6 +557,99 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
             if (changed) applyTabAction(tabId, url);
           })
           .catch(() => {});
+        sendResponse({ ok: true });
+        return;
+      }
+      if (msg.type === 'sdm-frame-media') {
+        const tabId = sender && sender.tab && sender.tab.id;
+        const frameId = sender && typeof sender.frameId === 'number' ? sender.frameId : 0;
+        if (typeof tabId === 'number' && tabId >= 0) {
+          let fMap = frameMeta.get(tabId);
+          if (!fMap) {
+            fMap = new Map();
+            frameMeta.set(tabId, fMap);
+            pruneOldest(frameMeta, MAX_TRACKED_TABS);
+          }
+          fMap.set(frameId, { title: msg.title || '', url: msg.frameUrl || (sender && sender.url) || '' });
+          if (Array.isArray(msg.mediaUrls)) {
+            for (const u of msg.mediaUrls) {
+              recordMediaCandidate(tabId, {
+                url: u,
+                frameId,
+                referer: msg.frameUrl || (sender && sender.url) || '',
+                documentUrl: msg.frameUrl || (sender && sender.url) || '',
+                ts: Date.now(),
+              });
+            }
+          }
+          if (Array.isArray(msg.subtitles)) {
+            for (const s of msg.subtitles) {
+              if (s && s.url) {
+                recordSubtitleCandidate(tabId, {
+                  url: s.url,
+                  lang: s.lang || '',
+                  name: s.name || '',
+                  ext: s.ext || '',
+                  verifiedSubtitle: true,
+                  frameId,
+                  ts: Date.now(),
+                });
+              }
+            }
+          }
+          scheduleSessionSave();
+        }
+        sendResponse({ ok: true });
+        return;
+      }
+      if (msg.type === 'sdm-detected-subtitle') {
+        const tabId = sender && sender.tab && sender.tab.id;
+        const frameId = sender && typeof sender.frameId === 'number' ? sender.frameId : 0;
+        if (typeof tabId === 'number' && tabId >= 0 && V.isCapturableUrl(msg.url)) {
+          if (msg.ignore) {
+            removeSubtitleCandidate(tabId, msg.url);
+          } else {
+            recordSubtitleCandidate(tabId, {
+              url: msg.url,
+              ext: msg.ext || '',
+              lang: msg.lang || '',
+              name: msg.name || '',
+              verifiedSubtitle: true,
+              frameId,
+              ts: Date.now(),
+            });
+          }
+        }
+        sendResponse({ ok: true });
+        return;
+      }
+      if (msg.type === 'sdm-detected-manifest') {
+        const tabId = sender && sender.tab && sender.tab.id;
+        const frameId = sender && typeof sender.frameId === 'number' ? sender.frameId : 0;
+        if (typeof tabId === 'number' && tabId >= 0 && V.isCapturableUrl(msg.url)) {
+          let fMap = frameMeta.get(tabId);
+          if (!fMap) {
+            fMap = new Map();
+            frameMeta.set(tabId, fMap);
+            pruneOldest(frameMeta, MAX_TRACKED_TABS);
+          }
+          if (msg.title || msg.frameUrl) {
+            fMap.set(frameId, { title: msg.title || '', url: msg.frameUrl || (sender && sender.url) || '' });
+          }
+          const hdrs = recentUrlHeaders.get(tabId + '\n' + msg.url);
+          const fallbackDoc = msg.frameUrl || (sender && sender.url) || '';
+          recordMediaCandidate(tabId, {
+            url: msg.url,
+            kind: msg.kind === 'dash' ? 'dash' : 'hls',
+            verifiedManifest: true,
+            isMaster: !!msg.isMaster,
+            frameId: hdrs && typeof hdrs.frameId === 'number' ? hdrs.frameId : frameId,
+            referer: (hdrs && hdrs.referer) || fallbackDoc,
+            origin: (hdrs && hdrs.origin) || '',
+            documentUrl: (hdrs && hdrs.documentUrl) || fallbackDoc,
+            ts: Date.now(),
+          });
+        }
         sendResponse({ ok: true });
         return;
       }
@@ -303,11 +769,12 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
     V.syncExtractors().catch(() => {});
     try {
       api.contextMenus.removeAll(() => {
+        swallowError();
         api.contextMenus.create({
           id: 'sdm-download',
           title: 'Download with SDM',
           contexts: ['page', 'link', 'video', 'audio', 'image'],
-        });
+        }, swallowError);
       });
     } catch (_) { /* menus unavailable */ }
   }
@@ -315,16 +782,32 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
   if (api.runtime.onStartup) api.runtime.onStartup.addListener(setupMenu);
 
   if (api.contextMenus && api.contextMenus.onClicked) {
-    api.contextMenus.onClicked.addListener((info, tab) => {
+    api.contextMenus.onClicked.addListener(async (info, tab) => {
       if (info.menuItemId !== 'sdm-download') return;
       if (tab && tab.incognito) return;
       const target = [info.linkUrl, info.srcUrl, info.pageUrl].find(V.isCapturableUrl);
-      if (target) {
-        V.captureLink(target, info.pageUrl, {
-          incognito: Boolean(tab && tab.incognito),
-          openDialog: target === info.pageUrl || V.isSupportedVideoPage(target),
-        }).catch(() => {});
+      if (!target) return;
+      if (target === info.pageUrl && !V.isSupportedVideoPage(target) && tab && typeof tab.id === 'number') {
+        await mediaReady.catch(() => {});
+        const best = V.pickBestMedia(tabMedia.get(tab.id));
+        if (best) {
+          const titleHint = resolveTitleHint(tab, best);
+          V.openInSdm(best.url, {
+            incognito: false,
+            referrer: best.referer || best.documentUrl || tab.url,
+            origin: best.origin || '',
+            cookieUrl: best.referer || best.documentUrl || '',
+            filename: titleHint,
+            media: true,
+            subtitles: subtitlesForTab(tab.id),
+          }).catch(() => {});
+          return;
+        }
       }
+      V.captureLink(target, info.pageUrl, {
+        incognito: false,
+        openDialog: target === info.pageUrl || V.isSupportedVideoPage(target) || V.isStreamManifestUrl(target),
+      }).catch(() => {});
     });
   }
 })();

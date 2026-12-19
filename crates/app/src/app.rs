@@ -10,7 +10,7 @@
 use crate::format::*;
 use crate::store::{self, Saved, Settings};
 use crate::{
-    DownloadItem, ExtState, MainWindow, ResizeDir, Status, Theme, ToolItem, ToolState, UpdateState, VideoDialogWindow,
+    DownloadItem, ExtState, MainWindow, ResizeDir, Status, Theme, ToolItem, ToolState, UpdateState, VideoAudioItem, VideoDialogWindow,
     VideoQualityOption, VideoSubtitleItem, install, ipc, sys, tools, update, ytdlp,
 };
 use engine::{CancellationToken, Outcome, RateLimiter, Stats, Target};
@@ -331,7 +331,7 @@ impl Item {
                     ),
                     Some(ytdlp::phase::MERGING) => (
                         String::new(),
-                        job.phase.as_ref().and_then(|p| p.status_text()).unwrap_or_else(|| "Finalizing file…".into()),
+                        job.phase.as_ref().and_then(|p| p.status_text()).unwrap_or_else(|| "Packaging video…".into()),
                     ),
                     _ => {
                         let detail = if job.pausing {
@@ -522,6 +522,8 @@ struct VideoDialogState {
     phase: Arc<ytdlp::phase::Phase>,
     cancel: CancellationToken,
     headers: Vec<(String, String)>,
+    title_hint: Option<String>,
+    sub_hints: Vec<ipc::SubtitleHint>,
     inspection: Option<ytdlp::VideoInspection>,
     thumb: Option<Arc<ytdlp::ThumbData>>,
 }
@@ -843,9 +845,14 @@ impl VideoUi {
     delegate_video_set!(set_video_dialog_duration, SharedString);
     delegate_video_set!(set_video_dialog_live_badge, SharedString);
     delegate_video_set!(set_video_dialog_thumbnail, slint::Image);
+    delegate_video_set!(set_video_dialog_show_audio, bool);
+    delegate_video_set!(set_video_dialog_audio_selected_count, i32);
     delegate_video_set!(set_video_dialog_show_subtitles, bool);
+    delegate_video_set!(set_video_dialog_subtitle_selected_count, i32);
     delegate_video_get!(get_video_dialog_qualities, ModelRc<VideoQualityOption>);
     delegate_video_set!(set_video_dialog_qualities, ModelRc<VideoQualityOption>);
+    delegate_video_get!(get_video_dialog_audios, ModelRc<VideoAudioItem>);
+    delegate_video_set!(set_video_dialog_audios, ModelRc<VideoAudioItem>);
     delegate_video_get!(get_video_dialog_subtitles, ModelRc<VideoSubtitleItem>);
     delegate_video_set!(set_video_dialog_subtitles, ModelRc<VideoSubtitleItem>);
     delegate_video_get!(get_video_dialog_selected_quality, i32);
@@ -884,7 +891,7 @@ fn invoke_ui<T: Send + 'static>(f: impl FnOnce(&mut Ctl) -> T + Send + 'static, 
 /// UI thread before accepting, then commit on the UI thread with the already-open stream.
 fn dispatch_ipc(msg: ipc::Message, rt: &tokio::runtime::Handle, client: &engine::Client) -> ipc::Reply {
     let pre_probed = if msg.source == Some(ipc::Source::Extension)
-        && let ipc::Request::Add { ref url, ref headers, ref filename, intercept: true, verified: false, open_dialog: false } = msg.req
+        && let ipc::Request::Add { ref url, ref headers, ref filename, intercept: true, verified: false, open_dialog: false, .. } = msg.req
     {
         let u = url.clone();
         match invoke_ui(move |c| c.needs_intercept_probe(&u), Duration::from_secs(4)) {
@@ -1403,6 +1410,8 @@ impl Ctl {
         vw.on_inspect_video(|u| with_ctl(move |c| c.reopen_current_video_dialog(&u)));
         vw.on_retry_video_with_browser(|idx| with_ctl(move |c| c.retry_video_with_browser(idx)));
         vw.on_pick_video_cookies_file(|| with_ctl(|c| c.pick_video_cookies_file()));
+        vw.on_toggle_video_audio(|idx| with_ctl(move |c| c.toggle_video_audio(idx)));
+        vw.on_set_all_video_audio(|v| with_ctl(move |c| c.set_all_video_audio(v)));
         vw.on_toggle_video_subtitle(|idx| with_ctl(move |c| c.toggle_video_subtitle(idx)));
         vw.on_set_all_video_subtitles(|v| with_ctl(move |c| c.set_all_video_subtitles(v)));
         vw.on_submit_video_dialog(|| with_ctl(|c| c.submit_video_dialog()));
@@ -1434,15 +1443,27 @@ impl Ctl {
     }
 
     fn reopen_current_video_dialog(&mut self, url: &str) {
-        let headers = self.video_inspect.as_ref().map(|s| s.headers.clone()).unwrap_or_default();
-        self.open_video_dialog_target(url, headers, self.video_win_open, true);
+        let (headers, title_hint, sub_hints) = self
+            .video_inspect
+            .as_ref()
+            .map(|s| (s.headers.clone(), s.title_hint.clone(), s.sub_hints.clone()))
+            .unwrap_or_default();
+        self.open_video_dialog_target(url, headers, title_hint, sub_hints, self.video_win_open, true);
     }
 
     fn open_video_dialog(&mut self, url: &str) {
-        self.open_video_dialog_target(url, Vec::new(), false, false);
+        self.open_video_dialog_target(url, Vec::new(), None, Vec::new(), false, false);
     }
 
-    fn open_video_dialog_target(&mut self, url: &str, headers: Vec<(String, String)>, standalone: bool, force: bool) {
+    fn open_video_dialog_target(
+        &mut self,
+        url: &str,
+        headers: Vec<(String, String)>,
+        title_hint: Option<String>,
+        sub_hints: Vec<ipc::SubtitleHint>,
+        standalone: bool,
+        force: bool,
+    ) {
         let url = url.trim();
         if !is_http_link(url) {
             if !standalone {
@@ -1476,11 +1497,14 @@ impl Ctl {
         let phase = Arc::new(ytdlp::phase::Phase::new(ytdlp::phase::EXTRACTING));
         phase.set_step("video", "Fetching video info");
         let cancel = CancellationToken::new();
+        let title_hint = title_hint.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
         self.video_inspect = Some(VideoDialogState {
             seq,
             phase: phase.clone(),
             cancel: cancel.clone(),
             headers: headers.clone(),
+            title_hint: title_hint.clone(),
+            sub_hints,
             inspection: None,
             thumb: None,
         });
@@ -1513,13 +1537,17 @@ impl Ctl {
         target.set_video_dialog_status(phase.status_text().unwrap_or_default().into());
         target.set_video_dialog_error(SharedString::new());
         target.set_video_dialog_auth_required(false);
-        target.set_video_dialog_title(SharedString::new());
+        target.set_video_dialog_title(title_hint.as_deref().unwrap_or_default().into());
         target.set_video_dialog_extractor(SharedString::new());
         target.set_video_dialog_duration(SharedString::new());
         target.set_video_dialog_live_badge(SharedString::new());
         target.set_video_dialog_thumbnail(slint::Image::default());
+        target.set_video_dialog_show_audio(false);
+        target.set_video_dialog_audio_selected_count(0);
         target.set_video_dialog_show_subtitles(false);
+        target.set_video_dialog_subtitle_selected_count(0);
         target.set_video_dialog_qualities(ModelRc::new(VecModel::default()));
+        target.set_video_dialog_audios(ModelRc::new(VecModel::default()));
         target.set_video_dialog_subtitles(ModelRc::new(VecModel::default()));
         target.set_video_dialog_selected_quality(0);
         target.set_video_dialog_tab(0);
@@ -1599,7 +1627,7 @@ impl Ctl {
         ui.set_video_dialog_loading(false);
         ui.set_video_dialog_status(SharedString::new());
         self.refresh_tools_from_disk();
-        let info = match res {
+        let mut info = match res {
             Ok(Some(info)) => info,
             Ok(None) => return,
             Err(e) => {
@@ -1613,6 +1641,17 @@ impl Ctl {
             ytdlp::cache_cookie_for_url(&info.url, resolved);
         }
         let Some(state) = self.video_inspect.as_mut().filter(|s| s.seq == seq) else { return };
+        ytdlp::merge_subtitle_hints(&mut info.subtitles, &state.sub_hints);
+        if let Some(ref hint) = state.title_hint
+            && ytdlp::should_apply_title_hint(&info.title, &info.url)
+        {
+            info.title = hint.clone();
+            for q in &mut info.qualities {
+                if let Some(pre) = q.pre_extract.as_mut() {
+                    Arc::make_mut(pre).title = hint.clone();
+                }
+            }
+        }
 
         ui.set_video_dialog_title(info.title.as_str().into());
         ui.set_video_dialog_extractor(info.extractor.as_str().into());
@@ -1629,10 +1668,18 @@ impl Ctl {
                 })
                 .collect::<Vec<_>>(),
         );
+        let (audio_rows, show_audio) = build_audio_rows(&info.audio_tracks);
+        let audio_selected = audio_rows.iter().filter(|a| a.selected).count() as i32;
+        let a_model = VecModel::from(audio_rows);
         let (sub_rows, show_subtitles) = build_subtitle_rows(&info.subtitles);
+        let sub_selected = sub_rows.iter().filter(|s| s.selected).count() as i32;
         let s_model = VecModel::from(sub_rows);
+        ui.set_video_dialog_show_audio(show_audio);
+        ui.set_video_dialog_audio_selected_count(audio_selected);
         ui.set_video_dialog_show_subtitles(show_subtitles);
+        ui.set_video_dialog_subtitle_selected_count(sub_selected);
         ui.set_video_dialog_qualities(ModelRc::new(q_model));
+        ui.set_video_dialog_audios(ModelRc::new(a_model));
         ui.set_video_dialog_subtitles(ModelRc::new(s_model));
 
         let need_thumb = state.thumb.is_none();
@@ -1692,6 +1739,32 @@ impl Ctl {
         }
     }
 
+    fn toggle_video_audio(&self, idx: i32) {
+        let Some(ui) = self.dialog_target() else { return };
+        let model = ui.get_video_dialog_audios();
+        let i = idx as usize;
+        if let Some(mut row) = model.row_data(i) {
+            row.selected = !row.selected;
+            model.set_row_data(i, row);
+            let cnt = (0..model.row_count()).filter(|&k| model.row_data(k).is_some_and(|r| r.selected)).count() as i32;
+            ui.set_video_dialog_audio_selected_count(cnt);
+        }
+    }
+
+    fn set_all_video_audio(&self, selected: bool) {
+        let Some(ui) = self.dialog_target() else { return };
+        let model = ui.get_video_dialog_audios();
+        for i in 0..model.row_count() {
+            if let Some(mut row) = model.row_data(i)
+                && row.selected != selected
+            {
+                row.selected = selected;
+                model.set_row_data(i, row);
+            }
+        }
+        ui.set_video_dialog_audio_selected_count(if selected { model.row_count() as i32 } else { 0 });
+    }
+
     fn toggle_video_subtitle(&self, idx: i32) {
         let Some(ui) = self.dialog_target() else { return };
         let model = ui.get_video_dialog_subtitles();
@@ -1699,6 +1772,8 @@ impl Ctl {
         if let Some(mut row) = model.row_data(i) {
             row.selected = !row.selected;
             model.set_row_data(i, row);
+            let cnt = (0..model.row_count()).filter(|&k| model.row_data(k).is_some_and(|r| r.selected)).count() as i32;
+            ui.set_video_dialog_subtitle_selected_count(cnt);
         }
     }
 
@@ -1713,6 +1788,7 @@ impl Ctl {
                 model.set_row_data(i, row);
             }
         }
+        ui.set_video_dialog_subtitle_selected_count(if selected { model.row_count() as i32 } else { 0 });
     }
 
     fn cancel_video_dialog(&mut self) {
@@ -1747,6 +1823,19 @@ impl Ctl {
         let Some(q) = info.qualities.get(q_idx) else { return };
 
         let embed_subs = true;
+        let audio_model = dialog.get_video_dialog_audios();
+        let mut selected_audios: Vec<ytdlp::VideoAudioEntry> = info
+            .audio_tracks
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| audio_model.row_data(*idx).is_some_and(|r| r.selected))
+            .map(|(_, a)| a.clone())
+            .collect();
+        if selected_audios.is_empty() && !info.audio_tracks.is_empty() {
+            let fallback = info.audio_tracks.iter().find(|a| a.is_default).unwrap_or(&info.audio_tracks[0]);
+            selected_audios.push(fallback.clone());
+        }
+        let (pre_extract, format_expr, _resolved_ext) = ytdlp::apply_selected_audio(q, &selected_audios);
         let subs_model = dialog.get_video_dialog_subtitles();
         let mut selected_subs = Vec::new();
         for (idx, sub_entry) in info.subtitles.iter().enumerate() {
@@ -1784,11 +1873,6 @@ impl Ctl {
         let from_standalone = self.video_win_open;
         if from_standalone {
             self.video_win_open = false;
-            if !matches!(ui.get_page(), 0 | 1) {
-                ui.set_page(0);
-                ui.invoke_page_changed(0);
-            }
-            self.raise();
             if let Some(vw) = &self.video_win {
                 let _ = vw.hide();
             }
@@ -1799,6 +1883,9 @@ impl Ctl {
         let want_key = ytdlp::dedupe_key(&info.url);
         if let Some(i) = self.items.iter().position(|it| !matches!(it.state, State::Done { .. }) && Self::same_target(it, &info.url, Some(&want_key))) {
             if self.items[i].job().is_some() {
+                if from_standalone {
+                    self.raise();
+                }
                 self.toast("That download is already in your list");
                 return;
             }
@@ -1817,6 +1904,13 @@ impl Ctl {
                 self.items[i].headers = state.headers;
             }
             self.start(i);
+            if from_standalone {
+                if !matches!(ui.get_page(), 0 | 1) {
+                    ui.set_page(0);
+                    ui.invoke_page_changed(0);
+                }
+                self.raise();
+            }
             self.toast("Resuming download");
             return;
         }
@@ -1833,9 +1927,9 @@ impl Ctl {
             done: 0,
             conns,
             video_quality: Some(0),
-            video_format: Some(q.format_expr.clone()),
+            video_format: Some(format_expr),
             video_prefs: Some(prefs),
-            video_pre_extract: q.pre_extract.clone(),
+            video_pre_extract: pre_extract,
             video_thumb: thumb,
             video_fallback_tried: false,
             headers: state.headers,
@@ -1858,7 +1952,15 @@ impl Ctl {
         } else {
             self.toast("Added to the queue");
         }
-        self.refresh_stats();
+        if from_standalone {
+            if !matches!(ui.get_page(), 0 | 1) {
+                ui.set_page(0);
+                ui.invoke_page_changed(0);
+            }
+            self.raise();
+        } else {
+            self.refresh_stats();
+        }
         self.save_soon();
     }
 
@@ -2135,11 +2237,11 @@ impl Ctl {
                 self.quit();
                 ipc::Reply::ok()
             }
-            ipc::Request::Add { url, headers, filename, intercept: _, verified: _, open_dialog } => {
+            ipc::Request::Add { url, headers, filename, intercept: _, verified: _, open_dialog, media, subtitles } => {
                 let trimmed = url.trim();
                 let is_video = ytdlp::is_video_url(trimmed);
-                if from_extension && open_dialog && is_video {
-                    self.open_video_dialog_target(trimmed, headers.into_iter().collect(), true, false);
+                if from_extension && open_dialog && (is_video || media) {
+                    self.open_video_dialog_target(trimmed, headers.into_iter().collect(), filename, subtitles, true, false);
                     return ipc::Reply::ok();
                 }
                 // Chrome restores interrupted downloads when it starts after a
@@ -2960,6 +3062,8 @@ impl App {
             on_inspect_video => |c, url| c.open_video_dialog(&url);
             on_retry_video_with_browser => |c, idx| c.retry_video_with_browser(idx);
             on_pick_video_cookies_file => |c| c.pick_video_cookies_file();
+            on_toggle_video_audio => |c, idx| c.toggle_video_audio(idx);
+            on_set_all_video_audio => |c, v| c.set_all_video_audio(v);
             on_toggle_video_subtitle => |c, idx| c.toggle_video_subtitle(idx);
             on_set_all_video_subtitles => |c, v| c.set_all_video_subtitles(v);
             on_submit_video_dialog => |c| c.submit_video_dialog();
@@ -3080,6 +3184,27 @@ impl App {
     pub fn video_dialog_seq(&self) -> u64 {
         self.ctl.borrow().video_seq
     }
+}
+
+/// Builds UI audio rows when multiple distinct audio tracks exist, pre-selecting the default track.
+fn build_audio_rows(audios: &[ytdlp::VideoAudioEntry]) -> (Vec<VideoAudioItem>, bool) {
+    if audios.len() < 2 {
+        return (Vec::new(), false);
+    }
+    let default_idx = audios.iter().position(|a| a.is_default).unwrap_or(0);
+    let rows = audios
+        .iter()
+        .enumerate()
+        .map(|(idx, a)| VideoAudioItem {
+            lang: a.lang.as_str().into(),
+            name: a.name.as_str().into(),
+            detail: a.detail.as_str().into(),
+            size: a.size.as_str().into(),
+            is_default: a.is_default,
+            selected: idx == default_idx,
+        })
+        .collect();
+    (rows, true)
 }
 
 /// Builds UI subtitle rows, pre-selecting English (or the first track if no English track exists).
@@ -3282,8 +3407,8 @@ mod tests {
         assert_eq!(it.row().detail, "Solving stream signature…");
 
         phase.set_stage(ytdlp::phase::MERGING);
-        phase.set_step("merge", "Finalizing file");
-        assert_eq!(it.row().detail, "Finalizing file…");
+        phase.set_step("merge", "Converting stream to MP4");
+        assert_eq!(it.row().detail, "Converting stream to MP4…");
 
         phase.set_stage(ytdlp::phase::IDLE);
         phase.set_step("playlist", "Fetching stream playlist");
