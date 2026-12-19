@@ -3,9 +3,158 @@
 use crate::Error;
 use crate::probe::Probe;
 use serde::{Deserialize, Serialize};
-use std::fs::File;
-use std::io::{ErrorKind, Write};
+use std::collections::HashSet;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+
+/// Sentinel written into SDM-owned `.part.lock` files so SDM never modifies or
+/// deletes an unrelated pre-existing file that happens to share the `.part.lock` name.
+const LOCK_MAGIC: &[u8] = b"SDM-LOCK-v1\n";
+
+fn has_lock_magic(file: &mut File) -> std::io::Result<bool> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut buf = [0u8; 32];
+    let mut n = 0usize;
+    while n < buf.len() {
+        let r = file.read(&mut buf[n..])?;
+        if r == 0 {
+            break;
+        }
+        n += r;
+    }
+    Ok(&buf[..n] == LOCK_MAGIC)
+}
+
+/// Process-local registry of active `.part.lock` canonical keys so two concurrent
+/// tasks in the same process never collide even on filesystems with per-process locks.
+static ACTIVE_LOCKS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Exclusive lock held for the lifetime of an active download.
+/// Combines an in-process registry with an OS advisory exclusive file lock
+/// (`File::try_lock`), so locks are released automatically on drop, cancel, or crash.
+/// Only creates new lockfiles or adopts stale files bearing [`LOCK_MAGIC`].
+struct ActiveLock {
+    key: PathBuf,
+    path: PathBuf,
+    file: Option<File>,
+}
+
+impl ActiveLock {
+    fn try_acquire(dir: &Path, dest: &Path) -> std::io::Result<Option<Self>> {
+        let path = with_suffix(dest, ".part.lock");
+        let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let key = match path.file_name() {
+            Some(name) => canon_dir.join(name),
+            None => path.clone(),
+        };
+        {
+            let mut active = ACTIVE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+            if !active.insert(key.clone()) {
+                return Ok(None);
+            }
+        }
+        let open_and_lock = || -> std::io::Result<Option<File>> {
+            for _ in 0..4 {
+                match OpenOptions::new().create_new(true).read(true).write(true).open(&path) {
+                    Ok(mut f) => match f.try_lock() {
+                        Ok(()) => {
+                            if let Err(e) = f.write_all(LOCK_MAGIC).and_then(|()| f.flush()) {
+                                #[cfg(unix)]
+                                {
+                                    let _ = std::fs::remove_file(&path);
+                                    drop(f);
+                                }
+                                #[cfg(not(unix))]
+                                {
+                                    drop(f);
+                                    let _ = std::fs::remove_file(&path);
+                                }
+                                return Err(e);
+                            }
+                            return Ok(Some(f));
+                        }
+                        Err(TryLockError::WouldBlock) => return Ok(None),
+                        Err(TryLockError::Error(e)) => return Err(e),
+                    },
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                        // Probe read-only first so unrelated/read-only files are never touched.
+                        match File::open(&path) {
+                            Ok(mut ro) => {
+                                if !has_lock_magic(&mut ro).unwrap_or(false) {
+                                    return Ok(None);
+                                }
+                            }
+                            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                            Err(_) => return Ok(None),
+                        }
+                        let mut f = match OpenOptions::new().read(true).write(true).open(&path) {
+                            Ok(f) => f,
+                            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                            Err(_) => return Ok(None),
+                        };
+                        match f.try_lock() {
+                            Ok(()) => {
+                                if has_lock_magic(&mut f)? {
+                                    return Ok(Some(f));
+                                }
+                                // Content is no longer an SDM lockfile: leave it untouched.
+                                return Ok(None);
+                            }
+                            Err(TryLockError::WouldBlock) => return Ok(None),
+                            Err(TryLockError::Error(e)) => return Err(e),
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(None)
+        };
+        match open_and_lock() {
+            Ok(Some(file)) => Ok(Some(Self { key, path, file: Some(file) })),
+            Ok(None) => {
+                ACTIVE_LOCKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+                Ok(None)
+            }
+            Err(e) => {
+                ACTIVE_LOCKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+                Err(e)
+            }
+        }
+    }
+}
+
+impl Drop for ActiveLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // Remove only if `self.path` still refers to the exact same inode we hold
+            // locked, so an externally renamed/replaced file at `self.path` is never deleted.
+            if let Some(ref f) = self.file
+                && let (Ok(fm), Ok(pm)) = (f.metadata(), std::fs::symlink_metadata(&self.path))
+                && fm.dev() == pm.dev()
+                && fm.ino() == pm.ino()
+            {
+                let _ = std::fs::remove_file(&self.path);
+            }
+            drop(self.file.take());
+        }
+        #[cfg(not(unix))]
+        {
+            drop(self.file.take());
+            if let Ok(mut f) = OpenOptions::new().read(true).write(true).open(&self.path)
+                && f.try_lock().is_ok()
+                && has_lock_magic(&mut f).unwrap_or(false)
+            {
+                drop(f);
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+        ACTIVE_LOCKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+    }
+}
 
 #[derive(Serialize, Deserialize, Clone)]
 pub(crate) struct Meta {
@@ -33,6 +182,8 @@ pub(crate) struct Paths {
     pub meta: PathBuf,
     /// The resume file found at `meta`, if any.
     pub saved: Option<Meta>,
+    /// Exclusive lock held for the lifetime of this active download.
+    _lock: Option<ActiveLock>,
 }
 
 fn with_suffix(p: &Path, suffix: &str) -> PathBuf {
@@ -49,20 +200,61 @@ impl Paths {
     pub fn at(dest: PathBuf) -> Self {
         let (part, meta) = (with_suffix(&dest, ".part"), with_suffix(&dest, ".part.json"));
         let saved = read_meta(&meta);
-        Self { dest, part, meta, saved }
+        Self { dest, part, meta, saved, _lock: None }
     }
 }
 
+/// Validate remaining `[start, end)` resume segments against `total`.
+/// Dynamic segment splitting can leave segments out of order, so we sort them
+/// before checking bounds, overlaps, and aggregate remaining size.
+pub(crate) fn validate_segments(segs: &[[u64; 2]], total: u64) -> Option<Vec<[u64; 2]>> {
+    if total == 0 && !segs.is_empty() {
+        return None;
+    }
+    let mut sorted = segs.to_vec();
+    for &[s, e] in &sorted {
+        if s >= e || e > total {
+            return None;
+        }
+    }
+    sorted.sort_unstable_by_key(|s| (s[0], s[1]));
+    for w in sorted.windows(2) {
+        if w[0][1] > w[1][0] {
+            return None;
+        }
+    }
+    let mut sum = 0u64;
+    for &[s, e] in &sorted {
+        sum = sum.checked_add(e - s)?;
+    }
+    if sum > total {
+        return None;
+    }
+    Some(sorted)
+}
+
 /// The file `url` downloads into: the name it already owns (resume), else the
-/// first free "name (N).ext". A new name is reserved by creating its resume file
-/// atomically, so two downloads never write to the same file.
+/// first free "name (N).ext". Holds an exclusive lock for the lifetime of the
+/// returned [`Paths`], preventing concurrent downloads of the same URL from
+/// colliding on the same `.part` file.
 pub(crate) fn claim(dir: &Path, url: &str, filename: &str) -> std::io::Result<Paths> {
     let (stem, ext) = match filename.rfind('.') {
         Some(i) if i > 0 => (&filename[..i], &filename[i..]),
         _ => (filename, ""),
     };
     for n in 0u32.. {
-        let p = Paths::at(dir.join(if n == 0 { filename.to_string() } else { format!("{stem} ({n}){ext}") }));
+        let dest = dir.join(if n == 0 { filename.to_string() } else { format!("{stem} ({n}){ext}") });
+        let meta_path = with_suffix(&dest, ".part.json");
+        let part_path = with_suffix(&dest, ".part");
+        // Fast skip for already-finished or foreign partial files without creating a lockfile.
+        if !meta_path.exists() && (dest.exists() || part_path.exists()) {
+            continue;
+        }
+        let Some(lock) = ActiveLock::try_acquire(dir, &dest)? else {
+            continue;
+        };
+        let mut p = Paths::at(dest);
+        p._lock = Some(lock);
         if p.saved.as_ref().is_some_and(|m| m.url == url) {
             return Ok(p);
         }
@@ -97,8 +289,8 @@ pub(crate) async fn save_meta(path: &Path, meta: &Meta) -> Result<(), Error> {
     Ok(())
 }
 
-fn next_free_dest(dest: &Path) -> PathBuf {
-    if !dest.exists() {
+fn numbered_candidate(dest: &Path, n: u32) -> PathBuf {
+    if n == 0 {
         return dest.to_path_buf();
     }
     let dir = dest.parent().unwrap_or_else(|| Path::new("."));
@@ -107,10 +299,117 @@ fn next_free_dest(dest: &Path) -> PathBuf {
         Some(i) if i > 0 => (&fname[..i], &fname[i..]),
         _ => (fname, ""),
     };
-    for n in 1u32.. {
-        let candidate = dir.join(format!("{stem} ({n}){ext}"));
-        if !candidate.exists() {
-            return candidate;
+    dir.join(format!("{stem} ({n}){ext}"))
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn rename_noreplace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    const AT_FDCWD: i32 = -100;
+    const RENAME_NOREPLACE: u32 = 1;
+    unsafe extern "C" {
+        fn renameat2(
+            olddirfd: i32,
+            oldpath: *const std::ffi::c_char,
+            newdirfd: i32,
+            newpath: *const std::ffi::c_char,
+            flags: u32,
+        ) -> i32;
+    }
+    let src_c = CString::new(src.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(ErrorKind::InvalidInput, "interior NUL in source path"))?;
+    let dst_c = CString::new(dst.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(ErrorKind::InvalidInput, "interior NUL in destination path"))?;
+    // SAFETY: `src_c` and `dst_c` are valid NUL-terminated strings alive for the duration of the syscall.
+    if unsafe { renameat2(AT_FDCWD, src_c.as_ptr(), AT_FDCWD, dst_c.as_ptr(), RENAME_NOREPLACE) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn rename_noreplace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    const RENAME_EXCL: u32 = 0x0000_0004;
+    unsafe extern "C" {
+        fn renamex_np(from: *const std::ffi::c_char, to: *const std::ffi::c_char, flags: u32) -> i32;
+    }
+    let src_c = CString::new(src.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(ErrorKind::InvalidInput, "interior NUL in source path"))?;
+    let dst_c = CString::new(dst.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(ErrorKind::InvalidInput, "interior NUL in destination path"))?;
+    // SAFETY: `src_c` and `dst_c` are valid NUL-terminated strings alive for the duration of the call.
+    if unsafe { renamex_np(src_c.as_ptr(), dst_c.as_ptr(), RENAME_EXCL) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn rename_noreplace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    unsafe extern "system" {
+        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    }
+    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
+    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: `src_w` and `dst_w` are NUL-terminated UTF-16 strings alive for the call.
+    // flags = 0 omits MOVEFILE_REPLACE_EXISTING so existing files fail atomically with AlreadyExists.
+    if unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), 0) } != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos", windows)))]
+fn rename_noreplace(_src: &Path, _dst: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(ErrorKind::Unsupported, "atomic no-overwrite rename unsupported"))
+}
+
+fn is_noreplace_unsupported(e: &std::io::Error) -> bool {
+    if e.kind() == ErrorKind::Unsupported {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(code) = e.raw_os_error() {
+        // EINVAL (22), ENOSYS (38 on Linux), ENOTSUP/EOPNOTSUPP (45 on macOS, 95 on Linux)
+        return matches!(code, 22 | 38 | 45 | 95);
+    }
+    false
+}
+
+/// Atomically place `part` at `dest` or a numbered sibling without overwriting
+/// any existing file. Uses the OS's atomic no-overwrite rename (`renameat2` /
+/// `renamex_np` / `MoveFileExW`), falling back only to atomic `hard_link` +
+/// `remove_file` when the filesystem does not support no-overwrite rename.
+/// Never falls back to a racy check-then-rename.
+fn move_no_overwrite(part: &Path, dest: &Path) -> std::io::Result<PathBuf> {
+    let mut use_hard_link = false;
+    for n in 0u32.. {
+        let candidate = numbered_candidate(dest, n);
+        if !use_hard_link {
+            match rename_noreplace(part, &candidate) {
+                Ok(()) => return Ok(candidate),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) if is_noreplace_unsupported(&e) => use_hard_link = true,
+                Err(e) => return Err(e),
+            }
+        }
+        match std::fs::hard_link(part, &candidate) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(part);
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
         }
     }
     unreachable!("some numbered path is free")
@@ -121,21 +420,33 @@ fn next_free_dest(dest: &Path) -> PathBuf {
 pub(crate) async fn finish(paths: &Paths) -> Result<crate::Outcome, Error> {
     let part = paths.part.clone();
     let dest = paths.dest.clone();
-    let final_dest = tokio::task::spawn_blocking(move || -> std::io::Result<PathBuf> {
-        let target = next_free_dest(&dest);
-        std::fs::rename(&part, &target)?;
-        Ok(target)
-    })
-    .await
-    .expect("finish rename")?;
+    let final_dest = tokio::task::spawn_blocking(move || move_no_overwrite(&part, &dest))
+        .await
+        .expect("finish rename")?;
     let _ = tokio::fs::remove_file(&paths.meta).await;
     Ok(crate::Outcome::Done(final_dest))
 }
 
-/// Delete the leftovers (`.part`, `.part.json`) of an unfinished download of `dest`.
+/// Delete the leftovers (`.part`, `.part.json`, and SDM-owned `.part.lock`) of an unfinished download of `dest`.
 pub fn discard(dest: &Path) {
     let _ = std::fs::remove_file(with_suffix(dest, ".part"));
     let _ = std::fs::remove_file(with_suffix(dest, ".part.json"));
+    let lock_path = with_suffix(dest, ".part.lock");
+    if let Ok(mut f) = OpenOptions::new().read(true).write(true).open(&lock_path)
+        && f.try_lock().is_ok()
+        && has_lock_magic(&mut f).unwrap_or(false)
+    {
+        #[cfg(unix)]
+        {
+            let _ = std::fs::remove_file(&lock_path);
+            drop(f);
+        }
+        #[cfg(not(unix))]
+        {
+            drop(f);
+            let _ = std::fs::remove_file(&lock_path);
+        }
+    }
 }
 
 /// Downloaded bytes and total size recorded in `<dest>.part.json`, if valid
@@ -144,11 +455,8 @@ pub fn saved_progress(dest: &Path) -> Option<(u64, u64)> {
     let paths = Paths::at(dest.to_path_buf());
     let meta = paths.saved?;
     let total = meta.total?;
-    let segs = meta.segments?;
+    let segs = validate_segments(&meta.segments?, total)?;
     if std::fs::metadata(&paths.part).ok()?.len() != total {
-        return None;
-    }
-    if !segs.iter().all(|s| s[0] < s[1] && s[1] <= total) {
         return None;
     }
     let left: u64 = segs.iter().map(|s| s[1] - s[0]).sum();
@@ -173,5 +481,64 @@ pub(crate) fn preallocate(f: &File, len: u64, dir: &Path) -> Result<(), Error> {
             Err(Error::DiskFull { need: len, free: fs4::available_space(dir).unwrap_or(0) })
         }
         Err(_) => Ok(f.set_len(len)?),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn move_no_overwrite_never_clobbers_existing_files_or_dirs() {
+        let dir = std::env::temp_dir().join(format!("sdm-move-noreplace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let dest = dir.join("clip.bin");
+        let part = dir.join("clip.bin.part");
+        std::fs::write(&dest, b"existing-file").unwrap();
+        std::fs::create_dir(dir.join("clip (1).bin")).unwrap();
+        std::fs::write(&part, b"new-download").unwrap();
+
+        let placed = move_no_overwrite(&part, &dest).unwrap();
+        assert_eq!(placed, dir.join("clip (2).bin"));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"existing-file");
+        assert!(dir.join("clip (1).bin").is_dir());
+        assert_eq!(std::fs::read(&placed).unwrap(), b"new-download");
+        assert!(!part.exists());
+
+        // Missing source must propagate NotFound rather than falling back.
+        let err = move_no_overwrite(&dir.join("missing.part"), &dest).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn active_lock_does_not_delete_externally_replaced_lock_file() {
+        let dir = std::env::temp_dir().join(format!("sdm-lock-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let dest = dir.join("clip.bin");
+        let lock_path = with_suffix(&dest, ".part.lock");
+        let moved_path = dir.join("clip.bin.part.lock.old");
+
+        let lock = ActiveLock::try_acquire(&dir, &dest).unwrap().expect("should acquire lock");
+        assert!(lock_path.exists());
+
+        // Externally rename the active lockfile and place an unrelated file at the same path.
+        std::fs::rename(&lock_path, &moved_path).unwrap();
+        std::fs::write(&lock_path, b"replacement user file").unwrap();
+
+        drop(lock);
+        assert_eq!(
+            std::fs::read(&lock_path).unwrap(),
+            b"replacement user file",
+            "ActiveLock::drop must not delete a replacement file with a different inode"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -63,19 +63,70 @@ pub(crate) async fn probe_once(client: &Client, url: &str, headers: &HeaderMap) 
     parse_probe_response(url, headers, resp)
 }
 
+/// Parsed HTTP `Content-Range` header value (RFC 9110 §14.4, `bytes` unit).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContentRange {
+    /// `bytes <start>-<end>/<total|*>` with validated `start <= end` and `total.is_none_or(|t| end < t)`.
+    Satisfied { start: u64, end: u64, total: Option<u64> },
+    /// `bytes */<total>` (used in HTTP 416 Range Not Satisfiable).
+    Unsatisfied { total: u64 },
+}
+
+/// Parse an HTTP `Content-Range` header using the `bytes` unit.
+/// Rejects malformed values, reversed ranges (`start > end`), and out-of-bounds
+/// ranges (`end >= total`).
+pub fn parse_content_range(raw: &str) -> Option<ContentRange> {
+    let raw = raw.trim();
+    if raw.len() < 6 || !raw[..5].eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let rest = &raw[5..];
+    if !rest.chars().next()?.is_ascii_whitespace() {
+        return None;
+    }
+    let (range_part, total_part) = rest.trim_start().split_once('/')?;
+    let range_part = range_part.trim();
+    let total_part = total_part.trim();
+    if range_part == "*" {
+        let total = total_part.parse::<u64>().ok()?;
+        return Some(ContentRange::Unsatisfied { total });
+    }
+    let (start_s, end_s) = range_part.split_once('-')?;
+    let start = start_s.trim().parse::<u64>().ok()?;
+    let end = end_s.trim().parse::<u64>().ok()?;
+    if start > end {
+        return None;
+    }
+    let total = if total_part == "*" {
+        None
+    } else {
+        let t = total_part.parse::<u64>().ok()?;
+        if end >= t {
+            return None;
+        }
+        Some(t)
+    };
+    Some(ContentRange::Satisfied { start, end, total })
+}
+
 fn parse_probe_response(url: &str, headers: &HeaderMap, resp: Response) -> Result<Probe> {
     let status = resp.status();
     let h = resp.headers();
     let text = |name| h.get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
-    // "bytes 0-99/100" -> (Some(0), Some(100)); "bytes */0" -> (None, Some(0))
-    let range = text(CONTENT_RANGE).unwrap_or_default();
-    let range_total = range.rsplit('/').next().and_then(|s| s.trim().parse::<u64>().ok());
-    let range_start = range.strip_prefix("bytes ").and_then(|s| s.split('-').next()).and_then(|s| s.parse::<u64>().ok());
+    let parsed_range = text(CONTENT_RANGE).as_deref().and_then(parse_content_range);
 
     let (total, accepts_ranges, keep) = match status {
-        // 416 on "bytes=0-" means an empty file ("Content-Range: bytes */0").
-        StatusCode::RANGE_NOT_SATISFIABLE => (range_total.or(Some(0)), false, false),
-        StatusCode::PARTIAL_CONTENT => (range_total, range_total.is_some() && range_start == Some(0), true),
+        // 416 on "bytes=0-" is only a confirmed empty file when Content-Range is explicitly "bytes */0".
+        StatusCode::RANGE_NOT_SATISFIABLE => match parsed_range {
+            Some(ContentRange::Unsatisfied { total: 0 }) => (Some(0), false, false),
+            _ => return Err(Error::Http(status)),
+        },
+        // 206 on "bytes=0-" must start at byte 0 and carry a valid total length;
+        // never fall back to single-stream downloading a partial slice as complete.
+        StatusCode::PARTIAL_CONTENT => match parsed_range {
+            Some(ContentRange::Satisfied { start: 0, total: Some(t), .. }) => (Some(t), true, true),
+            _ => return Err(Error::WrongRange),
+        },
         s if s.is_success() => (resp.content_length(), false, true),
         s => return Err(Error::Http(s)),
     };
@@ -213,5 +264,20 @@ mod tests {
         assert_eq!(name_from_url("https://a.com/bad%zz%"), "bad%zz%");
         assert_eq!(name_from_url("https://a.com/file%€name.bin"), "file%€name.bin");
         assert_eq!(name_from_url("https://a.com/a%2Fb%3F.txt"), "a_b_.txt");
+    }
+
+    #[test]
+    fn content_range_parsing_validates_bounds_and_formats() {
+        assert_eq!(parse_content_range("bytes 0-99/100"), Some(ContentRange::Satisfied { start: 0, end: 99, total: Some(100) }));
+        assert_eq!(parse_content_range("BYTES 4-6/*"), Some(ContentRange::Satisfied { start: 4, end: 6, total: None }));
+        assert_eq!(parse_content_range("bytes */0"), Some(ContentRange::Unsatisfied { total: 0 }));
+        assert_eq!(parse_content_range("bytes */42"), Some(ContentRange::Unsatisfied { total: 42 }));
+        // Invalid or out-of-bounds values must be rejected.
+        assert_eq!(parse_content_range(""), None);
+        assert_eq!(parse_content_range("items 0-9/10"), None);
+        assert_eq!(parse_content_range("bytes 10-5/100"), None);
+        assert_eq!(parse_content_range("bytes 0-100/100"), None);
+        assert_eq!(parse_content_range("bytes 0-0/0"), None);
+        assert_eq!(parse_content_range("bytes */*"), None);
     }
 }

@@ -72,7 +72,8 @@ fn main() {
         saved(3, "Ambient Focus Mix 2026.flac", 312, 168, false, 0),
         saved(2, "design-assets-pack.zip", 86, 86, true, 240),
         saved(1, "Annual Report 2025.pdf", 14, 14, true, 3700),
-    ]);
+    ])
+    .unwrap();
 
     let ui = MainWindow::new().unwrap();
     let app = App::install(&ui, Config { data_dir: data.clone(), ipc: false }).unwrap();

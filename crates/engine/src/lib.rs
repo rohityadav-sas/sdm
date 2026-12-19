@@ -14,7 +14,7 @@ mod state;
 
 pub use error::Error;
 pub use limiter::RateLimiter;
-pub use probe::{name_from_url, sanitize};
+pub use probe::{ContentRange, name_from_url, parse_content_range, sanitize};
 pub use reqwest::header::HeaderMap;
 pub use reqwest::{Client, Error as HttpError, Response as HttpResponse, StatusCode, Url};
 pub use state::{discard, saved_progress};

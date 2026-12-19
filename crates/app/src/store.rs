@@ -1,5 +1,4 @@
 //! Settings and download history as small JSON files in the data directory.
-//! Only the UI thread reads or writes them.
 
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -131,15 +130,15 @@ pub fn load_settings(dir: &Path) -> Settings {
     read(&dir.join("settings.json")).unwrap_or_default()
 }
 
-pub fn save_settings(dir: &Path, s: &Settings) {
-    let _ = write_atomic(&dir.join("settings.json"), &serde_json::to_vec_pretty(s).expect("serializable"), false);
+pub fn save_settings(dir: &Path, s: &Settings) -> std::io::Result<()> {
+    write_atomic(&dir.join("settings.json"), &serde_json::to_vec_pretty(s).expect("serializable"), false)
 }
 
 pub fn load_history(dir: &Path) -> Vec<Saved> {
     read(&dir.join("downloads.json")).unwrap_or_default()
 }
 
-pub fn save_history(dir: &Path, items: &[Saved]) {
+pub fn save_history(dir: &Path, items: &[Saved]) -> std::io::Result<()> {
     // May contain session cookies: readable by the user only.
-    let _ = write_atomic(&dir.join("downloads.json"), &serde_json::to_vec(items).expect("serializable"), true);
+    write_atomic(&dir.join("downloads.json"), &serde_json::to_vec(items).expect("serializable"), true)
 }

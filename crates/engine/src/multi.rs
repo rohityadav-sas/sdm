@@ -6,8 +6,8 @@
 //! back and deciding to exit can never race: a segment always has an owner or
 //! is visible to a worker that will still look for work.
 
-use crate::probe::Probe;
-use crate::state::{Meta, Paths, check_space, finish, preallocate, save_meta};
+use crate::probe::{ContentRange, Probe, parse_content_range};
+use crate::state::{Meta, Paths, check_space, finish, preallocate, save_meta, validate_segments};
 use crate::{ConnGuard, Error, Outcome, RateLimiter, Request, Result, Stats};
 use reqwest::header::{CONTENT_RANGE, HeaderMap, IF_RANGE, RANGE, RETRY_AFTER};
 use reqwest::{Client, Response, StatusCode};
@@ -286,14 +286,15 @@ async fn attempt(ctx: &Ctx, i: usize, check_trickle: bool) -> Result<(), Fail> {
         s if s.is_client_error() && s != StatusCode::REQUEST_TIMEOUT => return Err(Fail::Fatal(Error::Http(s))),
         s => return Err(Fail::Retry(Error::Http(s))),
     }
-    let cr = resp.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok()).unwrap_or("");
-    let rest = cr.strip_prefix("bytes ");
-    let start = rest.and_then(|s| s.split('-').next()?.parse::<u64>().ok());
-    let cr_total = rest.and_then(|s| s.rsplit('/').next()?.trim().parse::<u64>().ok());
+    let Some(ContentRange::Satisfied { start, total: cr_total, .. }) =
+        resp.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok()).and_then(parse_content_range)
+    else {
+        return Err(Fail::Fatal(Error::WrongRange));
+    };
     if cr_total.is_some_and(|t| t != ctx.total) {
         return Err(Fail::Fatal(Error::FileChanged));
     }
-    if start != Some(pos) {
+    if start != pos {
         return Err(Fail::Fatal(Error::WrongRange));
     }
 
@@ -463,8 +464,8 @@ pub(crate) async fn run(
         .saved
         .as_ref()
         .filter(|m| m.matches(req.resume_key(), &p) && part_len == Some(total))
-        .and_then(|m| m.segments.clone())
-        .filter(|segs| segs.iter().all(|s| s[0] < s[1] && s[1] <= total));
+        .and_then(|m| m.segments.as_deref())
+        .and_then(|segs| validate_segments(segs, total));
     let conns = req.connections.clamp(1, 32);
     let (part, dir) = (paths.part.clone(), paths.dest.parent().map(|d| d.to_path_buf()).unwrap_or_default());
     let (file, segs) = tokio::task::spawn_blocking(move || -> Result<(File, Vec<Seg>)> {
@@ -560,9 +561,19 @@ pub(crate) async fn run(
     // Keep partial data and state even on FileChanged; the next probe discards it
     // only if the server's validators confirm the file really changed.
     // Stopping: make the data durable before the state that describes it.
+    // Never save resume metadata if syncing the partial file failed.
     let file = ctx.file.clone();
-    let _ = tokio::task::spawn_blocking(move || file.sync_data()).await;
-    save_meta(&paths.meta, &meta(&ctx)).await?;
+    match tokio::task::spawn_blocking(move || file.sync_data()).await {
+        Ok(Ok(())) => {
+            if let Err(e) = save_meta(&paths.meta, &meta(&ctx)).await {
+                err.get_or_insert(e);
+            }
+        }
+        Ok(Err(e)) => {
+            err.get_or_insert(e.into());
+        }
+        Err(_) => {}
+    }
     match err {
         Some(e) => Err(e),
         None if cancel.is_cancelled() => Ok(Outcome::Paused),

@@ -4,7 +4,7 @@
 use crate::probe::Probe;
 use crate::state::{Meta, Paths, check_space, finish, save_meta};
 use crate::{ConnGuard, Error, Outcome, Request, Result, Stats};
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 use std::sync::atomic::Ordering::Relaxed;
 use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio_util::sync::CancellationToken;
@@ -29,6 +29,9 @@ pub(crate) async fn run(
         None if p.total == Some(0) => None, // empty file: nothing to fetch
         None => {
             let r = client.get(&p.final_url).headers(p.headers.clone()).send().await?;
+            if r.status() == StatusCode::PARTIAL_CONTENT {
+                return Err(Error::WrongRange);
+            }
             if !r.status().is_success() {
                 return Err(Error::Http(r.status()));
             }

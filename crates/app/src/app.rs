@@ -21,7 +21,7 @@ use std::collections::VecDeque;
 use std::fmt::Write;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub struct Config {
@@ -572,6 +572,126 @@ impl ToolEntry {
     }
 }
 
+#[derive(Default)]
+struct PersistState {
+    history: Option<Vec<Saved>>,
+    settings: Option<Settings>,
+    in_flight: bool,
+    closed: bool,
+}
+
+/// Serialized background writer for `downloads.json` and `settings.json`.
+/// Uses latest-wins coalescing on a single worker thread so JSON serialization
+/// and `fsync` stay off the UI thread, an older snapshot can never overwrite a
+/// newer one, and `flush()` / `Drop` drains pending saves cleanly on shutdown.
+struct PersistQueue {
+    shared: Arc<(Mutex<PersistState>, Condvar)>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PersistQueue {
+    fn new(dir: PathBuf, on_error: impl Fn(&'static str) + Send + 'static) -> Self {
+        let shared = Arc::new((Mutex::new(PersistState::default()), Condvar::new()));
+        let bg = shared.clone();
+        let worker = std::thread::Builder::new()
+            .name("sdm-persist".into())
+            .spawn(move || {
+                let (lock, cvar) = &*bg;
+                let mut last_settings_err: Option<Instant> = None;
+                let mut last_history_err: Option<Instant> = None;
+                let report = |last: &mut Option<Instant>, msg: &'static str, err: std::io::Error| {
+                    eprintln!("sdm: {msg}: {err}");
+                    if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
+                        *last = Some(Instant::now());
+                        on_error(msg);
+                    }
+                };
+                loop {
+                    let (settings, history) = {
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while st.history.is_none() && st.settings.is_none() && !st.closed {
+                            st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                        let settings = st.settings.take();
+                        let history = st.history.take();
+                        if settings.is_none() && history.is_none() && st.closed {
+                            break;
+                        }
+                        st.in_flight = true;
+                        (settings, history)
+                    };
+                    if let Some(s) = settings
+                        && let Err(e) = store::save_settings(&dir, &s)
+                    {
+                        report(&mut last_settings_err, "Couldn't save settings", e);
+                    }
+                    if let Some(h) = history
+                        && let Err(e) = store::save_history(&dir, &h)
+                    {
+                        report(&mut last_history_err, "Couldn't save download history", e);
+                    }
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    st.in_flight = false;
+                    cvar.notify_all();
+                }
+            })
+            .expect("spawn persist worker");
+        Self { shared, worker: Some(worker) }
+    }
+
+    fn enqueue_history(&self, items: Vec<Saved>) {
+        let (lock, cvar) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.closed {
+            st.history = Some(items);
+            cvar.notify_all();
+        }
+    }
+
+    fn enqueue_settings(&self, settings: Settings) {
+        let (lock, cvar) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.closed {
+            st.settings = Some(settings);
+            cvar.notify_all();
+        }
+    }
+
+    /// Block until every previously queued save has completed on disk.
+    fn flush(&self) {
+        let (lock, cvar) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while st.history.is_some() || st.settings.is_some() || st.in_flight {
+            st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Drop unstarted saves and wait for any active write to finish (used before deleting `data_dir`).
+    fn cancel_and_drain(&self) {
+        let (lock, cvar) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.history = None;
+        st.settings = None;
+        while st.in_flight {
+            st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Drop for PersistQueue {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.closed = true;
+            cvar.notify_all();
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 struct Ctl {
     ui: slint::Weak<MainWindow>,
     rt: tokio::runtime::Handle,
@@ -581,6 +701,7 @@ struct Ctl {
     model: Rc<VecModel<DownloadItem>>,
     next_id: i32,
     cfg: Config,
+    persist: PersistQueue,
     tick: Timer,
     save: Timer,
     settings: Timer,
@@ -1007,7 +1128,7 @@ impl Ctl {
         if self.uninstalling {
             return;
         }
-        store::save_history(&self.cfg.data_dir, &self.items.iter().map(Item::saved).collect::<Vec<_>>());
+        self.persist.enqueue_history(self.items.iter().map(Item::saved).collect());
     }
 
     fn settings_from_ui(&mut self, ui: &MainWindow) -> Settings {
@@ -1040,7 +1161,7 @@ impl Ctl {
         }
         if let Some(ui) = self.ui.upgrade() {
             let s = self.settings_from_ui(&ui);
-            store::save_settings(&self.cfg.data_dir, &s);
+            self.persist.enqueue_settings(s);
         }
     }
 
@@ -2099,16 +2220,14 @@ impl Ctl {
 
     /// Remove finished downloads from the list (the files stay on disk).
     fn clear_done(&mut self) {
-        let mut n = 0;
-        for i in (0..self.items.len()).rev() {
-            if matches!(self.items[i].state, State::Done { .. }) {
-                self.items.remove(i);
-                self.model.remove(i);
-                n += 1;
-            }
+        let before = self.items.len();
+        self.items.retain(|it| !matches!(it.state, State::Done { .. }));
+        let n = before - self.items.len();
+        if n > 0 {
+            self.model.set_vec(self.items.iter().map(Item::row).collect::<Vec<_>>());
+            self.refresh_stats();
+            self.save_soon();
         }
-        self.refresh_stats();
-        self.save_soon();
         self.toast(&if n == 0 { "Nothing to clear".to_string() } else { format!("Cleared {n} completed") });
     }
 
@@ -2385,6 +2504,7 @@ impl Ctl {
         self.update_timer.stop();
         self.update_progress_timer.stop();
         self.shutdown_jobs();
+        self.persist.cancel_and_drain();
         // Release IPC socket + sdm.lock handle before deleting data_dir (critical on Windows).
         drop(self.ipc.take());
         match install::uninstall_completely(&self.cfg.data_dir, update::exe().ok()) {
@@ -2447,6 +2567,7 @@ impl Ctl {
     fn shutdown(&mut self) {
         self.shutdown_jobs();
         self.save_now();
+        self.persist.flush();
     }
 
     // ---- sparkline ---------------------------------------------------------------
@@ -2998,6 +3119,9 @@ impl App {
         let cookie_browsers = install::cookie_browsers();
         let browser_labels: Vec<SharedString> = cookie_browsers.iter().map(|&(name, _)| SharedString::from(name)).collect();
         ui.set_cookie_browsers(ModelRc::new(VecModel::from(browser_labels)));
+        let persist = PersistQueue::new(cfg.data_dir.clone(), |msg| {
+            let _ = slint::invoke_from_event_loop(move || with_ctl(move |c| c.toast(msg)));
+        });
         let ctl = Rc::new(RefCell::new(Ctl {
             ui: ui.as_weak(),
             rt: rt.handle().clone(),
@@ -3007,6 +3131,7 @@ impl App {
             items,
             model,
             cfg,
+            persist,
             tick: Timer::default(),
             save: Timer::default(),
             settings: Timer::default(),
@@ -3680,5 +3805,55 @@ mod tests {
         assert_eq!(centered_origin(0, 0, 1920, 1032, 760, 630), (580, 201));
         assert_eq!(centered_origin(1920, 40, 2560, 1400, 1100, 720), (2650, 380));
         assert_eq!(centered_origin(100, 50, 600, 400, 800, 600), (100, 50));
+    }
+
+    #[test]
+    fn persist_queue_serializes_flushes_and_surfaces_write_errors() {
+        let dir = std::env::temp_dir().join(format!("sdm-persist-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let errs = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let errs_cb = errs.clone();
+        let q = PersistQueue::new(dir.clone(), move |msg| {
+            errs_cb.lock().unwrap().push(msg);
+        });
+
+        // Rapidly enqueue multiple snapshots; the latest must win and never be clobbered by an older one.
+        for n in 1..=20 {
+            let mut s = Settings::default();
+            s.connections = n;
+            q.enqueue_settings(s);
+            let mut it = test_item();
+            it.id = n;
+            it.name = format!("file-{n}.bin");
+            q.enqueue_history(vec![it.saved()]);
+        }
+        q.flush();
+
+        assert_eq!(store::load_settings(&dir).connections, 20);
+        let hist = store::load_history(&dir);
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0].id, 20);
+        assert!(errs.lock().unwrap().is_empty());
+        drop(q);
+
+        // Pointing PersistQueue at a file path (not a directory) forces write_atomic to fail and notifies callback.
+        let bad_dir = dir.join("not-a-dir");
+        std::fs::write(&bad_dir, b"blocker").unwrap();
+        let bad_errs = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let bad_cb = bad_errs.clone();
+        let bad_q = PersistQueue::new(bad_dir, move |msg| {
+            bad_cb.lock().unwrap().push(msg);
+        });
+        bad_q.enqueue_settings(Settings::default());
+        bad_q.enqueue_history(vec![test_item().saved()]);
+        bad_q.flush();
+        let got = bad_errs.lock().unwrap().clone();
+        assert!(got.contains(&"Couldn't save settings"), "expected settings error toast, got {got:?}");
+        assert!(got.contains(&"Couldn't save download history"), "expected history error toast, got {got:?}");
+        drop(bad_q);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

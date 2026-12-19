@@ -1,5 +1,13 @@
 # Changelog
 
+## v2.1.1
+
+- Harden HTTP `416` and `206` range validation so incomplete or misaligned responses are never marked as completed downloads.
+- Validate resume segment metadata against overlaps and out-of-bounds ranges while preserving valid unordered dynamic splits.
+- Prevent concurrent same-URL download collisions with exclusive OS file locking and atomic no-overwrite file completion.
+- Fix HLS playlist redirect resolution, segment resume truncation checks, and disk synchronization before updating or clearing recovery state.
+- Move settings and download history persistence off the UI thread with serialized writes, shutdown flushing, and failure notifications, optimize Clear Completed to a single pass, and cap HLS size probing with adaptive sampling.
+
 ## v2.1.0
 
 - Fix Video Download Options opening as a black screen or hanging on Linux XWayland while a download is running behind the browser.

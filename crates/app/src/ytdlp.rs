@@ -1981,12 +1981,18 @@ async fn fetch_http_exact_len_tagged(
             client.get(url).headers(headers).header("range", "bytes=0-0").send(),
         ) => r.ok()?.ok()?,
     };
-    range_resp
+    if range_resp.status() != engine::StatusCode::PARTIAL_CONTENT {
+        return None;
+    }
+    match range_resp
         .headers()
         .get("content-range")
-        .and_then(|v| v.to_str().ok()?.rsplit('/').next()?.trim().parse::<u64>().ok())
-        .filter(|&n| n > 0)
-        .map(|n| (n, false))
+        .and_then(|v| v.to_str().ok())
+        .and_then(engine::parse_content_range)
+    {
+        Some(engine::ContentRange::Satisfied { total: Some(n), .. }) if n > 0 => Some((n, false)),
+        _ => None,
+    }
 }
 
 async fn fetch_http_exact_len(
@@ -2009,7 +2015,7 @@ async fn probe_http_stream_size(
 
 enum FetchedHlsBody {
     Clen(u64),
-    Text(String),
+    Text { final_url: String, text: String },
 }
 
 async fn fetch_hls_playlist_body(
@@ -2018,7 +2024,6 @@ async fn fetch_hls_playlist_body(
     headers: &engine::HeaderMap,
     cancel: &CancellationToken,
 ) -> Option<FetchedHlsBody> {
-    let base = engine::Url::parse(m3u8_url).ok()?;
     let mut resp = tokio::select! {
         biased;
         _ = cancel.cancelled() => return None,
@@ -2027,6 +2032,8 @@ async fn fetch_hls_playlist_body(
     if !resp.status().is_success() {
         return None;
     }
+    // Resolve relative URIs against the final redirected playlist URL (RFC 8216).
+    let base = resp.url().clone();
 
     let mut buf = Vec::with_capacity(8192);
     let mut scan_pos = 0usize;
@@ -2060,13 +2067,15 @@ async fn fetch_hls_playlist_body(
             break;
         }
     }
-    Some(FetchedHlsBody::Text(String::from_utf8_lossy(&buf).into_owned()))
+    Some(FetchedHlsBody::Text { final_url: base.to_string(), text: String::from_utf8_lossy(&buf).into_owned() })
 }
 
 #[derive(Clone, Copy)]
 struct HlsSizeOpts {
     duration_hint: Option<f64>,
     full_head_limit: Option<usize>,
+    /// Max additional HEAD requests for adaptive sampling when a playlist exceeds `full_head_limit`.
+    sample_head_budget: usize,
     soft_budget: Option<Duration>,
     concurrency: usize,
 }
@@ -2148,6 +2157,61 @@ fn weighted_hls_estimate(
     (est > 0).then_some((est, true))
 }
 
+/// Choose evenly-spaced sample indices from `pending`, scaling the sample size
+/// to the bitrate dispersion observed across the initial anchor segments.
+fn adaptive_hls_sample_indices(
+    segments: &[HlsProbeSegment],
+    resolved: &[Option<u64>],
+    pending: &[usize],
+    budget: usize,
+) -> Vec<usize> {
+    if pending.is_empty() || budget == 0 {
+        return Vec::new();
+    }
+    let rates: Vec<f64> = resolved
+        .iter()
+        .enumerate()
+        .filter_map(|(i, len)| {
+            let b = (*len)? as f64;
+            let s = segments[i].secs;
+            Some(if s > 0.0 { b / s } else { b })
+        })
+        .collect();
+    let target = if rates.len() >= 2 {
+        let mean = rates.iter().sum::<f64>() / rates.len() as f64;
+        if mean > 0.0 {
+            let var = rates.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / rates.len() as f64;
+            let cv = var.sqrt() / mean;
+            if cv < 0.08 {
+                budget.min(8)
+            } else if cv < 0.25 {
+                budget.min(20)
+            } else {
+                budget
+            }
+        } else {
+            budget.min(8)
+        }
+    } else {
+        budget.min(12)
+    };
+    let k = target.min(pending.len());
+    if k == pending.len() {
+        return pending.to_vec();
+    }
+    let mut picked = Vec::with_capacity(k);
+    for i in 0..k {
+        let pos = if k == 1 {
+            pending.len() / 2
+        } else {
+            (i * (pending.len() - 1)) / (k - 1)
+        };
+        picked.push(pending[pos]);
+    }
+    picked.dedup();
+    picked
+}
+
 async fn resolve_hls_items_size_with_progress(
     client: &Client,
     segments: &[HlsProbeSegment],
@@ -2216,8 +2280,15 @@ async fn resolve_hls_items_size_with_progress(
     }
 
     let pending_indices: Vec<usize> = (0..n).filter(|&i| resolved[i].is_none()).collect();
-    // Emit fast 1-RTT sample (~150ms) immediately before sweeping all remaining segments.
-    if head_ok && !pending_indices.is_empty() && opts.full_head_limit.is_none_or(|lim| n <= lim) {
+    let to_probe = if !head_ok || pending_indices.is_empty() {
+        Vec::new()
+    } else if opts.full_head_limit.is_none_or(|lim| n <= lim) {
+        pending_indices
+    } else {
+        adaptive_hls_sample_indices(segments, &resolved, &pending_indices, opts.sample_head_budget)
+    };
+    // Emit fast 1-RTT sample (~150ms) immediately before probing remaining/sampled segments.
+    if !to_probe.is_empty() {
         if let Some(tx) = progress_tx
             && let Some((est, approx)) = weighted_hls_estimate(segments, &resolved, init_map, resolved_init, total_secs)
         {
@@ -2225,7 +2296,7 @@ async fn resolve_hls_items_size_with_progress(
         }
 
         let max_conc = opts.concurrency.clamp(4, 64);
-        let mut iter = pending_indices.into_iter();
+        let mut iter = to_probe.into_iter();
         let mut set = JoinSet::new();
         let spawn_head = |set: &mut JoinSet<(usize, Option<u64>)>, idx: usize| {
             let (cl, u, h, tok) = (client.clone(), segments[idx].url.clone(), headers.clone(), cancel.clone());
@@ -2290,12 +2361,12 @@ async fn probe_hls_stream_size_with_opts(
     let mut needs_subprocess = false;
 
     for _hop in 0..2 {
-        let text = match fetch_hls_playlist_body(client, &cur_url, &headers, cancel).await {
+        let (base_url, text) = match fetch_hls_playlist_body(client, &cur_url, &headers, cancel).await {
             Some(FetchedHlsBody::Clen(clen)) => {
                 cache_hls_meta(m3u8_url, needs_subprocess, Some((clen, false)));
                 return Some((clen, false));
             }
-            Some(FetchedHlsBody::Text(t)) => t,
+            Some(FetchedHlsBody::Text { final_url, text }) => (final_url, text),
             None => {
                 if let (Some(bw), Some(dur)) = (master_bw, opts.duration_hint.filter(|&d| d > 0.0)) {
                     let est = ((bw as f64 / 8.0) * dur).round() as u64;
@@ -2309,7 +2380,7 @@ async fn probe_hls_stream_size_with_opts(
         };
 
         needs_subprocess |= playlist_needs_subprocess(&text);
-        match parse_hls_probe_playlist(&cur_url, &text) {
+        match parse_hls_probe_playlist(&base_url, &text) {
             Some(HlsProbeParsed::Master { best_url, bandwidth_bps }) => {
                 needs_subprocess = true;
                 cache_hls_meta(m3u8_url, true, None);
@@ -2373,9 +2444,10 @@ async fn probe_hls_stream_size(
         headers,
         HlsSizeOpts {
             duration_hint: None,
-            full_head_limit: Some(800),
+            full_head_limit: Some(64),
+            sample_head_budget: 24,
             soft_budget: Some(Duration::from_millis(2200)),
-            concurrency: 64,
+            concurrency: 16,
         },
         "",
         None,
@@ -2499,9 +2571,10 @@ pub async fn probe_inspection_sizes(
     let hls_count = pending.iter().filter(|(_, is_hls, _)| *is_hls).count();
     let hls_opts = HlsSizeOpts {
         duration_hint: duration_secs,
-        full_head_limit: Some(if hls_count <= 2 { 800 } else { 120 }),
+        full_head_limit: Some(if hls_count <= 2 { 64 } else { 32 }),
+        sample_head_budget: if hls_count <= 2 { 24 } else { 12 },
         soft_budget: Some(Duration::from_millis(if hls_count <= 2 { 2200 } else { 1500 })),
-        concurrency: if hls_count <= 2 { 64 } else { 32 },
+        concurrency: if hls_count <= 2 { 16 } else { 8 },
     };
 
     let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<(String, u64, bool)>();
@@ -5657,7 +5730,9 @@ async fn fetch_hls_segment(
     cancel: CancellationToken,
 ) -> std::result::Result<(usize, Vec<u8>, bool), Error> {
     let mut attempts = 0u32;
+    let mut range_hops = 0u32;
     let mut trickles = 0u32;
+    let mut known_total: Option<u64> = None;
     let drop_partial_on_err = |partial: &mut Vec<u8>| {
         if !partial.is_empty() {
             stats.sub_downloaded(partial.len() as u64);
@@ -5713,12 +5788,25 @@ async fn fetch_hls_segment(
         };
 
         let status = resp.status();
+        let parsed_range = resp
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok())
+            .and_then(engine::parse_content_range);
         if base_len > 0 && status == engine::StatusCode::RANGE_NOT_SATISFIABLE {
-            let cr = resp.headers().get("content-range").and_then(|v| v.to_str().ok()).unwrap_or("");
-            if cr.rsplit('/').next().and_then(|s| s.trim().parse::<u64>().ok()) == Some(base_len) {
-                return Ok((idx, partial, true));
+            if let Some(engine::ContentRange::Unsatisfied { total }) = parsed_range {
+                if known_total.is_some_and(|k| k != total) {
+                    drop_partial_on_err(&mut partial);
+                    return Err(Error::FileChanged);
+                }
+                if total == base_len {
+                    return Ok((idx, partial, true));
+                }
             }
             drop_partial_on_err(&mut partial);
+            if attempts >= 5 {
+                return Err(Error::WrongRange);
+            }
             continue;
         }
         if !status.is_success() {
@@ -5732,10 +5820,41 @@ async fn fetch_hls_segment(
                 _ = tokio::time::sleep(delay) => continue,
             }
         }
-        if base_len > 0 && status == engine::StatusCode::OK {
-            // Server ignored `Range`: reset from 0 cleanly so we never duplicate bytes.
-            drop_partial_on_err(&mut partial);
-        }
+        let expected_total: Option<u64> = if status == engine::StatusCode::PARTIAL_CONTENT {
+            match parsed_range {
+                Some(engine::ContentRange::Satisfied { start, total: Some(t), .. }) if start == base_len => {
+                    if known_total.is_some_and(|k| k != t) {
+                        drop_partial_on_err(&mut partial);
+                        return Err(Error::FileChanged);
+                    }
+                    known_total = Some(t);
+                    Some(t)
+                }
+                _ => {
+                    drop_partial_on_err(&mut partial);
+                    if attempts >= 5 {
+                        return Err(Error::WrongRange);
+                    }
+                    continue;
+                }
+            }
+        } else {
+            let cl = resp.content_length();
+            if let (Some(k), Some(t)) = (known_total, cl)
+                && k != t
+            {
+                drop_partial_on_err(&mut partial);
+                return Err(Error::FileChanged);
+            }
+            if base_len > 0 && status == engine::StatusCode::OK {
+                // Server ignored `Range`: reset from 0 cleanly so we never duplicate bytes.
+                drop_partial_on_err(&mut partial);
+            }
+            if let Some(t) = cl {
+                known_total = Some(t);
+            }
+            cl.or(known_total)
+        };
         if let Some(len) = resp.content_length() {
             partial.reserve(len.min(8 * 1024 * 1024) as usize);
         }
@@ -5790,31 +5909,51 @@ async fn fetch_hls_segment(
             }
         };
 
-        match body_res {
-            Ok(true) => return Ok((idx, partial, true)),
-            Ok(false) => return Ok((idx, partial, false)),
-            Err(e) => {
-                if cancel.is_cancelled() {
-                    return Ok((idx, partial, false));
-                }
-                if attempts >= 5 {
-                    drop_partial_on_err(&mut partial);
-                    return Err(e);
-                }
-                let fast_tail = matches!(e, Error::Stalled) && stats.connections() <= 4;
-                if fast_tail {
-                    trickles += 1;
-                }
-                let delay = if fast_tail && trickles <= 2 {
-                    Duration::from_millis(50)
-                } else {
-                    Duration::from_millis(200 * u64::from(attempts))
-                };
-                tokio::select! {
-                    _ = cancel.cancelled() => return Ok((idx, partial, false)),
-                    _ = tokio::time::sleep(delay) => {}
+        let step_err = match body_res {
+            Ok(true) => {
+                let got = partial.len() as u64;
+                match expected_total {
+                    None => return Ok((idx, partial, true)),
+                    Some(total) if got == total => return Ok((idx, partial, true)),
+                    Some(total) if got < total => {
+                        if got > base_len && range_hops < 64 {
+                            // Server capped a 206 range or closed after partial progress:
+                            // continue requesting the remaining bytes from `got`.
+                            range_hops += 1;
+                            attempts = attempts.saturating_sub(1);
+                            continue;
+                        }
+                        Error::Incomplete { got, total }
+                    }
+                    Some(_) => {
+                        drop_partial_on_err(&mut partial);
+                        Error::WrongRange
+                    }
                 }
             }
+            Ok(false) => return Ok((idx, partial, false)),
+            Err(e) => e,
+        };
+
+        if cancel.is_cancelled() {
+            return Ok((idx, partial, false));
+        }
+        if attempts >= 5 {
+            drop_partial_on_err(&mut partial);
+            return Err(step_err);
+        }
+        let fast_tail = matches!(step_err, Error::Stalled) && stats.connections() <= 4;
+        if fast_tail {
+            trickles += 1;
+        }
+        let delay = if fast_tail && trickles <= 2 {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_millis(200 * u64::from(attempts))
+        };
+        tokio::select! {
+            _ = cancel.cancelled() => return Ok((idx, partial, false)),
+            _ = tokio::time::sleep(delay) => {}
         }
     }
 }
@@ -6092,12 +6231,14 @@ async fn download_hls_track_with_budget(
     if !resp.status().is_success() {
         return Err(Error::Http(resp.status()));
     }
+    // Resolve relative segment/init URIs against the final redirected playlist URL.
+    let final_m3u8_url = resp.url().to_string();
     let body = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Ok(Outcome::Paused),
         b = resp.text() => b.map_err(Error::Network)?,
     };
-    let manifest = parse_hls_manifest(m3u8_url, &body)
+    let manifest = parse_hls_manifest(&final_m3u8_url, &body)
         .ok_or_else(|| Error::External("unsupported hls manifest".into()))?;
     let source_len = manifest.segments.first().and_then(|s| youtube_clen(&s.url));
     let mut stabilizer = TotalStabilizer::from_stats(&stats);
@@ -6173,8 +6314,9 @@ async fn download_hls_track_with_budget(
         tokio::spawn(async move {
             let opts = HlsSizeOpts {
                 duration_hint: None,
-                full_head_limit: Some(1500),
-                soft_budget: None,
+                full_head_limit: Some(64),
+                sample_head_budget: 32,
+                soft_budget: Some(Duration::from_secs(4)),
                 concurrency: 4,
             };
             if let Some((rem_sz, approx)) =
@@ -6182,7 +6324,7 @@ async fn download_hls_track_with_budget(
             {
                 let total = known_base.saturating_add(rem_sz).max(st.downloaded());
                 if approx {
-                    if st.total().is_none() {
+                    if st.total().is_none() || st.is_total_approx() {
                         st.set_total_approx(total, true);
                     }
                 } else {
@@ -6407,8 +6549,8 @@ async fn download_hls_track_with_budget(
             stats.set_connections(0);
             if writer.flush().is_ok()
                 && let Ok(f) = writer.into_inner()
+                && matches!(tokio::task::spawn_blocking(move || f.sync_data()).await, Ok(Ok(())))
             {
-                let _ = tokio::task::spawn_blocking(move || f.sync_data()).await;
                 persist(next_write, written_bytes, init_bytes, media_segs_done, media_bytes_done, media_secs_done);
                 save_hls_pending(&hls_pending_path, &pending, &partials);
             }
@@ -6465,7 +6607,12 @@ async fn download_hls_track_with_budget(
                 if next_enqueue < next_write {
                     next_enqueue = next_write;
                 }
-                if drained && (segs_since_save >= 32 || last_save.elapsed() >= Duration::from_secs(3)) && writer.flush().is_ok() {
+                if drained
+                    && (segs_since_save >= 32 || last_save.elapsed() >= Duration::from_secs(3))
+                    && writer.flush().is_ok()
+                    && let Ok(sync_file) = writer.get_ref().try_clone()
+                    && matches!(tokio::task::spawn_blocking(move || sync_file.sync_data()).await, Ok(Ok(())))
+                {
                     persist(next_write, written_bytes, init_bytes, media_segs_done, media_bytes_done, media_secs_done);
                     segs_since_save = 0;
                     last_save = tokio::time::Instant::now();
@@ -6497,7 +6644,10 @@ async fn download_hls_track_with_budget(
                 }
                 stats.set_downloaded(written_bytes + pending_bytes + map_bytes(&partials));
                 stats.set_connections(0);
-                if writer.flush().is_ok() {
+                if writer.flush().is_ok()
+                    && let Ok(f) = writer.into_inner()
+                    && matches!(tokio::task::spawn_blocking(move || f.sync_data()).await, Ok(Ok(())))
+                {
                     persist(next_write, written_bytes, init_bytes, media_segs_done, media_bytes_done, media_secs_done);
                     save_hls_pending(&hls_pending_path, &pending, &partials);
                 }
@@ -6508,7 +6658,9 @@ async fn download_hls_track_with_budget(
 
     writer.flush()?;
     let file = writer.into_inner().map_err(|e| e.into_error())?;
-    let _ = tokio::task::spawn_blocking(move || file.sync_data()).await;
+    tokio::task::spawn_blocking(move || file.sync_data())
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))??;
     let _ = std::fs::remove_file(&hls_meta_path);
     let _ = std::fs::remove_file(&hls_pending_path);
     std::fs::rename(&part_path, &track_path)?;
@@ -6710,9 +6862,10 @@ async fn run_subprocess(
         tokio::spawn(async move {
             let opts = HlsSizeOpts {
                 duration_hint: None,
-                full_head_limit: Some(1500),
-                soft_budget: None,
-                concurrency: 64,
+                full_head_limit: Some(64),
+                sample_head_budget: 32,
+                soft_budget: Some(Duration::from_secs(4)),
+                concurrency: 16,
             };
             if let Some((sz, approx)) =
                 probe_hls_stream_size_with_opts(&cl, &m3u8_url, h, opts, &fid, Some(&tx), &tok).await
@@ -11247,5 +11400,403 @@ https://example.com/itag/617/v.m3u8
         }
         assert_eq!(got_paths.iter().collect::<HashSet<_>>().len(), 3);
         assert_eq!(got_keys.iter().collect::<HashSet<_>>().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn hls_playlist_redirect_resolves_relative_segments_against_final_url() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pl = "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:2.0,\nseg0.ts\n#EXTINF:2.0,\nseg1.ts\n#EXT-X-ENDLIST\n";
+        let seg0 = b"AAAA1111";
+        let seg1 = b"BBBB2222";
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut parts = req.lines().next().unwrap_or("").split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let resp = match (method, path) {
+                        ("GET", "/start.m3u8") => format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://{addr}/cdn/v2/playlist.m3u8\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                        .into_bytes(),
+                        ("GET", "/cdn/v2/playlist.m3u8") => format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{pl}",
+                            pl.len()
+                        )
+                        .into_bytes(),
+                        ("HEAD", "/cdn/v2/seg0.ts") => {
+                            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", seg0.len()).into_bytes()
+                        }
+                        ("HEAD", "/cdn/v2/seg1.ts") => {
+                            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", seg1.len()).into_bytes()
+                        }
+                        ("GET", "/cdn/v2/seg0.ts") => {
+                            let mut r = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", seg0.len()).into_bytes();
+                            r.extend_from_slice(seg0);
+                            r
+                        }
+                        ("GET", "/cdn/v2/seg1.ts") => {
+                            let mut r = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", seg1.len()).into_bytes();
+                            r.extend_from_slice(seg1);
+                            r
+                        }
+                        _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    };
+                    let _ = sock.write_all(&resp).await;
+                });
+            }
+        });
+
+        let client = engine::client().unwrap();
+        let url = format!("http://{addr}/start.m3u8");
+        let cancel = CancellationToken::new();
+
+        let probed = probe_hls_stream_size(&client, &url, engine::HeaderMap::new(), &cancel).await;
+        assert_eq!(probed, Some(((seg0.len() + seg1.len()) as u64, false)));
+
+        let tmp = std::env::temp_dir().join(format!("sdm-hls-redir-{}.ts", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        let stats = Arc::new(Stats::default());
+        let out = download_hls_track_with_budget(
+            &client,
+            &url,
+            None,
+            tmp.clone(),
+            2,
+            true,
+            None,
+            engine::HeaderMap::new(),
+            RateLimiter::new(0),
+            stats,
+            None,
+            cancel,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(out, Outcome::Done(_)));
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"AAAA1111BBBB2222");
+
+        let _ = std::fs::remove_file(&tmp);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn hls_segment_resume_rejects_misaligned_206_and_retries_cleanly() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let hits = hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    let hit = hits.fetch_add(1, Ordering::SeqCst);
+                    if hit == 0 && req.contains("range: bytes=4-") {
+                        // Misaligned 206 starting at 0 instead of 4: must NOT be appended onto partial!
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/10\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789")
+                            .await;
+                    } else {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let client = engine::client().unwrap();
+        let stats = Arc::new(Stats::default());
+        stats.set_downloaded(4);
+        let (idx, data, complete) = fetch_hls_segment(
+            client,
+            0,
+            format!("http://{addr}/seg0.ts"),
+            b"0123".to_vec(),
+            engine::HeaderMap::new(),
+            RateLimiter::new(0),
+            stats,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(idx, 0);
+        assert!(complete);
+        assert_eq!(data, b"0123456789", "misaligned 206 must be discarded and retried from byte 0");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn adaptive_hls_size_probe_caps_head_requests_and_preserves_accuracy() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let n = 200usize;
+        // Mildly varying segment sizes around 100 KB so true total is known exactly.
+        let seg_lens: Vec<u64> = (0..n).map(|i| 90_000 + ((i as u64 % 5) * 5_000)).collect();
+        let exact_total: u64 = seg_lens.iter().sum();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let head_count = Arc::new(AtomicUsize::new(0));
+        let head_srv = head_count.clone();
+        let lens_srv = Arc::new(seg_lens);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let head_srv = head_srv.clone();
+                let lens = lens_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut parts = req.lines().next().unwrap_or("").split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    if method == "HEAD"
+                        && let Some(idx) = path.strip_prefix("/s").and_then(|s| s.strip_suffix(".ts")).and_then(|s| s.parse::<usize>().ok())
+                        && let Some(&len) = lens.get(idx)
+                    {
+                        head_srv.fetch_add(1, Ordering::SeqCst);
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n");
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    }
+                });
+            }
+        });
+
+        let segments: Vec<HlsProbeSegment> = (0..n)
+            .map(|i| HlsProbeSegment { url: format!("http://{addr}/s{i}.ts"), secs: 4.0, byte_len: None })
+            .collect();
+        let client = engine::client().unwrap();
+        let opts = HlsSizeOpts {
+            duration_hint: None,
+            full_head_limit: Some(64),
+            sample_head_budget: 24,
+            soft_budget: Some(Duration::from_secs(4)),
+            concurrency: 8,
+        };
+        let (est, approx) = resolve_hls_items_size(&client, &segments, None, n as f64 * 4.0, &engine::HeaderMap::new(), opts, &CancellationToken::new())
+            .await
+            .unwrap();
+        let heads = head_count.load(Ordering::SeqCst);
+        assert!(approx, "large playlist beyond full_head_limit should return an approximate estimate");
+        assert!(heads <= 31, "expected adaptive HEAD budget <= 31 (7 anchors + <= 24 samples), got {heads}");
+        let err_pct = (est as f64 - exact_total as f64).abs() / exact_total as f64;
+        assert!(err_pct < 0.10, "estimate {est} too far from exact {exact_total} ({:.1}%)", err_pct * 100.0);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn hls_segment_resume_continues_after_capped_206_and_never_truncates() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Case 1: Server caps 206 at bytes 4-6/10, then serves bytes 7-9/10 on continuation.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let hits = hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    if req.contains("range: bytes=4-") {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-6/10\r\nContent-Length: 3\r\nConnection: close\r\n\r\n456")
+                            .await;
+                    } else if req.contains("range: bytes=7-") {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 7-9/10\r\nContent-Length: 3\r\nConnection: close\r\n\r\n789")
+                            .await;
+                    } else {
+                        let _ = sock.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    }
+                });
+            }
+        });
+
+        let client = engine::client().unwrap();
+        let stats = Arc::new(Stats::default());
+        stats.set_downloaded(4);
+        let (idx, data, complete) = fetch_hls_segment(
+            client.clone(),
+            0,
+            format!("http://{addr}/seg0.ts"),
+            b"0123".to_vec(),
+            engine::HeaderMap::new(),
+            RateLimiter::new(0),
+            stats,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(idx, 0);
+        assert!(complete);
+        assert_eq!(data, b"0123456789", "capped 206 must continue fetching remaining bytes instead of truncating");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        srv.abort();
+
+        // Case 2: Server returns bytes 4-6/10 and then fails on bytes 7-: must error, never report 7 bytes complete.
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let srv2 = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener2.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    if req.contains("range: bytes=4-") {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-6/10\r\nContent-Length: 3\r\nConnection: close\r\n\r\n456")
+                            .await;
+                    } else {
+                        let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    }
+                });
+            }
+        });
+
+        let stats2 = Arc::new(Stats::default());
+        stats2.set_downloaded(4);
+        let res = fetch_hls_segment(
+            client,
+            0,
+            format!("http://{addr2}/seg0.ts"),
+            b"0123".to_vec(),
+            engine::HeaderMap::new(),
+            RateLimiter::new(0),
+            stats2,
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(res.is_err(), "truncated 206 without remaining bytes must fail, got {res:?}");
+        srv2.abort();
+    }
+
+    #[tokio::test]
+    async fn hls_segment_rejects_inconsistent_416_total_after_larger_206() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Server initially advertises 10 bytes (bytes 4-6/10 -> partial reaches 7 bytes),
+        // then responds to bytes=7- with 416 bytes */7. Must reject with FileChanged!
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    if req.contains("range: bytes=4-") {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-6/10\r\nContent-Length: 3\r\nConnection: close\r\n\r\n456")
+                            .await;
+                    } else if req.contains("range: bytes=7-") {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */7\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else {
+                        let _ = sock.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    }
+                });
+            }
+        });
+
+        let client = engine::client().unwrap();
+        let stats = Arc::new(Stats::default());
+        stats.set_downloaded(4);
+        let err = fetch_hls_segment(
+            client,
+            0,
+            format!("http://{addr}/seg0.ts"),
+            b"0123".to_vec(),
+            engine::HeaderMap::new(),
+            RateLimiter::new(0),
+            stats,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::FileChanged), "conflicting 416 total must fail with FileChanged, got {err:?}");
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn hls_segment_rejects_short_chunked_200_after_known_total() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Server initially advertises 10 bytes (bytes 4-6/10 -> partial reaches 7 bytes),
+        // then ignores Range on bytes=7- and sends a chunked 200 OK (no Content-Length) with only 7 bytes.
+        // Must NOT report 7 bytes complete!
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    if req.contains("range: bytes=4-") {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-6/10\r\nContent-Length: 3\r\nConnection: close\r\n\r\n456")
+                            .await;
+                    } else {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n7\r\n0123456\r\n0\r\n\r\n")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let client = engine::client().unwrap();
+        let stats = Arc::new(Stats::default());
+        stats.set_downloaded(4);
+        let err = fetch_hls_segment(
+            client,
+            0,
+            format!("http://{addr}/seg0.ts"),
+            b"0123".to_vec(),
+            engine::HeaderMap::new(),
+            RateLimiter::new(0),
+            stats,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Incomplete { got: 7, total: 10 }),
+            "short chunked 200 after known total 10 must fail with Incomplete, got {err:?}"
+        );
+        srv.abort();
     }
 }

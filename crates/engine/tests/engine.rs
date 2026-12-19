@@ -770,3 +770,166 @@ async fn reject_html_aborts_before_creating_files() {
     assert!(matches!(err, Error::HtmlPage), "expected HtmlPage, got {err}");
     assert!(std::fs::read_dir(&dir).unwrap().next().is_none(), "no file or partial should be written to disk");
 }
+
+#[tokio::test]
+async fn rejects_416_without_explicit_zero_content_range() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for (tag, header) in [("missing-cr", ""), ("nonzero-cr", "Content-Range: bytes */100\r\n")] {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let hdr = header.to_string();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = l.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let resp = format!("HTTP/1.1 416 Range Not Satisfiable\r\n{hdr}Content-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let dir = tmp(&format!("416-{tag}"));
+        let r = Request::new(format!("http://{addr}/file.bin"), Target::Dir(dir.to_path_buf()));
+        let err = fetch_req(&r).await.unwrap_err();
+        assert!(
+            matches!(err, Error::Http(s) if s == engine::StatusCode::RANGE_NOT_SATISFIABLE),
+            "{tag}: expected 416 error, got {err}"
+        );
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none(), "{tag}: must not create an empty file");
+    }
+}
+
+#[tokio::test]
+async fn rejects_incomplete_206_with_unknown_total_or_nonzero_start() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for (tag, cr, body) in [
+        ("nonzero-unknown", "bytes 4-6/*", &b"abc"[..]),
+        ("zero-unknown", "bytes 0-6/*", &b"abcdefg"[..]),
+        ("nonzero-known", "bytes 4-6/10", &b"abc"[..]),
+    ] {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let cr = cr.to_string();
+        let body = body.to_vec();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = l.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: {cr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.write_all(&body).await;
+            }
+        });
+        let dir = tmp(&format!("bad206-{tag}"));
+        let r = Request::new(format!("http://{addr}/slice.bin"), Target::Dir(dir.to_path_buf()));
+        let err = fetch_req(&r).await.unwrap_err();
+        assert!(matches!(err, Error::WrongRange), "{tag}: expected WrongRange, got {err}");
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none(), "{tag}: must not save incomplete slice");
+    }
+}
+
+#[tokio::test]
+async fn corrupted_overlapping_resume_metadata_restarts_cleanly() {
+    let srv = serve(named(1_000_000));
+    let dir = tmp("overlap-resume");
+    let part = dir.join("test file.bin.part");
+    std::fs::write(&part, vec![0xEE; 1_000_000]).unwrap();
+    // Overlapping segments: [0, 600_000) overlaps [200_000, 1_000_000).
+    std::fs::write(
+        dir.join("test file.bin.part.json"),
+        format!(
+            r#"{{"url":"{}","total":1000000,"etag":"\"t1\"","last_modified":null,"segments":[[0,600000],[200000,1000000]]}}"#,
+            srv.url("x")
+        ),
+    )
+    .unwrap();
+    assert_eq!(engine::saved_progress(&dir.join("test file.bin")), None, "overlapping segments must be rejected");
+    let out = fetch(&srv, &dir, 4).await;
+    assert_eq!(std::fs::read(&out).unwrap(), expected(1_000_000), "corrupted resume must restart cleanly");
+    assert!(no_partials(&dir));
+}
+
+#[tokio::test]
+async fn unordered_valid_resume_segments_resume_cleanly() {
+    let srv = serve(named(1_000_000));
+    let dir = tmp("unordered-resume");
+    let exp = expected(1_000_000);
+    // Pre-fill the already-downloaded middle region [300_000, 700_000), leaving two
+    // out-of-order remaining segments [700_000, 1_000_000) and [0, 300_000).
+    let mut part_bytes = vec![0u8; 1_000_000];
+    part_bytes[300_000..700_000].copy_from_slice(&exp[300_000..700_000]);
+    std::fs::write(dir.join("test file.bin.part"), &part_bytes).unwrap();
+    std::fs::write(
+        dir.join("test file.bin.part.json"),
+        format!(
+            r#"{{"url":"{}","total":1000000,"etag":"\"t1\"","last_modified":null,"segments":[[700000,1000000],[0,300000]]}}"#,
+            srv.url("x")
+        ),
+    )
+    .unwrap();
+    assert_eq!(engine::saved_progress(&dir.join("test file.bin")), Some((400_000, 1_000_000)));
+    let (outcome, stats) = run(&req(&srv, &dir, 2)).await.unwrap();
+    let Outcome::Done(out) = outcome else { panic!("expected Done") };
+    assert_eq!(std::fs::read(&out).unwrap(), exp);
+    assert!(stats.received() < 1_000_000, "should resume instead of redownloading full file (received {})", stats.received());
+    assert!(no_partials(&dir));
+}
+
+#[tokio::test]
+async fn concurrent_downloads_of_same_url_do_not_collide() {
+    let srv = serve(Cfg { bps: every_ms(5), ..named(2_000_000) });
+    let dir = tmp("concurrent-same-url");
+    let r1 = req(&srv, &dir, 2);
+    let r2 = req(&srv, &dir, 2);
+    let (res1, res2) = tokio::join!(fetch_req(&r1), fetch_req(&r2));
+    let p1 = res1.expect("first concurrent download should succeed");
+    let p2 = res2.expect("second concurrent download should succeed");
+    assert_ne!(p1, p2, "concurrent downloads must claim distinct destination files");
+    let exp = expected(2_000_000);
+    assert_eq!(std::fs::read(&p1).unwrap(), exp);
+    assert_eq!(std::fs::read(&p2).unwrap(), exp);
+    assert!(no_partials(&dir));
+    let leftovers: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".part.lock"))
+        .collect();
+    assert!(leftovers.is_empty(), "lock files must be cleaned up after completion");
+}
+
+#[tokio::test]
+async fn does_not_delete_or_modify_unrelated_part_lock_file() {
+    let srv = serve(named(200_000));
+    let dir = tmp("unrelated-lock");
+    let foreign_lock = dir.join("test file.bin.part.lock");
+    std::fs::write(&foreign_lock, b"unrelated user data").unwrap();
+
+    let out = fetch(&srv, &dir, 2).await;
+    assert_eq!(out, dir.join("test file (1).bin"), "should skip candidate whose .part.lock is foreign");
+    assert_eq!(std::fs::read(&out).unwrap(), expected(200_000));
+    assert_eq!(
+        std::fs::read(&foreign_lock).unwrap(),
+        b"unrelated user data",
+        "SDM must never delete or alter an unrelated .part.lock file"
+    );
+
+    // Calling discard() on the original name must also leave the foreign file untouched.
+    engine::discard(&dir.join("test file.bin"));
+    assert_eq!(std::fs::read(&foreign_lock).unwrap(), b"unrelated user data");
+}
+
+#[tokio::test]
+async fn adopts_and_cleans_stale_sdm_lock_after_crash() {
+    let srv = serve(named(200_000));
+    let dir = tmp("stale-sdm-lock");
+    let stale_lock = dir.join("test file.bin.part.lock");
+    std::fs::write(&stale_lock, b"SDM-LOCK-v1\n").unwrap();
+
+    let out = fetch(&srv, &dir, 2).await;
+    assert_eq!(out, dir.join("test file.bin"), "stale SDM lock should be adopted after a crash");
+    assert_eq!(std::fs::read(&out).unwrap(), expected(200_000));
+    assert!(!stale_lock.exists(), "adopted SDM lock should be removed after completion");
+}
