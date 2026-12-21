@@ -147,7 +147,14 @@ fn run_gui(url: Option<String>, background: bool) -> Result<(), Box<dyn std::err
         Some(url) => Request::Add { url, headers: Default::default(), filename: None, intercept: false, verified: false, open_dialog: false, media: false, subtitles: Vec::new() },
         None => Request::Show,
     };
-    let msg = Message::new(req, Some(Source::Cli));
+    let mut msg = Message::new(req, Some(Source::Cli));
+    #[cfg(target_os = "linux")]
+    {
+        msg.startup_id = std::env::var("DESKTOP_STARTUP_ID")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| std::env::var("XDG_ACTIVATION_TOKEN").ok().filter(|s| !s.is_empty()));
+    }
     // Already running? Hand the link (or a "bring to front") over and quit.
     if forward(&msg, Duration::ZERO) {
         return Ok(());

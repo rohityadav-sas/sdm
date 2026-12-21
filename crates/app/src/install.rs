@@ -395,13 +395,17 @@ mod desktop {
         let _ = std::process::Command::new("gtk-update-icon-cache").args(["-q", "-t"]).arg(s.join("icons/hicolor")).status();
     }
 
-    pub fn install(exe: &Path) -> io::Result<()> {
-        let files = files();
+    pub(super) fn render_entry(exe: &Path) -> String {
         // Absolute Exec so the launcher works even when ~/.local/bin is not on the desktop's PATH.
-        let entry: String = DESKTOP
+        DESKTOP
             .lines()
             .map(|l| if l.starts_with("Exec=") { format!("Exec=\"{}\" %U\n", exe.display()) } else { format!("{l}\n") })
-            .collect();
+            .collect()
+    }
+
+    pub fn install(exe: &Path) -> io::Result<()> {
+        let files = files();
+        let entry = render_entry(exe);
         let contents = [entry.as_bytes(), SVG].into_iter().chain(PNGS.iter().map(|(_, b)| *b));
         for (path, bytes) in files.iter().zip(contents) {
             std::fs::create_dir_all(path.parent().unwrap())?;
@@ -409,6 +413,23 @@ mod desktop {
         }
         refresh();
         Ok(())
+    }
+
+    /// Quietly update an already-installed user `sdm.desktop` when bundled metadata changes
+    /// (for example switching `StartupNotify=false` after an upgrade).
+    pub fn sync_if_installed(exe: &Path) {
+        let desktop_file = share().join("applications/sdm.desktop");
+        let Ok(cur) = std::fs::read_to_string(&desktop_file) else { return };
+        let wanted = render_entry(exe);
+        if cur != wanted && std::fs::write(&desktop_file, wanted).is_ok() {
+            let apps_dir = share().join("applications");
+            let _ = std::process::Command::new("update-desktop-database")
+                .arg(apps_dir)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
     }
 
     pub fn uninstall() {
@@ -572,6 +593,16 @@ pub fn uninstall_desktop() {
     cleanup_legacy_gnome_extension();
 }
 
+/// Update an already-installed Linux `.desktop` entry if it differs from the bundled template.
+pub fn sync_desktop_if_installed(exe: &Path) {
+    #[cfg(target_os = "linux")]
+    if !is_dev_target_exe(exe) {
+        desktop::sync_if_installed(exe);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = exe;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -639,5 +670,14 @@ mod tests {
             remove_ext_from_gsettings_list("['sdm-indicator@rohityadav-sas', 'c@d']", UUID).as_deref(),
             Some("['c@d']")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_desktop_entry_disables_startup_notify() {
+        let entry = desktop::render_entry(Path::new("/home/u/.local/lib/sdm/sdm"));
+        assert!(entry.contains("StartupNotify=false"), "expected StartupNotify=false in:\n{entry}");
+        assert!(!entry.contains("StartupNotify=true"));
+        assert!(entry.contains("Exec=\"/home/u/.local/lib/sdm/sdm\" %U"));
     }
 }

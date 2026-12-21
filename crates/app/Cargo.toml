@@ -32,6 +32,9 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["process", "io-util"] }
 zip.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", default-features = false }
+
 [build-dependencies]
 slint-build.workspace = true
 

@@ -1,5 +1,10 @@
 # Changelog
 
+## v2.1.2
+
+- Fix the lingering busy cursor and delay when reopening SDM on GNOME while downloads continue in the background.
+- Refresh the Linux desktop launcher for existing installations.
+
 ## v2.1.1
 
 - Harden HTTP `416` and `206` range validation so incomplete or misaligned responses are never marked as completed downloads.

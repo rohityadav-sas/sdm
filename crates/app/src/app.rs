@@ -864,27 +864,56 @@ fn center_slint_window<T: slint::ComponentHandle>(handle: &T, fallback_logical: 
     win.set_position(slint::PhysicalPosition::new(x, y));
 }
 
+#[cfg(target_os = "linux")]
+fn x11_window_id(w: &winit::window::Window) -> Option<u32> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match w.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Xlib(h) => u32::try_from(h.window).ok(),
+        RawWindowHandle::Xcb(h) => Some(h.window.get()),
+        _ => None,
+    }
+}
+
 /// Show, unminimize, and immediately raise `handle` above any active browser
-/// window (using a brief `AlwaysOnTop` pulse so XWayland/Mutter places it in
-/// front immediately instead of suppressing focus behind native Wayland Chrome).
+/// window (using a brief `AlwaysOnTop` pulse and direct X11 activation so
+/// XWayland/Mutter places it in front immediately instead of suppressing focus
+/// behind native Wayland Chrome or leaving a stale startup-notification cursor).
 fn present_slint_window<T: slint::ComponentHandle + 'static>(
     handle: &T,
     center_logical: Option<(f32, f32)>,
     anchor: Option<&MainWindow>,
 ) {
+    present_slint_window_with_startup(handle, center_logical, anchor, None);
+}
+
+fn present_slint_window_with_startup<T: slint::ComponentHandle + 'static>(
+    handle: &T,
+    center_logical: Option<(f32, f32)>,
+    anchor: Option<&MainWindow>,
+    startup_id: Option<String>,
+) {
     let win = handle.window();
-    win.set_minimized(false);
     if let Some(sz) = center_logical {
         center_slint_window(handle, sz, anchor);
     }
-    win.with_winit_window(|w| w.set_window_level(winit::window::WindowLevel::AlwaysOnTop));
+    #[cfg(target_os = "linux")]
+    win.with_winit_window(|w| {
+        if let Some(xwin) = x11_window_id(w) {
+            sys::x11_prepare_present(xwin, startup_id.as_deref());
+        }
+    });
     let _ = handle.show();
+    win.set_minimized(false);
     if let Some(sz) = center_logical {
         center_slint_window(handle, sz, anchor);
     }
     win.request_redraw();
     win.with_winit_window(|w| {
         w.set_window_level(winit::window::WindowLevel::AlwaysOnTop);
+        #[cfg(target_os = "linux")]
+        if let Some(xwin) = x11_window_id(w) {
+            sys::x11_activate_window(xwin, startup_id.as_deref());
+        }
         w.focus_window();
     });
 
@@ -900,6 +929,10 @@ fn present_slint_window<T: slint::ComponentHandle + 'static>(
             h.window().with_winit_window(|w| {
                 if current == seq {
                     w.set_window_level(winit::window::WindowLevel::Normal);
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(xwin) = x11_window_id(w) {
+                    sys::x11_activate_window(xwin, startup_id.as_deref());
                 }
                 w.focus_window();
             });
@@ -2344,6 +2377,7 @@ impl Ctl {
 
     fn handle_ipc_with_probe(&mut self, msg: ipc::Message, probed: Option<engine::Probed>) -> ipc::Reply {
         let from_extension = msg.source == Some(ipc::Source::Extension);
+        let startup_id = msg.startup_id;
         if from_extension && let Some(ui) = self.ui.upgrade() {
             ui.set_ext_state(ExtState::Connected);
         }
@@ -2354,7 +2388,7 @@ impl Ctl {
                 ipc::Reply { ok: true, stamp: Some(stamp), domains: Some(domains), names: Some(names), ..Default::default() }
             }
             ipc::Request::Show => {
-                self.raise();
+                self.raise_with_startup(startup_id);
                 ipc::Reply::ok()
             }
             ipc::Request::Quit => {
@@ -2398,7 +2432,18 @@ impl Ctl {
                         ui.set_page(0);
                         ui.invoke_page_changed(0);
                     }
-                    self.raise();
+                    self.raise_with_startup(startup_id);
+                } else {
+                    #[cfg(target_os = "linux")]
+                    if let Some(id) = startup_id
+                        && let Some(ui) = self.ui.upgrade()
+                    {
+                        ui.window().with_winit_window(|w| {
+                            if let Some(xwin) = x11_window_id(w) {
+                                sys::x11_prepare_present(xwin, Some(&id));
+                            }
+                        });
+                    }
                 }
                 reply
             }
@@ -2406,6 +2451,10 @@ impl Ctl {
     }
 
     fn raise(&mut self) {
+        self.raise_with_startup(None);
+    }
+
+    fn raise_with_startup(&mut self, startup_id: Option<String>) {
         let was_background = self.background;
         self.background = false;
         self.sync_all();
@@ -2415,7 +2464,7 @@ impl Ctl {
                 let (w, h) = self.win_size;
                 (w.max(800) as f32, h.max(560) as f32)
             });
-            present_slint_window(&ui, center, None);
+            present_slint_window_with_startup(&ui, center, None, startup_id);
         }
         self.maybe_show_whats_new();
         if was_background && self.cfg.ipc && update::should_check_background(&self.cfg.data_dir) {
@@ -3108,6 +3157,11 @@ impl App {
         let update_enabled = cfg.ipc;
         let check_updates = update_enabled && update::should_check_background(&cfg.data_dir);
         let pending_whats_new = update::take_updated_release(&cfg.data_dir);
+        #[cfg(target_os = "linux")]
+        if update_enabled && let Ok(exe) = update::exe() {
+            let exe = exe.to_path_buf();
+            rt.spawn_blocking(move || install::sync_desktop_if_installed(&exe));
+        }
         #[cfg(windows)]
         if update_enabled
             && pending_whats_new.is_some()

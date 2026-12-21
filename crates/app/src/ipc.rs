@@ -85,11 +85,14 @@ pub struct Message {
     pub req: Request,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<Source>,
+    /// Desktop startup-notification ID / activation token forwarded from a second launch on Linux.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_id: Option<String>,
 }
 
 impl Message {
     pub fn new(req: Request, source: Option<Source>) -> Self {
-        Self { req, source }
+        Self { req, source, startup_id: None }
     }
 }
 
