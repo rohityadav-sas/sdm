@@ -247,6 +247,9 @@ export component ProgressBar inherits Rectangle {
     in property <float> value;
     in property <color> tone: Theme.accent;
 
+    property <float> shown: Math.clamp(root.value, 0, 1);
+    animate shown { duration: 300ms; easing: ease-out; }
+
     height: 6px;
     border-radius: 3px;
     background: Theme.track;
@@ -254,7 +257,7 @@ export component ProgressBar inherits Rectangle {
 
     Rectangle {
         x: 0;
-        width: root.width * Math.clamp(root.value, 0, 1);
+        width: root.width * root.shown;
         height: root.height;
         border-radius: 3px;
         background: root.tone;

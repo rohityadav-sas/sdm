@@ -1,5 +1,9 @@
 # Changelog
 
+## v2.1.4
+
+- Animate progress bar transitions smoothly (including large jumps) while keeping window resizing instant.
+
 ## v2.1.3
 
 - Show canonical YouTube quality labels (such as `2160p` instead of `2000p` for `3000×2000` 3:2 videos) by propagating `qualityLabel` tiers from `adaptiveFormats` and matching sibling formats with identical dimensions.
