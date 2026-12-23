@@ -1332,7 +1332,7 @@ fn build_qualities(url: &str, extract: &Extract, raw_json: &[u8]) -> Vec<VideoQu
         let video_only = f.acodec.as_deref() == Some("none");
         (usize::from(!is_hls_proto(f)), usize::from(video_only), fps, br, sz)
     };
-    for v in videos {
+    for &v in &videos {
         let h = v.height.unwrap_or(0);
         let fps = v.fps.map(|f| f.round() as u32).unwrap_or(0);
         let high_fps = fps >= 48;
@@ -1375,10 +1375,32 @@ fn build_qualities(url: &str, extract: &Extract, raw_json: &[u8]) -> Vec<VideoQu
         }
     }
 
+    // Borrow canonical quality tiers from sibling formats at identical dimensions
+    // (e.g., yt-dlp leaves `format_note` unset on HLS `625` 3000×2000 while `313`/`401` carry `"2160p"`).
+    let mut tier_by_dims: HashMap<(u32, u32), u32> = HashMap::new();
+    for v in &videos {
+        if let (Some(w), Some(h)) = (v.width, v.height)
+            && let Some(tier) = v.format_note.as_deref().and_then(parse_note_tier)
+        {
+            tier_by_dims.entry((w, h)).or_insert(tier);
+        }
+    }
+    let resolved_tier = |f: &FormatInfo| -> u32 {
+        if let Some(tier) = f.format_note.as_deref().and_then(parse_note_tier) {
+            return tier;
+        }
+        if let (Some(w), Some(h)) = (f.width, f.height)
+            && let Some(&tier) = tier_by_dims.get(&(w, h))
+        {
+            return tier;
+        }
+        quality_tier(f)
+    };
+
     let mut deduped: Vec<&FormatInfo> = best_by_bucket.into_values().collect();
     deduped.sort_by(|a, b| {
         let display_rank = |f: &FormatInfo| {
-            let tier = quality_tier(f);
+            let tier = resolved_tier(f);
             let h = f.height.unwrap_or(0);
             let prem = usize::from(is_premium(f));
             let high_fps = usize::from(f.fps.map(|v| v.round() as u32).unwrap_or(0) >= 48);
@@ -1410,7 +1432,10 @@ fn build_qualities(url: &str, extract: &Extract, raw_json: &[u8]) -> Vec<VideoQu
         let want_mp4_audio = v.ext.as_deref() == Some("mp4") && (is_mp4_codec(v.vcodec.as_deref()) || vcodec == "H.264") && !is_hls;
         let pair_audio = (!muxed).then(|| pick_best_audio(&audios, want_mp4_audio)).flatten();
 
-        let res_tag = quality_res_tag(v);
+        let res_tag = match resolved_tier(v) {
+            t if t > 0 => format!("{t}p"),
+            _ => quality_res_tag(v),
+        };
         let mut label_parts = vec![res_tag];
         if prem {
             label_parts.push("Premium".into());
@@ -3170,13 +3195,28 @@ fn innertube_hls_to_extract_json(
                 .map(|(_, u)| u.to_string())
         });
 
-    // Build size hints from adaptiveFormats (same video, exact byte sizes per resolution/codec/fps)
-    // so the dialog shows tight size estimates immediately before HLS `/clen/` probing completes.
+    // Build size and quality-tier hints from adaptiveFormats (same video, exact byte sizes
+    // and YouTube's canonical qualityLabel such as "2160p" for 3000x2000 3:2 streams) so the
+    // dialog shows accurate labels and tight size estimates before HLS `/clen/` probing completes.
     let mut video_size_hints: HashMap<(u32, &'static str, bool), u64> = HashMap::new();
+    let mut video_tier_by_dims: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut video_tier_by_height: HashMap<u32, u32> = HashMap::new();
     let mut audio_low_size: Option<u64> = None;
     let mut audio_high_size: Option<u64> = None;
     if let Some(arr) = data.pointer("/streamingData/adaptiveFormats").and_then(|v| v.as_array()) {
         for f in arr {
+            let mime = f.get("mimeType").and_then(|v| v.as_str()).unwrap_or("");
+            let (_, vcodec, acodec) = parse_innertube_mime(mime);
+            if vcodec != "none"
+                && let Some(h) = f.get("height").and_then(|v| v.as_u64()).map(|v| v as u32)
+                && let Some(note) = f.get("qualityLabel").and_then(|v| v.as_str())
+                && let Some(tier) = parse_note_tier(note)
+            {
+                if let Some(w) = f.get("width").and_then(|v| v.as_u64()).map(|v| v as u32) {
+                    video_tier_by_dims.entry((w, h)).or_insert(tier);
+                }
+                video_tier_by_height.entry(h).or_insert(tier);
+            }
             let Some(clen) = f
                 .get("contentLength")
                 .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()))
@@ -3184,8 +3224,6 @@ fn innertube_hls_to_extract_json(
             else {
                 continue;
             };
-            let mime = f.get("mimeType").and_then(|v| v.as_str()).unwrap_or("");
-            let (_, vcodec, acodec) = parse_innertube_mime(mime);
             if vcodec != "none" {
                 if let Some(h) = f.get("height").and_then(|v| v.as_u64()).map(|v| v as u32) {
                     let fam = codec_family_tag(Some(&vcodec));
@@ -3276,6 +3314,14 @@ fn innertube_hls_to_extract_json(
         let est_sz = v
             .height
             .and_then(|h| video_size_hints.get(&(h, fam, hfr)).copied().or_else(|| video_size_hints.get(&(h, fam, !hfr)).copied()));
+        let format_note = v.format_note.clone().or_else(|| {
+            let tier = v
+                .width
+                .zip(v.height)
+                .and_then(|dims| video_tier_by_dims.get(&dims).copied())
+                .or_else(|| v.height.and_then(|h| video_tier_by_height.get(&h).copied()))?;
+            Some(format!("{tier}p"))
+        });
         formats.push(serde_json::json!({
             "format_id": fid,
             "url": url,
@@ -3290,7 +3336,7 @@ fn innertube_hls_to_extract_json(
             "fps": v.fps,
             "tbr": v.tbr,
             "abr": null,
-            "format_note": v.format_note,
+            "format_note": format_note,
             "http_headers": { "User-Agent": client_ua },
             "language": null,
             "language_preference": null,
@@ -10083,6 +10129,51 @@ https://example.com/itag/311/v.m3u8
         let hls_q = build_qualities("https://www.youtube.com/watch?v=uw", &synth, b"{}");
         let hls_labels: Vec<&str> = hls_q.iter().map(|q| q.label.as_str()).collect();
         assert_eq!(hls_labels, vec!["2160p · VP9", "1440p · VP9", "1080p · H.264", "720p · H.264", "Audio only · AAC"]);
+
+        // 3:2 4K videos (3000×2000) carry `qualityLabel: "2160p"` in adaptiveFormats while
+        // the HLS master only reports `RESOLUTION=3000x2000`. Both the Innertube HLS fast-path
+        // and build_qualities sibling-dimension lookup must label them `2160p`.
+        let data_32 = serde_json::json!({
+            "videoDetails": { "title": "3x2 4K", "lengthSeconds": "171" },
+            "streamingData": {
+                "adaptiveFormats": [
+                    { "mimeType": "video/webm; codecs=\"vp09.00.50.08\"", "width": 3000, "height": 2000, "fps": 25, "qualityLabel": "2160p", "contentLength": "250924886" },
+                    { "mimeType": "video/webm; codecs=\"vp09.00.50.08\"", "width": 2160, "height": 1440, "fps": 25, "qualityLabel": "1440p", "contentLength": "94151966" },
+                    { "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "averageBitrate": 130000, "contentLength": "2768240" }
+                ]
+            }
+        });
+        let m3u8_32 = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"234\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,URI=\"https://example.com/itag/234/a.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=13596000,RESOLUTION=3000x2000,FRAME-RATE=25.000,CODECS=\"vp09.00.50.08\",AUDIO=\"234\"
+https://example.com/itag/625/v.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=7984000,RESOLUTION=2160x1440,FRAME-RATE=25.000,CODECS=\"vp09.00.50.08\",AUDIO=\"234\"
+https://example.com/itag/620/v.m3u8
+";
+        let (_, raw_32) = innertube_hls_to_extract_json("vid3x24k", "UA", &data_32, "https://example.com/master.m3u8", m3u8_32).unwrap();
+        let info_32 = parse_inspection("https://www.youtube.com/watch?v=vid3x24k", &raw_32).unwrap();
+        let labels_32: Vec<&str> = info_32.qualities.iter().map(|q| q.label.as_str()).collect();
+        assert_eq!(labels_32, vec!["2160p · VP9", "1440p · VP9", "Audio only · AAC"]);
+        assert!(info_32.qualities[0].detail.starts_with("3000×2000"));
+
+        // Sibling fallback in build_qualities when an HLS format has no `format_note` but a
+        // direct format with identical (width, height) declares `2160p`.
+        let json_32_sibling = r#"{
+            "id": "sib",
+            "title": "Sibling Tier",
+            "webpage_url": "https://www.youtube.com/watch?v=sib",
+            "extractor_key": "YouTube",
+            "duration": 171,
+            "formats": [
+                {"format_id": "140", "ext": "m4a", "acodec": "mp4a.40.2", "vcodec": "none", "abr": 128, "protocol": "https", "url": "https://example.com/140.m4a"},
+                {"format_id": "625", "ext": "mp4", "vcodec": "vp09.00.50.08", "acodec": "none", "width": 3000, "height": 2000, "fps": 25, "tbr": 13596, "protocol": "m3u8_native", "url": "https://example.com/625.m3u8"},
+                {"format_id": "401", "ext": "mp4", "vcodec": "av01.0.12M.08", "acodec": "none", "width": 3000, "height": 2000, "fps": 25, "tbr": 7269, "format_note": "2160p", "protocol": "https", "url": "https://example.com/401.mp4"}
+            ]
+        }"#;
+        let info_sib = parse_inspection("https://www.youtube.com/watch?v=sib", json_32_sibling.as_bytes()).unwrap();
+        let labels_sib: Vec<&str> = info_sib.qualities.iter().map(|q| q.label.as_str()).collect();
+        assert_eq!(labels_sib, vec!["2160p · VP9", "2160p · AV1", "Audio only · AAC"]);
     }
 
     #[cfg(unix)]
