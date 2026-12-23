@@ -1,6 +1,8 @@
 //! Small OS integrations: open files/folders, reveal files in the file manager,
 //! and desktop notifications.
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,7 +60,7 @@ pub fn open(path: &Path) {
     spawn(c);
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 fn file_uri(path: &Path) -> Option<String> {
     let abs = if path.is_absolute() {
         path.to_path_buf()

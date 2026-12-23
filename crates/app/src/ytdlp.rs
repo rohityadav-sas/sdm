@@ -4880,7 +4880,7 @@ fn extract_url_from_stderr(line: &str) -> Option<(&str, &str)> {
     (!url.is_empty()).then_some((tag, url))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(clippy::too_many_arguments)]
 async fn run_ytdlp_json_once_with_timeout(
     ytdlp: &Path,

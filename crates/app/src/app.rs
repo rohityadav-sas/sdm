@@ -890,7 +890,7 @@ fn present_slint_window_with_startup<T: slint::ComponentHandle + 'static>(
     handle: &T,
     center_logical: Option<(f32, f32)>,
     anchor: Option<&MainWindow>,
-    startup_id: Option<String>,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] startup_id: Option<String>,
 ) {
     let win = handle.window();
     if let Some(sz) = center_logical {

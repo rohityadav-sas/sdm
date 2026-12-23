@@ -173,10 +173,14 @@ jobs:
               notes="release_notes.md"
             fi
           fi
+          args=("$TAG" dist/* --repo "$GITHUB_REPOSITORY")
+          if ! git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            args+=(--target "$GITHUB_SHA")
+          fi
           if [ -n "$notes" ]; then
-            gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --notes-file "$notes"
+            gh release create "${args[@]}" --notes-file "$notes"
           else
-            gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --generate-notes
+            gh release create "${args[@]}" --generate-notes
           fi
 
   # Packages the prebuilt Linux binary instead of recompiling the workspace inside Fedora.
