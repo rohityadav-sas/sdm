@@ -666,7 +666,11 @@
   async function buildPayload(url, extra) {
     const headers = {};
     if (!(extra && extra.skipCookies)) {
-      const cookie = await cookieHeaderForRequest(url, extra && (extra.cookieUrl || extra.referrer));
+      // Only merge `extra.cookieUrl` when explicitly requested (embedded media capture).
+      // Never merge `extra.referrer` cookies onto sibling download subdomains (e.g.
+      // `gemini.google.com` -> `contribution.usercontent.google.com`), as host-only
+      // service cookies like `OSID`/`__Secure-OSID` cause HTTP 403 rejections.
+      const cookie = await cookieHeaderForRequest(url, extra && extra.cookieUrl);
       if (cookie) headers['Cookie'] = cookie;
     }
     if (extra && extra.referrer) headers['Referer'] = extra.referrer;

@@ -1,5 +1,10 @@
 # Changelog
 
+## v2.1.5
+
+- Fix HTTP 403 errors on sibling-subdomain downloads (such as Google Gemini downloads on `contribution.usercontent.google.com`) by stopping the browser extension from leaking referrer host-only cookies.
+- Eliminate Windows compiler warnings and prevent duplicate GitHub Actions release runs.
+
 ## v2.1.4
 
 - Animate progress bar transitions smoothly (including large jumps) while keeping window resizing instant.

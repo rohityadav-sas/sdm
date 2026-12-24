@@ -24,7 +24,7 @@ function makeChrome(opts = {}) {
       get(defaults, cb) { cb(Object.assign({}, defaults, store)); },
       set(patch, cb) { Object.assign(store, patch); cb && cb(); },
     } },
-    cookies: { getAll(q, cb) { calls.cookies.push(q); cb(opts.cookies || []); } },
+    cookies: { getAll(q, cb) { calls.cookies.push(q); cb(typeof opts.cookies === 'function' ? opts.cookies(q) : (opts.cookies || [])); } },
     downloads: {
       pause(id, cb) { calls.events.push('pause'); calls.pause.push(id); cb(); },
       resume(id, cb) { calls.events.push('resume'); calls.resume.push(id); cb(); },
@@ -842,4 +842,40 @@ test('hook.js observes disguised HLS and DASH responses via XHR and fetch withou
     global.document = prevDocument;
     global.CustomEvent = prevCustomEvent;
   }
+});
+
+test('buildPayload does not leak referrer host-only cookies onto sibling download subdomains', async () => {
+  const { V, calls } = load({
+    cookies: (query) => {
+      if (query.url.startsWith('https://contribution.usercontent.google.com/')) {
+        return [{ name: 'SID', value: 'shared' }];
+      }
+      if (query.url.startsWith('https://gemini.google.com/')) {
+        return [
+          { name: 'SID', value: 'shared' },
+          { name: 'OSID', value: 'gemini-only' },
+          { name: '__Secure-OSID', value: 'gemini-secure' },
+          { name: 'COMPASS', value: 'gemini-compass' },
+        ];
+      }
+      return [];
+    },
+  });
+  const payload = await V.buildPayload('https://contribution.usercontent.google.com/download?id=1', {
+    referrer: 'https://gemini.google.com/',
+    filename: 'landscape_images.zip',
+    intercept: true,
+    verified: true,
+  });
+  assert.equal(payload.headers.Cookie, 'SID=shared');
+  assert.equal(payload.headers.Referer, 'https://gemini.google.com/');
+  assert.equal(calls.cookies.length, 1);
+
+  // Explicit cookieUrl (used by embedded media capture) still merges same-site cookies.
+  const mediaPayload = await V.buildPayload('https://contribution.usercontent.google.com/stream.m3u8', {
+    referrer: 'https://gemini.google.com/',
+    cookieUrl: 'https://gemini.google.com/',
+    media: true,
+  });
+  assert.equal(mediaPayload.headers.Cookie, 'SID=shared; OSID=gemini-only; __Secure-OSID=gemini-secure; COMPASS=gemini-compass');
 });
