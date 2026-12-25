@@ -16,6 +16,8 @@ pub enum Error {
     HtmlPage,
     #[error("link expired or server stopped supporting resume (partial data kept)")]
     NoResume,
+    #[error("download link expired")]
+    LinkExpired,
     #[error("connection closed early")]
     ClosedEarly,
     #[error("connection stalled")]

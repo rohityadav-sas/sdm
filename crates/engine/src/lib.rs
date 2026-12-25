@@ -14,7 +14,10 @@ mod state;
 
 pub use error::Error;
 pub use limiter::RateLimiter;
-pub use probe::{ContentRange, name_from_url, parse_content_range, sanitize};
+pub use probe::{
+    ContentRange, UrlExpiry, canonical_signed_url, is_url_expired, name_from_url, parse_content_range, parse_url_expiry,
+    same_signed_resource, sanitize,
+};
 pub use reqwest::header::HeaderMap;
 pub use reqwest::{Client, Error as HttpError, Response as HttpResponse, StatusCode, Url};
 pub use state::{discard, saved_progress};
@@ -35,7 +38,7 @@ pub fn client() -> reqwest::Result<Client> {
         .http1_only()
         .user_agent(format!("Mozilla/5.0 (compatible; SDM/{}; {})", env!("CARGO_PKG_VERSION"), std::env::consts::OS))
         .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(180))
         .tcp_keepalive(Duration::from_secs(10))
         .tcp_nodelay(true)
         .pool_max_idle_per_host(64)

@@ -6837,68 +6837,8 @@ async fn run_subprocess(
     let info_path = with_suffix(dest, ".sdm-info.json");
     let has_info_file = std::fs::write(&info_path, raw_json).is_ok();
     let _info_guard = has_info_file.then(|| TempFileGuard(info_path.clone()));
-
-    let rate = limiter.rate();
-    // `yt-dlp --limit-rate` applies per fragment worker, so keep -N 1 when capped.
-    let active_conns = if rate > 0 { 1 } else { conns.clamp(1, 32) };
-    let mut cmd = Command::new(ytdlp);
-    cmd.args([
-        "--newline",
-        "--no-playlist",
-        "--no-warnings",
-        "--no-quiet",
-        "--no-simulate",
-        "--no-mtime",
-        "-N",
-        &active_conns.to_string(),
-        "-f",
-        format_expr,
-        "--print",
-        "after_move:SDM_FILE:%(filepath)s",
-        "--progress-template",
-        "download:SDM_PROG:%(info.format_id|?)s:%(progress.downloaded_bytes|0)s:%(progress.total_bytes|0)s:%(progress.total_bytes_estimate|0)s",
-    ]);
-    if let Some(ff) = ffmpeg {
-        cmd.arg("--ffmpeg-location").arg(ff);
-    }
-    if rate > 0 {
-        cmd.args(["--limit-rate", &rate.to_string()]);
-    }
+    let _ext_guard = limiter.register_external();
     let force_ipv4 = prefer_ipv4_for_ytdlp(url).await;
-    let _run_guard = apply_ytdlp_common(&mut cmd, ytdlp, url, headers, cookies, force_ipv4, true);
-    if format_expr.matches('+').count() >= 2 {
-        cmd.arg("--audio-multistreams");
-    }
-    cmd.arg("-o").arg(out_tmpl);
-    if has_info_file {
-        cmd.arg("--load-info-json").arg(&info_path);
-    } else {
-        cmd.arg("--").arg(url);
-    }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    let mut child = cmd.spawn().map_err(|e| Error::External(format!("failed to run yt-dlp: {e}")))?;
-    let mut group_guard = ProcessGroupGuard(child.id());
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
-
-    let err_task = tokio::spawn(async move {
-        use tokio::io::AsyncBufReadExt;
-        let mut reader = BufReader::new(stderr);
-        let mut raw = Vec::new();
-        let mut last = String::new();
-        while reader.read_until(b'\n', &mut raw).await.unwrap_or(0) > 0 {
-            let line = String::from_utf8_lossy(&raw).trim().to_string();
-            raw.clear();
-            if !line.is_empty() {
-                last = line;
-            }
-        }
-        last
-    });
 
     let (bg_tx, mut bg_rx) = tokio::sync::mpsc::unbounded_channel::<(String, u64, bool)>();
     let bg_tok = cancel.child_token();
@@ -6922,8 +6862,6 @@ async fn run_subprocess(
     }
     drop(bg_tx);
 
-    let mut stdout_reader = BufReader::new(stdout);
-    let mut line_buf = Vec::new();
     let mut printed_path: Option<PathBuf> = None;
     let mut track_sizes = known_track_sizes;
     let mut stabilizer = TotalStabilizer::from_stats(&stats);
@@ -6932,9 +6870,258 @@ async fn run_subprocess(
     let mut cur_done = 0u64;
     let mut cum_received = base_received;
     let mut bg_open = true;
-    loop {
-        line_buf.clear();
-        let read_res = tokio::select! {
+    let mut in_postprocess = false;
+
+    let status = 'respawn: loop {
+        let active_global = limiter.rate();
+        let active_rate = limiter.subprocess_rate();
+        // `yt-dlp --limit-rate` applies per fragment worker, so keep -N 1 when capped.
+        let active_conns = if active_rate > 0 { 1 } else { conns.clamp(1, 32) };
+        let mut cmd = Command::new(ytdlp);
+        cmd.args([
+            "--newline",
+            "--no-playlist",
+            "--no-warnings",
+            "--no-quiet",
+            "--no-simulate",
+            "--no-mtime",
+            "-N",
+            &active_conns.to_string(),
+            "-f",
+            format_expr,
+            "--print",
+            "after_move:SDM_FILE:%(filepath)s",
+            "--progress-template",
+            "download:SDM_PROG:%(info.format_id|?)s:%(progress.downloaded_bytes|0)s:%(progress.total_bytes|0)s:%(progress.total_bytes_estimate|0)s",
+        ]);
+        if let Some(ff) = ffmpeg {
+            cmd.arg("--ffmpeg-location").arg(ff);
+        }
+        if active_rate > 0 {
+            cmd.args(["--limit-rate", &active_rate.to_string()]);
+        }
+        let _run_guard = apply_ytdlp_common(&mut cmd, ytdlp, url, headers, cookies, force_ipv4, true);
+        if format_expr.matches('+').count() >= 2 {
+            cmd.arg("--audio-multistreams");
+        }
+        cmd.arg("-o").arg(&out_tmpl);
+        if has_info_file {
+            cmd.arg("--load-info-json").arg(&info_path);
+        } else {
+            cmd.arg("--").arg(url);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = cmd.spawn().map_err(|e| Error::External(format!("failed to run yt-dlp: {e}")))?;
+        let mut group_guard = ProcessGroupGuard(child.id());
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
+
+        let err_task = tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt;
+            let mut reader = BufReader::new(stderr);
+            let mut raw = Vec::new();
+            let mut last = String::new();
+            while reader.read_until(b'\n', &mut raw).await.unwrap_or(0) > 0 {
+                let line = String::from_utf8_lossy(&raw).trim().to_string();
+                raw.clear();
+                if !line.is_empty() {
+                    last = line;
+                }
+            }
+            last
+        });
+
+        let mut stdout_reader = BufReader::new(stdout);
+        let mut line_buf = Vec::new();
+        let mut synced_child_done = false;
+        let mut raw_done = 0u64;
+        let mut pending_restart_at: Option<tokio::time::Instant> = None;
+        let mut share_check = tokio::time::interval(Duration::from_secs(2));
+        share_check.tick().await;
+        let mut restart = false;
+
+        loop {
+            line_buf.clear();
+            let global_changed = limiter.rate() != active_global;
+            let rate_changed = limiter.subprocess_rate() != active_rate;
+            if !in_postprocess && rate_changed {
+                let wait = if global_changed { Duration::from_millis(350) } else { Duration::from_millis(1500) };
+                let deadline = tokio::time::Instant::now() + wait;
+                pending_restart_at = Some(pending_restart_at.map_or(deadline, |cur| cur.min(deadline)));
+            } else {
+                pending_restart_at = None;
+            }
+            let restart_sleep = async {
+                match pending_restart_at {
+                    Some(t) => tokio::time::sleep_until(t).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            let check_shares = !in_postprocess && active_global > 0 && pending_restart_at.is_none();
+
+            enum Ev<T> {
+                Cancel,
+                Restart,
+                RateChanged,
+                ShareTick,
+                Bg(Option<(String, u64, bool)>),
+                Line(T),
+            }
+            let ev = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Ev::Cancel,
+                _ = restart_sleep, if pending_restart_at.is_some() => Ev::Restart,
+                _ = limiter.wait_change(), if !in_postprocess => Ev::RateChanged,
+                _ = share_check.tick(), if check_shares => Ev::ShareTick,
+                bg = bg_rx.recv(), if bg_open => Ev::Bg(bg),
+                r = stdout_reader.read_until(b'\n', &mut line_buf) => Ev::Line(r),
+            };
+            match ev {
+                Ev::Cancel => {
+                    err_task.abort();
+                    drop(group_guard);
+                    let _ = child.wait().await;
+                    return Ok(Outcome::Paused);
+                }
+                Ev::Restart => {
+                    if !in_postprocess && limiter.subprocess_rate() != active_rate {
+                        restart = true;
+                        break;
+                    }
+                    pending_restart_at = None;
+                    continue;
+                }
+                Ev::RateChanged => {
+                    // Re-evaluate `global_changed` / `rate_changed` at top of loop.
+                    continue;
+                }
+                Ev::ShareTick => {
+                    // Re-evaluate whether a concurrent in-process download became idle.
+                    continue;
+                }
+                Ev::Bg(bg) => {
+                    match bg {
+                        Some((fid, sz, approx)) => {
+                            let keep_existing = track_sizes.get(&fid).is_some_and(|&(cur_sz, cur_ap)| !cur_ap && cur_sz >= sz);
+                            if !keep_existing {
+                                track_sizes.insert(fid, (sz, approx));
+                            }
+                            let total_done = finished_bytes + cur_done;
+                            let cur_key = if track_sizes.contains_key(&current_fmt) { current_fmt.as_str() } else { "" };
+                            if let Some(&(cur_sz, cur_ap)) = track_sizes.get(cur_key) {
+                                let rem: u64 = track_sizes
+                                    .iter()
+                                    .filter(|(k, _)| k.as_str() != cur_key)
+                                    .map(|(_, (s, _))| *s)
+                                    .sum();
+                                let sum = finished_bytes + cur_sz.max(cur_done) + rem;
+                                stabilizer.apply(&stats, sum, cur_ap, total_done);
+                            } else if track_sizes.len() == 1 {
+                                let &(sz0, ap0) = track_sizes.values().next().unwrap();
+                                stabilizer.apply(&stats, finished_bytes + sz0.max(cur_done), ap0, total_done);
+                            }
+                        }
+                        None => bg_open = false,
+                    }
+                    continue;
+                }
+                Ev::Line(read_res) => match read_res {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let raw = String::from_utf8_lossy(&line_buf);
+                        let l = raw.trim_end_matches(['\r', '\n']);
+                        if let Some(p) = l.strip_prefix("SDM_FILE:") {
+                            let trimmed = p.trim();
+                            if !trimmed.is_empty() {
+                                printed_path = Some(PathBuf::from(trimmed));
+                            }
+                        } else if l.starts_with("[Merger]") {
+                            in_postprocess = true;
+                            set_stage(&phase, phase::MERGING);
+                            phase.set_step("ffmpeg", "Merging video & audio");
+                            stats.set_progress(finished_bytes + cur_done, cum_received, 0);
+                        } else if l.starts_with("[ExtractAudio]") {
+                            in_postprocess = true;
+                            set_stage(&phase, phase::MERGING);
+                            phase.set_step("ffmpeg", "Extracting audio");
+                            stats.set_progress(finished_bytes + cur_done, cum_received, 0);
+                        } else if l.starts_with("[Fixup") {
+                            in_postprocess = true;
+                            set_stage(&phase, phase::MERGING);
+                            phase.set_step("ffmpeg", fixup_status_label(l));
+                            stats.set_progress(finished_bytes + cur_done, cum_received, 0);
+                        } else if let Some((fmt, done, cur_total, cur_approx)) = parse_progress_line(l) {
+                            phase.clear_detail();
+                            if !current_fmt.is_empty() && fmt != current_fmt {
+                                track_sizes.remove(&current_fmt);
+                                finished_bytes += cur_done;
+                                cur_done = 0;
+                                raw_done = 0;
+                                synced_child_done = true;
+                            }
+                            if fmt != current_fmt {
+                                current_fmt = fmt.to_string();
+                            }
+                            if !synced_child_done {
+                                // Seed from the resumed on-disk offset without spiking speed.
+                                synced_child_done = true;
+                                raw_done = done;
+                                if done > cur_done {
+                                    cur_done = done;
+                                }
+                            } else if done > raw_done {
+                                cum_received += done - raw_done;
+                                raw_done = done;
+                                if done > cur_done {
+                                    cur_done = done;
+                                }
+                            }
+                            let total_done = finished_bytes + cur_done;
+                            let cur_key = if track_sizes.contains_key(&current_fmt) { current_fmt.as_str() } else { "" };
+                            let known = track_sizes.get(cur_key).copied();
+                            let rem: u64 = track_sizes
+                                .iter()
+                                .filter(|(k, _)| k.as_str() != cur_key)
+                                .map(|(_, (s, _))| *s)
+                                .sum();
+                            if let Some((known_sz, known_approx)) = known {
+                                if !cur_approx && cur_total > 0 {
+                                    track_sizes.insert(cur_key.to_string(), (cur_total, false));
+                                    stabilizer.apply(&stats, finished_bytes + cur_total.max(cur_done) + rem, false, total_done);
+                                } else if !known_approx {
+                                    stabilizer.apply(&stats, finished_bytes + known_sz.max(cur_done) + rem, false, total_done);
+                                } else if !bg_open && cur_total > 0 && cur_done >= (known_sz / 4).max(4 * 1024 * 1024) {
+                                    let all_approx = rem > 0 || cur_approx;
+                                    stabilizer.apply(&stats, finished_bytes + cur_total.max(cur_done) + rem, all_approx, total_done);
+                                } else {
+                                    stabilizer.apply(&stats, finished_bytes + known_sz.max(cur_done) + rem, true, total_done);
+                                }
+                            } else if cur_total > 0 && (!cur_approx || !bg_open || cur_done >= 8 * 1024 * 1024) {
+                                let any_approx = cur_approx || rem > 0;
+                                stabilizer.apply(&stats, finished_bytes + cur_total.max(cur_done) + rem, any_approx, total_done);
+                            }
+                            stats.set_progress(total_done, cum_received, active_conns);
+                        }
+                    }
+                },
+            }
+        }
+
+        if restart {
+            err_task.abort();
+            drop(group_guard);
+            let _ = child.wait().await;
+            let next_rate = limiter.subprocess_rate();
+            let next_conns = if next_rate > 0 { 1 } else { conns.clamp(1, 32) };
+            stats.set_progress(finished_bytes + cur_done, cum_received, next_conns);
+            continue 'respawn;
+        }
+
+        let exit_status = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
                 err_task.abort();
@@ -6942,115 +7129,16 @@ async fn run_subprocess(
                 let _ = child.wait().await;
                 return Ok(Outcome::Paused);
             }
-            bg = bg_rx.recv(), if bg_open => {
-                match bg {
-                    Some((fid, sz, approx)) => {
-                        let keep_existing = track_sizes.get(&fid).is_some_and(|&(cur_sz, cur_ap)| !cur_ap && cur_sz >= sz);
-                        if !keep_existing {
-                            track_sizes.insert(fid, (sz, approx));
-                        }
-                        let total_done = finished_bytes + cur_done;
-                        let cur_key = if track_sizes.contains_key(&current_fmt) { current_fmt.as_str() } else { "" };
-                        if let Some(&(cur_sz, cur_ap)) = track_sizes.get(cur_key) {
-                            let rem: u64 = track_sizes
-                                .iter()
-                                .filter(|(k, _)| k.as_str() != cur_key)
-                                .map(|(_, (s, _))| *s)
-                                .sum();
-                            let sum = finished_bytes + cur_sz.max(cur_done) + rem;
-                            stabilizer.apply(&stats, sum, cur_ap, total_done);
-                        } else if track_sizes.len() == 1 {
-                            let &(sz0, ap0) = track_sizes.values().next().unwrap();
-                            stabilizer.apply(&stats, finished_bytes + sz0.max(cur_done), ap0, total_done);
-                        }
-                    }
-                    None => bg_open = false,
-                }
-                continue;
+            s = child.wait() => {
+                group_guard.0 = None;
+                s.map_err(|e| Error::External(format!("yt-dlp wait failed: {e}")))?
             }
-            r = stdout_reader.read_until(b'\n', &mut line_buf) => r,
         };
-        match read_res {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-                let raw = String::from_utf8_lossy(&line_buf);
-                let l = raw.trim_end_matches(['\r', '\n']);
-                if let Some(p) = l.strip_prefix("SDM_FILE:") {
-                    let trimmed = p.trim();
-                    if !trimmed.is_empty() {
-                        printed_path = Some(PathBuf::from(trimmed));
-                    }
-                } else if l.starts_with("[Merger]") {
-                    set_stage(&phase, phase::MERGING);
-                    phase.set_step("ffmpeg", "Merging video & audio");
-                    stats.set_progress(finished_bytes + cur_done, cum_received, 0);
-                } else if l.starts_with("[ExtractAudio]") {
-                    set_stage(&phase, phase::MERGING);
-                    phase.set_step("ffmpeg", "Extracting audio");
-                    stats.set_progress(finished_bytes + cur_done, cum_received, 0);
-                } else if l.starts_with("[Fixup") {
-                    set_stage(&phase, phase::MERGING);
-                    phase.set_step("ffmpeg", fixup_status_label(l));
-                    stats.set_progress(finished_bytes + cur_done, cum_received, 0);
-                } else if let Some((fmt, done, cur_total, cur_approx)) = parse_progress_line(l) {
-                    phase.clear_detail();
-                    if !current_fmt.is_empty() && fmt != current_fmt {
-                        track_sizes.remove(&current_fmt);
-                        finished_bytes += cur_done;
-                        cur_done = 0;
-                    }
-                    if fmt != current_fmt {
-                        current_fmt = fmt.to_string();
-                    }
-                    if done > cur_done {
-                        cum_received += done - cur_done;
-                        cur_done = done;
-                    }
-                    let total_done = finished_bytes + cur_done;
-                    let cur_key = if track_sizes.contains_key(&current_fmt) { current_fmt.as_str() } else { "" };
-                    let known = track_sizes.get(cur_key).copied();
-                    let rem: u64 = track_sizes
-                        .iter()
-                        .filter(|(k, _)| k.as_str() != cur_key)
-                        .map(|(_, (s, _))| *s)
-                        .sum();
-                    if let Some((known_sz, known_approx)) = known {
-                        if !cur_approx && cur_total > 0 {
-                            track_sizes.insert(cur_key.to_string(), (cur_total, false));
-                            stabilizer.apply(&stats, finished_bytes + cur_total.max(cur_done) + rem, false, total_done);
-                        } else if !known_approx {
-                            stabilizer.apply(&stats, finished_bytes + known_sz.max(cur_done) + rem, false, total_done);
-                        } else if !bg_open && cur_total > 0 && cur_done >= (known_sz / 4).max(4 * 1024 * 1024) {
-                            let all_approx = rem > 0 || cur_approx;
-                            stabilizer.apply(&stats, finished_bytes + cur_total.max(cur_done) + rem, all_approx, total_done);
-                        } else {
-                            stabilizer.apply(&stats, finished_bytes + known_sz.max(cur_done) + rem, true, total_done);
-                        }
-                    } else if cur_total > 0 && (!cur_approx || !bg_open || cur_done >= 8 * 1024 * 1024) {
-                        let any_approx = cur_approx || rem > 0;
-                        stabilizer.apply(&stats, finished_bytes + cur_total.max(cur_done) + rem, any_approx, total_done);
-                    }
-                    stats.set_progress(total_done, cum_received, active_conns);
-                }
-            }
-        }
-    }
-
-    let status = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => {
-            err_task.abort();
-            drop(group_guard);
-            let _ = child.wait().await;
-            return Ok(Outcome::Paused);
-        }
-        s = child.wait() => {
-            group_guard.0 = None;
-            s.map_err(|e| Error::External(format!("yt-dlp wait failed: {e}")))?
-        }
+        set_stage(&phase, phase::IDLE);
+        let last_err = err_task.await.unwrap_or_default();
+        break 'respawn (exit_status, last_err);
     };
-    set_stage(&phase, phase::IDLE);
-    let last_err = err_task.await.unwrap_or_default();
+    let (status, last_err) = status;
     if !status.success() {
         let clean = last_err.trim().strip_prefix("ERROR:").unwrap_or(last_err.trim()).trim();
         return Err(Error::External(if clean.is_empty() { "yt-dlp failed".into() } else { clean.to_string() }));
@@ -7168,11 +7256,11 @@ fn is_native_unsupported(e: &Error) -> bool {
 }
 
 fn is_url_expiry(e: &Error) -> bool {
-    matches!(e, Error::Http(s) if matches!(s.as_u16(), 403 | 404 | 410))
+    matches!(e, Error::LinkExpired) || matches!(e, Error::Http(s) if matches!(s.as_u16(), 403 | 404 | 410))
 }
 
 fn is_http_403(e: &Error) -> bool {
-    matches!(e, Error::Http(s) if s.as_u16() == 403)
+    matches!(e, Error::LinkExpired) || matches!(e, Error::Http(s) if s.as_u16() == 403)
 }
 
 fn is_loopback_url(url: &str) -> bool {
@@ -11889,5 +11977,111 @@ https://example.com/itag/617/v.m3u8
             "short chunked 200 after known total 10 must fail with Incomplete, got {err:?}"
         );
         srv.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn subprocess_reapplies_speed_limit_live_without_progress_spike() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("sdm-ytdlp-live-limit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("mock-ytdlp");
+        let log = dir.join("invocations.log");
+        let dest = dir.join("video.mp4");
+        std::fs::write(&dest, vec![0u8; 64]).unwrap();
+
+        let body = format!(
+            r#"#!/bin/sh
+echo "$*" >> "{log}"
+case "$*" in
+  *"--limit-rate 1048576"*)
+    echo "SDM_PROG:0:100000000:200000000:0"
+    echo "SDM_PROG:0:100500000:200000000:0"
+    sleep 10
+    ;;
+  *)
+    count=$(wc -l < "{log}")
+    if [ "$count" -eq 1 ]; then
+      echo "SDM_PROG:0:100000000:200000000:0"
+      echo "SDM_PROG:0:101000000:200000000:0"
+      sleep 10
+    else
+      echo "SDM_PROG:0:100500000:200000000:0"
+      echo "SDM_PROG:0:200000000:200000000:0"
+      echo "SDM_FILE:{dest}"
+    fi
+    ;;
+esac
+"#,
+            log = log.display(),
+            dest = dest.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let limiter = RateLimiter::new(0);
+        let stats = Arc::new(Stats::default());
+        let phase = Arc::new(phase::Phase::new(phase::IDLE));
+        let cancel = CancellationToken::new();
+        let client = engine::client().unwrap();
+
+        let lim_bg = limiter.clone();
+        let stats_bg = stats.clone();
+        let driver = tokio::spawn(async move {
+            for _ in 0..50 {
+                if stats_bg.downloaded() >= 101_000_000 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(stats_bg.received(), 1_000_000, "initial resumed offset must not spike received");
+            lim_bg.set_rate(1 << 20);
+            for _ in 0..100 {
+                if stats_bg.connections() == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            lim_bg.set_rate(0);
+        });
+
+        let out = run_subprocess(
+            &client,
+            &script,
+            None,
+            "https://example.com/master.m3u8",
+            b"{}",
+            HashMap::new(),
+            Vec::new(),
+            32,
+            "bv*+ba/b",
+            &[],
+            "",
+            &dest,
+            "mp4",
+            limiter,
+            stats.clone(),
+            phase,
+            0,
+            &cancel,
+        )
+        .await
+        .expect("run_subprocess should finish cleanly after live limit changes");
+        driver.await.unwrap();
+
+        assert!(matches!(out, Outcome::Done(p) if p == dest));
+        let lines: Vec<String> = std::fs::read_to_string(&log).unwrap().lines().map(str::to_string).collect();
+        assert_eq!(lines.len(), 3, "expected 3 invocations (unlimited -> 1M -> unlimited), got {lines:?}");
+        assert!(lines[0].contains("-N 32") && !lines[0].contains("--limit-rate"), "run 0: {}", lines[0]);
+        assert!(lines[1].contains("-N 1") && lines[1].contains("--limit-rate 1048576"), "run 1: {}", lines[1]);
+        assert!(lines[2].contains("-N 32") && !lines[2].contains("--limit-rate"), "run 2: {}", lines[2]);
+        assert!(stats.received() < 105_000_000, "resumed offsets must never spike received (got {})", stats.received());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

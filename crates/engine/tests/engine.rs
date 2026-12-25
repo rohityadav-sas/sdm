@@ -933,3 +933,323 @@ async fn adopts_and_cleans_stale_sdm_lock_after_crash() {
     assert_eq!(std::fs::read(&out).unwrap(), expected(200_000));
     assert!(!stale_lock.exists(), "adopted SDM lock should be removed after completion");
 }
+
+#[tokio::test]
+async fn short_expiry_presigned_url_opens_parallel_and_absorbs_post_expiry_403() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let total = 4 * 1024 * 1024u64;
+    let data = expected(total);
+    let reqs = Arc::new(AtomicUsize::new(0));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let reqs_srv = reqs.clone();
+    let data_srv = data.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let n = reqs_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            let body = data_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let got = s.read(&mut buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..got]);
+                // First 2 parallel connections connect before the 30s signature expires;
+                // requests 3+ arrive after expiry and receive 403 Forbidden.
+                if n > 2 {
+                    let _ = s.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    return;
+                }
+                let (start, end) = parse_range_header(&req_text, total);
+                assert_eq!(end, total - 1, "short-expiry workers should request open-ended ranges");
+                let slice = &body[start as usize..=end as usize];
+                let hdr = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nETag: \"s3-1\"\r\nConnection: close\r\n\r\n",
+                    slice.len()
+                );
+                if s.write_all(hdr.as_bytes()).await.is_ok() {
+                    for chunk in slice.chunks(64 * 1024) {
+                        if s.write_all(chunk).await.is_err() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                }
+            });
+        }
+    });
+
+    let dir = tmp("short-expiry-s3-parallel");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let url = format!("http://{addr}/CiscoPacketTracer.deb?X-Amz-Expires=30&Expires={}&X-Amz-Signature=abc", now + 30);
+    let mut r = Request::new(url, Target::Dir(dir.to_path_buf()));
+    r.connections = 4;
+    let out = fetch_req(&r).await.expect("live open-ended streams should absorb post-expiry 403 segments");
+    assert_eq!(std::fs::read(&out).unwrap(), data);
+    assert!(reqs.load(Ordering::SeqCst) >= 3, "should attempt parallel connections upfront before expiry");
+    assert!(no_partials(&dir));
+}
+
+#[tokio::test]
+async fn short_expiry_dropped_worker_after_expiry_adopted_by_upstream_stream() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let total = 4 * 1024 * 1024u64;
+    let data = expected(total);
+    let reqs = Arc::new(AtomicUsize::new(0));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let reqs_srv = reqs.clone();
+    let data_srv = data.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let n = reqs_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            let body = data_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let got = s.read(&mut buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..got]);
+                // Any reconnect after the initial 2 sockets hits 403 (expired signature).
+                if n > 2 {
+                    let _ = s.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    return;
+                }
+                let (start, end) = parse_range_header(&req_text, total);
+                let slice = &body[start as usize..=end as usize];
+                let hdr = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nETag: \"s3-drop\"\r\nConnection: close\r\n\r\n",
+                    slice.len()
+                );
+                if s.write_all(hdr.as_bytes()).await.is_err() {
+                    return;
+                }
+                if n == 2 {
+                    // Worker 2 writes 512 KiB of its range, then drops mid-transfer!
+                    let _ = s.write_all(&slice[..512 * 1024]).await;
+                    return;
+                }
+                // Worker 1 streams slowly so worker 2 drops & 403s before worker 1 reaches 2 MiB.
+                for chunk in slice.chunks(64 * 1024) {
+                    if s.write_all(chunk).await.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(6)).await;
+                }
+            });
+        }
+    });
+
+    let dir = tmp("short-expiry-mid-drop");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let url = format!("http://{addr}/CiscoPacketTracer.deb?X-Amz-Expires=30&Expires={}&X-Amz-Signature=abc", now + 30);
+    let mut r = Request::new(url, Target::Dir(dir.to_path_buf()));
+    r.connections = 2;
+    let out = fetch_req(&r).await.expect("upstream open stream should adopt dropped worker's remaining bytes");
+    assert_eq!(std::fs::read(&out).unwrap(), data);
+    assert!(reqs.load(Ordering::SeqCst) >= 2, "both initial parallel connections should have opened");
+    assert!(no_partials(&dir));
+}
+
+#[tokio::test]
+async fn imminent_expiry_presigned_url_stays_single_connection() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let data = expected(3 * 1024 * 1024);
+    let reqs = Arc::new(AtomicUsize::new(0));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let reqs_srv = reqs.clone();
+    let data_srv = data.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let n = reqs_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            let body = data_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                if n > 1 {
+                    let _ = s.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    return;
+                }
+                let hdr = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{}\r\nContent-Length: {}\r\nETag: \"s3-imm\"\r\nConnection: close\r\n\r\n",
+                    body.len() - 1,
+                    body.len(),
+                    body.len()
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let _ = s.write_all(&body).await;
+            });
+        }
+    });
+
+    let dir = tmp("imminent-expiry-s3");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let url = format!("http://{addr}/CiscoPacketTracer.deb?X-Amz-Expires=2&Expires={}&X-Amz-Signature=abc", now + 2);
+    let mut r = Request::new(url, Target::Dir(dir.to_path_buf()));
+    r.connections = 16;
+    let out = fetch_req(&r).await.expect("imminent-expiry presigned URL should complete on connection 0");
+    assert_eq!(std::fs::read(&out).unwrap(), data);
+    assert_eq!(reqs.load(Ordering::SeqCst), 1, "must reuse probe stream without opening doomed extra requests");
+    assert!(no_partials(&dir));
+}
+
+#[tokio::test]
+async fn opaque_expiring_link_rolls_back_split_and_completes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let total = 3 * 1024 * 1024u64;
+    let data = expected(total);
+    let reqs = Arc::new(AtomicUsize::new(0));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let reqs_srv = reqs.clone();
+    let data_srv = data.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let n = reqs_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            let body = data_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let got = s.read(&mut buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..got]);
+                // First 2 requests succeed (probe bytes=0- and worker 2's initial range).
+                // Any subsequent request (dynamic split after worker 2 finishes) gets 403!
+                if n > 2 {
+                    let _ = s.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    return;
+                }
+                let (start, end) = req_text
+                    .lines()
+                    .find_map(|line| {
+                        let rest = line.strip_prefix("range: bytes=").or_else(|| line.strip_prefix("Range: bytes="))?;
+                        let (a, b) = rest.trim().split_once('-')?;
+                        let s: usize = a.parse().ok()?;
+                        let e: usize = if b.is_empty() { body.len() - 1 } else { b.parse().ok()? };
+                        Some((s, e.min(body.len() - 1)))
+                    })
+                    .unwrap_or((0, body.len() - 1));
+                let slice = &body[start..=end];
+                let hdr = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nETag: \"op1\"\r\nConnection: close\r\n\r\n",
+                    body.len(),
+                    slice.len()
+                );
+                if s.write_all(hdr.as_bytes()).await.is_err() {
+                    return;
+                }
+                if n == 1 {
+                    // Slow down worker 1 slightly so worker 2 finishes first and attempts a dynamic split!
+                    for chunk in slice.chunks(64 * 1024) {
+                        if s.write_all(chunk).await.is_err() {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(8)).await;
+                    }
+                } else {
+                    let _ = s.write_all(slice).await;
+                }
+            });
+        }
+    });
+
+    let dir = tmp("opaque-split-rollback");
+    let mut r = Request::new(format!("http://{addr}/opaque.bin?token=secret"), Target::Dir(dir.to_path_buf()));
+    r.connections = 2;
+    let out = fetch_req(&r).await.expect("split rollback on 403 should allow worker 1 to finish seamlessly");
+    assert_eq!(std::fs::read(&out).unwrap(), data);
+    assert!(reqs.load(Ordering::SeqCst) >= 3, "expected worker 2 to attempt a dynamic split and hit 403");
+    assert!(no_partials(&dir));
+}
+
+#[tokio::test]
+async fn already_expired_presigned_url_reports_link_expired() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = l.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let _ = s.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+        }
+    });
+    let dir = tmp("expired-403");
+    let url = format!("http://{addr}/old.deb?X-Amz-Date=20200101T000000Z&X-Amz-Expires=30&X-Amz-Signature=dead");
+    let r = Request::new(url, Target::Dir(dir.to_path_buf()));
+    let err = fetch_req(&r).await.unwrap_err();
+    assert!(matches!(err, Error::LinkExpired), "expected LinkExpired, got {err:?}");
+}
+
+#[tokio::test]
+async fn refreshed_presigned_url_resumes_partial_download_without_restarting() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let total = 8 * 1024 * 1024u64;
+    let data = expected(total);
+    let reqs = Arc::new(AtomicUsize::new(0));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let reqs_srv = reqs.clone();
+    let data_srv = data.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let n = reqs_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            let body = data_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let got = s.read(&mut buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..got]);
+                // Old signature ("sig=old") drops worker 2 after 3 MiB (> MAX_ADOPT_GAP = 2 MiB)
+                // and rejects any reconnect with 403. New signature ("sig=fresh") serves normally.
+                let is_old = req_text.contains("X-Amz-Signature=old");
+                if is_old && n > 2 {
+                    let _ = s.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    return;
+                }
+                let (start, end) = parse_range_header(&req_text, total);
+                let slice = &body[start as usize..=end as usize];
+                let hdr = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nETag: \"pt-920\"\r\nConnection: close\r\n\r\n",
+                    slice.len()
+                );
+                if s.write_all(hdr.as_bytes()).await.is_err() {
+                    return;
+                }
+                if is_old && n == 2 {
+                    // Write 3 MiB of the 4 MiB second half (leaving 1 MiB past the 2 MiB gap cap), then drop.
+                    let _ = s.write_all(&slice[..3 * 1024 * 1024]).await;
+                    return;
+                }
+                let _ = s.write_all(slice).await;
+            });
+        }
+    });
+
+    let dir = tmp("presigned-refresh-resume");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let old_url = format!("http://{addr}/PacketTracer.deb?X-Amz-Expires=30&Expires={}&X-Amz-Signature=old", now + 30);
+    let mut r1 = Request::new(old_url, Target::Dir(dir.to_path_buf()));
+    r1.connections = 2;
+    let err = fetch_req(&r1).await.unwrap_err();
+    assert!(matches!(err, Error::LinkExpired), "unreached gap > MAX_ADOPT_GAP must surface LinkExpired, got {err:?}");
+    let (done, tot) = engine::saved_progress(&dir.join("PacketTracer.deb")).expect("partial progress must be saved");
+    assert_eq!(tot, total);
+    assert!(done >= 6 * 1024 * 1024, "healthy worker progress should be preserved (got {done})");
+
+    // Re-adding with a fresh rotated signature resumes the exact same .part file!
+    let fresh_url = format!("http://{addr}/PacketTracer.deb?X-Amz-Expires=30&Expires={}&X-Amz-Signature=fresh", now + 30);
+    let mut r2 = Request::new(fresh_url, Target::Dir(dir.to_path_buf()));
+    r2.connections = 2;
+    let (outcome, stats) = run(&r2).await.expect("refreshed presigned URL should resume and complete");
+    let Outcome::Done(out) = outcome else { panic!("expected Done") };
+    assert_eq!(out, dir.join("PacketTracer.deb"), "must resume existing partial instead of creating a numbered copy");
+    assert_eq!(std::fs::read(&out).unwrap(), data);
+    assert!(stats.received() < total / 2, "must only download remaining bytes (received {})", stats.received());
+    assert!(no_partials(&dir));
+}

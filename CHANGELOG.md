@@ -1,5 +1,10 @@
 # Changelog
 
+## v2.1.6
+
+- Preserve full multi-connection speed on short-expiry signed URLs (such as AWS S3 `X-Amz-Expires=30`) by launching parallel open-ended range requests upfront, freezing late splits, adopting nearby dropped segments without re-opening HTTP requests, and automatically resuming when a refreshed link is clicked.
+- Apply speed limit changes live to `yt-dlp` subprocess downloads (debounced respawn preserving progress without speed spikes) and share the global speed limit across concurrent `yt-dlp` and in-process downloads.
+
 ## v2.1.5
 
 - Fix HTTP 403 errors on sibling-subdomain downloads (such as Google Gemini downloads on `contribution.usercontent.google.com`) by stopping the browser extension from leaking referrer host-only cookies.

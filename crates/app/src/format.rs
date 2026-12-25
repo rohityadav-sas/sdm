@@ -65,6 +65,7 @@ pub fn fmt_ago(secs: u64) -> String {
 pub fn friendly(e: &engine::Error) -> String {
     use engine::Error as E;
     match e {
+        E::LinkExpired => "Download link expired — click the link again to resume".into(),
         E::Http(s) => match s.as_u16() {
             403 => "Server refused access (403)".into(),
             404 => "File not found (404)".into(),

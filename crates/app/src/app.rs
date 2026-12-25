@@ -1378,7 +1378,9 @@ impl Ctl {
     }
 
     fn same_target(it: &Item, url: &str, video_key: Option<&str>) -> bool {
-        it.url == url || video_key.is_some_and(|k| ytdlp::is_video_url(&it.url) && ytdlp::dedupe_key(&it.url) == k)
+        it.url == url
+            || (video_key.is_none() && it.video_quality.is_none() && engine::same_signed_resource(&it.url, url))
+            || video_key.is_some_and(|k| ytdlp::is_video_url(&it.url) && ytdlp::dedupe_key(&it.url) == k)
     }
 
     fn finished_match(&self, url: &str, video_key: Option<&str>, want_quality: Option<i32>) -> Option<usize> {
@@ -1427,6 +1429,11 @@ impl Ctl {
         if let Some(i) = self.items.iter().position(|i| {
             !matches!(i.state, State::Done { .. }) && Self::same_target(i, url, want_key.as_deref())
         }) {
+            let old_url = self.items[i].url.clone();
+            let url_refreshed = old_url != url && engine::same_signed_resource(&old_url, url);
+            if url_refreshed {
+                self.items[i].url = url.to_string();
+            }
             if !headers.is_empty() {
                 self.items[i].headers = headers; // fresher cookies
             }
@@ -1438,11 +1445,19 @@ impl Ctl {
                 self.items[i].video_thumb = None;
             }
             if self.items[i].job().is_none() {
-                self.start(i);
-                self.toast("Resuming download");
+                self.start_with_probe(i, probed);
+                self.toast(if url_refreshed { "Resuming with fresh download link" } else { "Resuming download" });
+            } else if url_refreshed && engine::is_url_expired(&old_url) {
+                if let State::Running(j) = &mut self.items[i].state {
+                    j.pausing = true;
+                    j.resume = true;
+                    j.cancel.cancel();
+                }
+                self.toast("Refreshing expired download link…");
             } else {
                 self.toast("That download is already in your list");
             }
+            self.save_soon();
             return Added::Existing;
         }
         if video_quality.is_some()

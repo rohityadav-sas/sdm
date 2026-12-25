@@ -1,7 +1,7 @@
 //! On-disk state: target paths, the `.part.json` resume file, disk space.
 
 use crate::Error;
-use crate::probe::Probe;
+use crate::probe::{Probe, same_signed_resource};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -172,7 +172,17 @@ impl Meta {
     }
     /// Does the server still serve the exact file this state belongs to?
     pub fn matches(&self, url: &str, p: &Probe) -> bool {
-        self.url == url && self.total == p.total && self.etag == p.etag && self.last_modified == p.last_modified
+        if self.total != p.total {
+            return false;
+        }
+        if self.url == url {
+            return self.etag == p.etag && self.last_modified == p.last_modified;
+        }
+        // Rotating presigned URL (S3, GCS, CloudFront, Azure SAS, Akamai): require
+        // matching canonical resource, known size, and at least one server validator.
+        let validator_matches = (self.etag.is_some() && self.etag == p.etag)
+            || (self.last_modified.is_some() && self.last_modified == p.last_modified);
+        self.total.is_some() && validator_matches && same_signed_resource(&self.url, url)
     }
 }
 
@@ -255,7 +265,7 @@ pub(crate) fn claim(dir: &Path, url: &str, filename: &str) -> std::io::Result<Pa
         };
         let mut p = Paths::at(dest);
         p._lock = Some(lock);
-        if p.saved.as_ref().is_some_and(|m| m.url == url) {
+        if p.saved.as_ref().is_some_and(|m| m.url == url || same_signed_resource(&m.url, url)) {
             return Ok(p);
         }
         if p.dest.exists() || p.part.exists() {
