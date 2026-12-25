@@ -18,7 +18,7 @@ pub use probe::{
     ContentRange, UrlExpiry, canonical_signed_url, is_url_expired, name_from_url, parse_content_range, parse_url_expiry,
     same_signed_resource, sanitize,
 };
-pub use reqwest::header::HeaderMap;
+pub use reqwest::header::{CONNECTION, HeaderMap, HeaderValue};
 pub use reqwest::{Client, Error as HttpError, Response as HttpResponse, StatusCode, Url};
 pub use state::{discard, saved_progress};
 pub use tokio_util::sync::CancellationToken;

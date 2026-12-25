@@ -687,6 +687,8 @@ pub struct FormatInfo {
     format_note: Option<String>,
     http_headers: Option<HashMap<String, String>>,
     #[serde(default)]
+    cookies: Option<String>,
+    #[serde(default)]
     language: Option<String>,
     #[serde(default)]
     language_preference: Option<i32>,
@@ -738,6 +740,8 @@ struct Extract {
     url: Option<String>,
     protocol: Option<String>,
     http_headers: Option<HashMap<String, String>>,
+    #[serde(default)]
+    cookies: Option<String>,
     requested_formats: Option<Vec<FormatInfo>>,
     uploader: Option<String>,
     channel: Option<String>,
@@ -1564,6 +1568,7 @@ fn build_qualities(url: &str, extract: &Extract, raw_json: &[u8]) -> Vec<VideoQu
             abr: None,
             format_note: None,
             http_headers: extract.http_headers.clone(),
+            cookies: extract.cookies.clone(),
             language: None,
             language_preference: None,
         };
@@ -2576,7 +2581,7 @@ pub async fn probe_inspection_sizes(
             return;
         }
         let is_hls = matches!(f.protocol.as_deref(), Some("m3u8" | "m3u8_native"));
-        out.push((u.to_string(), is_hls, format_headers(headers, f.http_headers.as_ref())));
+        out.push((u.to_string(), is_hls, format_headers_with_cookies(headers, f.http_headers.as_ref(), f.cookies.as_deref())));
     };
 
     for q in qualities.iter() {
@@ -3663,6 +3668,7 @@ fn parse_hls_master(base_url: &str, text: &str) -> Option<ParsedHlsMaster> {
                     abr: None,
                     format_note: note,
                     http_headers: None,
+                    cookies: None,
                     language: lang.map(str::to_string),
                     language_preference: is_default.then_some(10),
                 });
@@ -3724,6 +3730,7 @@ fn parse_hls_master(base_url: &str, text: &str) -> Option<ParsedHlsMaster> {
                 abr: None,
                 format_note: None,
                 http_headers: None,
+                cookies: None,
                 language: None,
                 language_preference: None,
             });
@@ -3793,6 +3800,7 @@ async fn enrich_from_hls_master(
         url: Some(final_url),
         protocol: Some("m3u8_native".into()),
         http_headers: None,
+        cookies: None,
         requested_formats: None,
         uploader: None,
         channel: None,
@@ -5197,17 +5205,58 @@ fn reserve_unique_dest(dir: &Path, title: &str, ext: &str) -> std::io::Result<Pa
     unreachable!("some name is free")
 }
 
-fn format_headers(extra: &[(String, String)], fmt_hdrs: Option<&HashMap<String, String>>) -> engine::HeaderMap {
+fn cookie_header_from_set_cookie(raw: &str) -> String {
+    const ATTRS: &[&str] = &[
+        "domain", "path", "expires", "max-age", "samesite", "secure", "httponly", "priority", "partitioned",
+    ];
+    let mut pairs = Vec::new();
+    for part in raw.split(';') {
+        let item = part.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let Some((name, _)) = item.split_once('=') else { continue };
+        if ATTRS.iter().any(|a| name.trim().eq_ignore_ascii_case(a)) {
+            continue;
+        }
+        if !name.trim().is_empty() {
+            pairs.push(item);
+        }
+    }
+    pairs.join("; ")
+}
+
+fn format_headers_with_cookies(
+    extra: &[(String, String)],
+    fmt_hdrs: Option<&HashMap<String, String>>,
+    fmt_cookies: Option<&str>,
+) -> engine::HeaderMap {
     let mut pairs: Vec<(String, String)> = fmt_hdrs
         .into_iter()
         .flat_map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())))
         .collect();
-    for (k, v) in filtered_cli_headers(extra) {
+    // Preserve `Cookie` and `User-Agent` for native Rust HTTP requests (only CLI
+    // `--add-header` flags need `filtered_cli_headers`, because yt-dlp takes them separately).
+    for (k, v) in extra {
         if !pairs.iter().any(|(ek, _)| ek.eq_ignore_ascii_case(k)) {
-            pairs.push((k.to_string(), v.to_string()));
+            pairs.push((k.clone(), v.clone()));
+        }
+    }
+    // Extractors like TikTok return required auth cookies (e.g. `tt_chain_token`) in a
+    // separate `cookies` field on each format object rather than inside `http_headers`.
+    if let Some(raw) = fmt_cookies.filter(|s| !s.trim().is_empty())
+        && !pairs.iter().any(|(ek, _)| ek.eq_ignore_ascii_case("cookie"))
+    {
+        let cookie = cookie_header_from_set_cookie(raw);
+        if !cookie.is_empty() {
+            pairs.push(("Cookie".into(), cookie));
         }
     }
     engine::header_map(pairs)
+}
+
+fn format_headers(extra: &[(String, String)], fmt_hdrs: Option<&HashMap<String, String>>) -> engine::HeaderMap {
+    format_headers_with_cookies(extra, fmt_hdrs, None)
 }
 
 /// Remove any unfinished video/audio/mux leftovers associated with `dest`.
@@ -5734,8 +5783,11 @@ fn youtube_clen(url: &str) -> Option<u64> {
     if !engine::Url::parse(url).ok()?.host_str()?.ends_with(".googlevideo.com") {
         return None;
     }
-    // `sgovp` holds the video source's parameters (`sgoap` is the audio's).
-    let params = url.split_once("/sgovp/").map_or(url, |(_, rest)| rest);
+    // `sgovp` holds the video source's parameters; `sgoap` holds the audio's.
+    let params = url
+        .split_once("/sgovp/")
+        .or_else(|| url.split_once("/sgoap/"))
+        .map_or(url, |(_, rest)| rest);
     let b = params.as_bytes();
     let mut i = 0;
     while i + 5 <= b.len() {
@@ -5773,6 +5825,7 @@ async fn fetch_hls_segment(
     headers: engine::HeaderMap,
     limiter: Arc<RateLimiter>,
     stats: Arc<Stats>,
+    track_in_flight: bool,
     cancel: CancellationToken,
 ) -> std::result::Result<(usize, Vec<u8>, bool), Error> {
     let mut attempts = 0u32;
@@ -5781,7 +5834,9 @@ async fn fetch_hls_segment(
     let mut known_total: Option<u64> = None;
     let drop_partial_on_err = |partial: &mut Vec<u8>| {
         if !partial.is_empty() {
-            stats.sub_downloaded(partial.len() as u64);
+            if track_in_flight {
+                stats.sub_downloaded(partial.len() as u64);
+            }
             partial.clear();
         }
     };
@@ -5798,7 +5853,7 @@ async fn fetch_hls_segment(
             && (limiter.rate() == 0 || limiter.rate() >= 256 * 1024);
 
         let mut req = client.get(&url).headers(headers.clone());
-        let base_len = partial.len() as u64;
+        let mut base_len = partial.len() as u64;
         if base_len > 0 {
             req = req.header("Range", format!("bytes={base_len}-"));
         }
@@ -5866,7 +5921,8 @@ async fn fetch_hls_segment(
                 _ = tokio::time::sleep(delay) => continue,
             }
         }
-        let expected_total: Option<u64> = if status == engine::StatusCode::PARTIAL_CONTENT {
+        let is_partial = status == engine::StatusCode::PARTIAL_CONTENT;
+        let expected_total: Option<u64> = if is_partial {
             match parsed_range {
                 Some(engine::ContentRange::Satisfied { start, total: Some(t), .. }) if start == base_len => {
                     if known_total.is_some_and(|k| k != t) {
@@ -5895,6 +5951,7 @@ async fn fetch_hls_segment(
             if base_len > 0 && status == engine::StatusCode::OK {
                 // Server ignored `Range`: reset from 0 cleanly so we never duplicate bytes.
                 drop_partial_on_err(&mut partial);
+                base_len = 0;
             }
             if let Some(t) = cl {
                 known_total = Some(t);
@@ -5927,7 +5984,9 @@ async fn fetch_hls_segment(
                         }
                         let sn = part.len() as u64;
                         stats.add_received(sn);
-                        stats.add_downloaded(sn);
+                        if track_in_flight {
+                            stats.add_downloaded(sn);
+                        }
                         partial.extend_from_slice(part);
                         off += step;
                     }
@@ -5962,7 +6021,7 @@ async fn fetch_hls_segment(
                     None => return Ok((idx, partial, true)),
                     Some(total) if got == total => return Ok((idx, partial, true)),
                     Some(total) if got < total => {
-                        if got > base_len && range_hops < 64 {
+                        if is_partial && got > base_len && range_hops < 64 {
                             // Server capped a 206 range or closed after partial progress:
                             // continue requesting the remaining bytes from `got`.
                             range_hops += 1;
@@ -6161,7 +6220,19 @@ impl TotalStabilizer {
             return;
         }
         if self.exact {
-            if live_done > self.last_total {
+            // If an earlier "exact" total turned out smaller than actual downloaded bytes
+            // (e.g. yt-dlp reported a single track/segment total before the larger track),
+            // allow the real larger total to replace it instead of pinning at 100.0%.
+            if floor > self.last_total && (!approx || live_done >= self.last_total) {
+                self.last_total = floor;
+                if approx {
+                    self.exact = false;
+                    self.last_approx_at = Some(tokio::time::Instant::now());
+                    stats.set_total_approx(floor, true);
+                } else {
+                    stats.set_total(floor);
+                }
+            } else if live_done > self.last_total {
                 self.last_total = live_done;
                 stats.set_total(live_done);
             }
@@ -6308,6 +6379,15 @@ async fn download_hls_track_with_budget(
     let hls_pending_path = with_suffix(&track_path, ".hls.pending");
     let key = resume_key.unwrap_or(m3u8_url).to_string();
     let total_items = items.len();
+    // YouTube HLS segment URLs (`googlevideo.com/.../file/seg.ts`) ignore `Range` and
+    // always return HTTP 200 with full segments, so saving/counting in-flight partials
+    // would only inflate progress and snap backward on resume.
+    let is_youtube_hls = items
+        .first()
+        .and_then(|(u, _)| engine::Url::parse(u).ok())
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|h| h.ends_with(".googlevideo.com"));
+    let track_in_flight = !is_youtube_hls;
 
     let saved = resume_key
         .and_then(|_| std::fs::read(&hls_meta_path).ok().and_then(|b| serde_json::from_slice::<HlsState>(&b).ok()))
@@ -6320,6 +6400,7 @@ async fn download_hls_track_with_budget(
             f.set_len(s.written)?;
             f.seek(SeekFrom::Start(s.written))?;
             let (pend, part) = load_hls_pending(&hls_pending_path, s.next_seg, total_items);
+            let part = if track_in_flight { part } else { BTreeMap::new() };
             (f, s.next_seg, s.written, s.init_bytes, s.media_done, s.media_bytes, s.media_secs, pend, part)
         } else {
             let _ = std::fs::remove_file(&hls_pending_path);
@@ -6409,13 +6490,13 @@ async fn download_hls_track_with_budget(
     };
     let mut set: JoinSet<(bool, usize, std::result::Result<(usize, Vec<u8>, bool), Error>)> = JoinSet::new();
     let mut seg_tokens: HashMap<usize, (CancellationToken, tokio::time::Instant)> = HashMap::new();
-    let mut hedge_tokens: HashMap<usize, CancellationToken> = HashMap::new();
+    let mut hedge_tokens: HashMap<usize, Vec<CancellationToken>> = HashMap::new();
+    let mut hedge_meta: HashMap<usize, (usize, tokio::time::Instant)> = HashMap::new();
+    let mut active_hedges = 0usize;
     let mut completed_in_run: std::collections::HashSet<usize> = pending.keys().copied().collect();
     let mut pending_bytes = pending_bytes;
     let mut next_enqueue = next_write;
     let mut in_flight = 0usize;
-    let mut segs_since_save = 0usize;
-    let mut last_save = tokio::time::Instant::now();
 
     let persist = |next_seg: usize, written: u64, init_b: u64, m_done: u64, m_bytes: u64, m_secs: f64| {
         save_hls_state(&hls_meta_path, &HlsState {
@@ -6429,6 +6510,52 @@ async fn download_hls_track_with_budget(
             media_secs: m_secs,
         });
     };
+
+    // Dedicated background writer task so `write_all` + `flush` + `sync_data`
+    // never block the HTTP coordinator loop or stall refilling connections.
+    struct HlsWriteCmd {
+        chunk: Vec<u8>,
+        next_seg: usize,
+        written: u64,
+        init_b: u64,
+        m_done: u64,
+        m_bytes: u64,
+        m_secs: f64,
+    }
+    let (write_tx, mut write_rx) = tokio::sync::mpsc::channel::<HlsWriteCmd>(base_workers.saturating_mul(8).max(96));
+    let meta_path_w = hls_meta_path.clone();
+    let key_w = key.clone();
+    let writer_task = tokio::task::spawn_blocking(move || -> std::result::Result<File, std::io::Error> {
+        use std::io::Write;
+        let mut segs_since_save = 0usize;
+        let mut last_save = std::time::Instant::now();
+        while let Some(cmd) = write_rx.blocking_recv() {
+            writer.write_all(&cmd.chunk)?;
+            segs_since_save += 1;
+            if segs_since_save >= 32 || last_save.elapsed() >= Duration::from_secs(5) {
+                writer.flush()?;
+                writer.get_ref().sync_data()?;
+                save_hls_state(&meta_path_w, &HlsState {
+                    key: key_w.clone(),
+                    total_segs: total_items,
+                    next_seg: cmd.next_seg,
+                    written: cmd.written,
+                    init_bytes: cmd.init_b,
+                    media_done: cmd.m_done,
+                    media_bytes: cmd.m_bytes,
+                    media_secs: cmd.m_secs,
+                });
+                segs_since_save = 0;
+                last_save = std::time::Instant::now();
+            }
+        }
+        writer.flush()?;
+        let file = writer.into_inner().map_err(|e| e.into_error())?;
+        file.sync_data()?;
+        Ok(file)
+    });
+    let mut write_tx = Some(write_tx);
+    let mut write_err: Option<std::io::Error> = None;
 
     if let Some(p) = phase {
         p.clear_detail();
@@ -6464,36 +6591,40 @@ async fn download_hls_track_with_budget(
             in_flight += 1;
             let (c, u, h, l, st) = (client.clone(), items[idx].0.clone(), headers.clone(), limiter.clone(), stats.clone());
             set.spawn(async move {
-                (false, idx, fetch_hls_segment(c, idx, u, prefix, h, l, st, seg_tok).await)
+                (false, idx, fetch_hls_segment(c, idx, u, prefix, h, l, st, track_in_flight, seg_tok).await)
             });
         }
 
         // Proactive hedging:
         // 1) Head-of-line: if `next_write` lags while newer segments behind it already finished,
-        //    hedge `next_write` immediately (faster when pending buffer is half full) so it never stalls draining.
+        //    launch up to 3 fresh `Connection: close` hedges so a double-throttled edge never stalls draining.
         // 2) Tail: once all segments are queued, hedge up to 4 stragglers running >= 1.5s.
         let tail_hedging = next_enqueue >= total_items && !cancel.is_cancelled();
+        let hol_hedges_done = hedge_meta.get(&next_write).map_or(0, |m| m.0);
         let hol_waiting = !cancel.is_cancelled()
             && pending.len() >= 4
             && !completed_in_run.contains(&next_write)
             && seg_tokens.contains_key(&next_write)
-            && !hedge_tokens.contains_key(&next_write);
-        if (tail_hedging || hol_waiting) && hedge_tokens.len() < 4 {
+            && hol_hedges_done < 3;
+        if (tail_hedging || hol_waiting) && active_hedges < 4 {
             let now = tokio::time::Instant::now();
             let hol_threshold = if pending_bytes >= max_pending_bytes / 2 {
-                Duration::from_millis(800)
+                Duration::from_millis(1000)
             } else {
-                Duration::from_millis(1200)
+                Duration::from_millis(1500)
             };
             let mut to_hedge: Vec<usize> = Vec::new();
-            if hol_waiting
-                && let Some((_, started)) = seg_tokens.get(&next_write)
-                && now.duration_since(*started) >= hol_threshold
-            {
-                to_hedge.push(next_write);
+            if hol_waiting {
+                let last_at = hedge_meta
+                    .get(&next_write)
+                    .map(|m| m.1)
+                    .or_else(|| seg_tokens.get(&next_write).map(|(_, s)| *s));
+                if last_at.is_some_and(|t| now.duration_since(t) >= hol_threshold) {
+                    to_hedge.push(next_write);
+                }
             }
             if tail_hedging {
-                let cap = 4usize.saturating_sub(hedge_tokens.len() + to_hedge.len());
+                let cap = 4usize.saturating_sub(active_hedges + to_hedge.len());
                 for (idx, (_, started)) in &seg_tokens {
                     if to_hedge.len() >= cap + usize::from(!to_hedge.is_empty()) {
                         break;
@@ -6509,17 +6640,22 @@ async fn download_hls_track_with_budget(
             }
             for idx in to_hedge {
                 let h_tok = cancel.child_token();
-                hedge_tokens.insert(idx, h_tok.clone());
-                let (c, u, h, l) = (client.clone(), items[idx].0.clone(), headers.clone(), limiter.clone());
+                hedge_tokens.entry(idx).or_default().push(h_tok.clone());
+                let next_cnt = hedge_meta.get(&idx).map_or(1, |m| m.0 + 1);
+                hedge_meta.insert(idx, (next_cnt, now));
+                active_hedges += 1;
+                let mut h_headers = headers.clone();
+                h_headers.insert(engine::CONNECTION, engine::HeaderValue::from_static("close"));
+                let (c, u, l) = (client.clone(), items[idx].0.clone(), limiter.clone());
                 let scratch = Arc::new(Stats::default());
                 scratch.set_connections(1);
                 set.spawn(async move {
-                    (true, idx, fetch_hls_segment(c, idx, u, Vec::new(), h, l, scratch, h_tok).await)
+                    (true, idx, fetch_hls_segment(c, idx, u, Vec::new(), h_headers, l, scratch, false, h_tok).await)
                 });
             }
         }
         // Publish connection count only after refilling slots so UI never flickers on every segment finish.
-        stats.set_connections((in_flight + hedge_tokens.len()).min(workers));
+        stats.set_connections((in_flight + active_hedges).min(workers));
         if next_write >= total_items {
             break;
         }
@@ -6527,7 +6663,7 @@ async fn download_hls_track_with_budget(
             Cancelled,
             Joined(Option<T>),
         }
-        let need_hedge_tick = (tail_hedging && !seg_tokens.is_empty() && hedge_tokens.len() < seg_tokens.len()) || hol_waiting;
+        let need_hedge_tick = (tail_hedging && !seg_tokens.is_empty() && active_hedges < 4) || hol_waiting;
         let budget_notify = budget.as_ref().map(|b| b.changed.notified());
         let res = match (need_hedge_tick, budget_notify) {
             (true, Some(bn)) => tokio::select! {
@@ -6567,67 +6703,88 @@ async fn download_hls_track_with_budget(
                         if let Some((pt, _)) = seg_tokens.remove(&idx) {
                             pt.cancel();
                         }
-                        if let Some(ht) = hedge_tokens.remove(&idx) {
-                            ht.cancel();
+                        if let Some(hts) = hedge_tokens.remove(&idx) {
+                            for ht in hts {
+                                ht.cancel();
+                            }
                         }
+                        hedge_meta.remove(&idx);
                         pending_bytes += buf.len() as u64;
                         pending.insert(idx, buf);
-                    } else if !is_hedge && !buf.is_empty() {
+                    } else if track_in_flight && !is_hedge && !buf.is_empty() {
                         partials.insert(idx, buf);
                     }
                 }
             }
-            while let Some(chunk) = pending.remove(&next_write) {
-                writer.write_all(&chunk)?;
-                let len = chunk.len() as u64;
-                pending_bytes = pending_bytes.saturating_sub(len);
-                written_bytes += len;
-                if has_init && next_write == 0 {
-                    init_bytes = len;
-                } else {
-                    media_segs_done += 1;
-                    media_bytes_done += len;
-                    media_secs_done += items[next_write].1;
+            if let Some(tx) = &write_tx {
+                while let Some(chunk) = pending.remove(&next_write) {
+                    let len = chunk.len() as u64;
+                    pending_bytes = pending_bytes.saturating_sub(len);
+                    written_bytes += len;
+                    if has_init && next_write == 0 {
+                        init_bytes = len;
+                    } else {
+                        media_segs_done += 1;
+                        media_bytes_done += len;
+                        media_secs_done += items[next_write].1;
+                    }
+                    next_write += 1;
+                    if tx.send(HlsWriteCmd {
+                        chunk,
+                        next_seg: next_write,
+                        written: written_bytes,
+                        init_b: init_bytes,
+                        m_done: media_segs_done,
+                        m_bytes: media_bytes_done,
+                        m_secs: media_secs_done,
+                    }).await.is_err() {
+                        break;
+                    }
                 }
-                next_write += 1;
             }
             stats.set_downloaded(written_bytes + pending_bytes + map_bytes(&partials));
             stats.set_connections(0);
-            if writer.flush().is_ok()
-                && let Ok(f) = writer.into_inner()
-                && matches!(tokio::task::spawn_blocking(move || f.sync_data()).await, Ok(Ok(())))
-            {
-                persist(next_write, written_bytes, init_bytes, media_segs_done, media_bytes_done, media_secs_done);
-                save_hls_pending(&hls_pending_path, &pending, &partials);
+            drop(write_tx.take());
+            match writer_task.await {
+                Ok(Ok(_)) => {
+                    persist(next_write, written_bytes, init_bytes, media_segs_done, media_bytes_done, media_secs_done);
+                    save_hls_pending(&hls_pending_path, &pending, &partials);
+                    return Ok(Outcome::Paused);
+                }
+                Ok(Err(e)) => return Err(e.into()),
+                Err(e) => return Err(std::io::Error::other(e.to_string()).into()),
             }
-            return Ok(Outcome::Paused);
         };
         let Some(joined) = opt_joined else { break };
         let (is_hedge, task_idx, seg_res) = joined.map_err(|e| Error::External(e.to_string()))?;
         if !is_hedge {
             in_flight = in_flight.saturating_sub(1);
         } else {
-            hedge_tokens.remove(&task_idx);
+            active_hedges = active_hedges.saturating_sub(1);
         }
         match seg_res {
             Ok((idx, buf, true)) => {
                 if idx < next_write || !completed_in_run.insert(idx) {
+                    if track_in_flight && !is_hedge && !buf.is_empty() {
+                        stats.sub_downloaded(buf.len() as u64);
+                    }
                     continue;
                 }
                 if let Some((pt, _)) = seg_tokens.remove(&idx) {
                     pt.cancel();
                 }
-                if let Some(ht) = hedge_tokens.remove(&idx) {
-                    ht.cancel();
+                if let Some(hts) = hedge_tokens.remove(&idx) {
+                    for ht in hts {
+                        ht.cancel();
+                    }
                 }
+                hedge_meta.remove(&idx);
                 pending_bytes += buf.len() as u64;
-                pending.insert(idx, buf);
-                if is_hedge {
-                    stats.set_downloaded(written_bytes + pending_bytes + map_bytes(&partials));
+                if is_hedge || !track_in_flight {
+                    stats.add_downloaded(buf.len() as u64);
                 }
-                let mut drained = false;
+                pending.insert(idx, buf);
                 while let Some(chunk) = pending.remove(&next_write) {
-                    writer.write_all(&chunk)?;
                     let len = chunk.len() as u64;
                     pending_bytes = pending_bytes.saturating_sub(len);
                     written_bytes += len;
@@ -6647,26 +6804,38 @@ async fn download_hls_track_with_budget(
                         }
                     }
                     next_write += 1;
-                    segs_since_save += 1;
-                    drained = true;
+                    if let Some(tx) = &write_tx
+                        && tx.send(HlsWriteCmd {
+                            chunk,
+                            next_seg: next_write,
+                            written: written_bytes,
+                            init_b: init_bytes,
+                            m_done: media_segs_done,
+                            m_bytes: media_bytes_done,
+                            m_secs: media_secs_done,
+                        }).await.is_err()
+                    {
+                        write_err.get_or_insert_with(|| std::io::Error::other("disk writer stopped"));
+                        break;
+                    }
+                }
+                if let Some(we) = write_err.take() {
+                    cancel.cancel();
+                    drop(write_tx.take());
+                    let _ = writer_task.await;
+                    return Err(we.into());
                 }
                 if next_enqueue < next_write {
                     next_enqueue = next_write;
                 }
-                if drained
-                    && (segs_since_save >= 32 || last_save.elapsed() >= Duration::from_secs(3))
-                    && writer.flush().is_ok()
-                    && let Ok(sync_file) = writer.get_ref().try_clone()
-                    && matches!(tokio::task::spawn_blocking(move || sync_file.sync_data()).await, Ok(Ok(())))
-                {
-                    persist(next_write, written_bytes, init_bytes, media_segs_done, media_bytes_done, media_secs_done);
-                    segs_since_save = 0;
-                    last_save = tokio::time::Instant::now();
-                }
             }
             Ok((idx, buf, false)) => {
-                if !is_hedge && idx >= next_write && !completed_in_run.contains(&idx) && !buf.is_empty() {
-                    partials.insert(idx, buf);
+                if !is_hedge && track_in_flight && !buf.is_empty() {
+                    if idx >= next_write && !completed_in_run.contains(&idx) {
+                        partials.insert(idx, buf);
+                    } else {
+                        stats.sub_downloaded(buf.len() as u64);
+                    }
                 }
             }
             Err(e) => {
@@ -6683,17 +6852,15 @@ async fn download_hls_track_with_budget(
                             completed_in_run.insert(idx);
                             pending_bytes += buf.len() as u64;
                             pending.insert(idx, buf);
-                        } else if !h && !buf.is_empty() {
+                        } else if track_in_flight && !h && !buf.is_empty() {
                             partials.insert(idx, buf);
                         }
                     }
                 }
                 stats.set_downloaded(written_bytes + pending_bytes + map_bytes(&partials));
                 stats.set_connections(0);
-                if writer.flush().is_ok()
-                    && let Ok(f) = writer.into_inner()
-                    && matches!(tokio::task::spawn_blocking(move || f.sync_data()).await, Ok(Ok(())))
-                {
+                drop(write_tx.take());
+                if matches!(writer_task.await, Ok(Ok(_))) {
                     persist(next_write, written_bytes, init_bytes, media_segs_done, media_bytes_done, media_secs_done);
                     save_hls_pending(&hls_pending_path, &pending, &partials);
                 }
@@ -6702,9 +6869,8 @@ async fn download_hls_track_with_budget(
         }
     }
 
-    writer.flush()?;
-    let file = writer.into_inner().map_err(|e| e.into_error())?;
-    tokio::task::spawn_blocking(move || file.sync_data())
+    drop(write_tx.take());
+    writer_task
         .await
         .map_err(|e| std::io::Error::other(e.to_string()))??;
     let _ = std::fs::remove_file(&hls_meta_path);
@@ -7536,6 +7702,7 @@ async fn download_with_tools(
                 abr: None,
                 format_note: None,
                 http_headers: extract.http_headers.clone(),
+                cookies: extract.cookies.clone(),
                 language: None,
                 language_preference: None,
             });
@@ -7608,7 +7775,7 @@ async fn download_with_tools(
                 && sz_opt.is_none_or(|(_, ap)| ap)
                 && let Some(u) = t.url.as_deref()
             {
-                hls_bg_probes.push((key, u.to_string(), format_headers(&headers, t.http_headers.as_ref())));
+                hls_bg_probes.push((key, u.to_string(), format_headers_with_cookies(&headers, t.http_headers.as_ref(), t.cookies.as_deref())));
             }
         }
         if tracks.is_empty()
@@ -7623,7 +7790,7 @@ async fn download_with_tools(
                 && sz_opt.is_none_or(|(_, ap)| ap)
                 && let Some(u) = s.url.as_deref()
             {
-                hls_bg_probes.push((key, u.to_string(), format_headers(&headers, s.http_headers.as_ref())));
+                hls_bg_probes.push((key, u.to_string(), format_headers_with_cookies(&headers, s.http_headers.as_ref(), s.cookies.as_deref())));
             }
         }
 
@@ -7684,7 +7851,7 @@ async fn download_with_tools(
                 let c = client.clone();
                 let u = fmt.url.clone().unwrap_or_default();
                 let proto = fmt.protocol.clone();
-                let hdrs = format_headers(&headers, fmt.http_headers.as_ref());
+                let hdrs = format_headers_with_cookies(&headers, fmt.http_headers.as_ref(), fmt.cookies.as_deref());
                 let lim = limiter.clone();
                 let ph = phase.clone();
                 let tok = cancel.clone();
@@ -7814,7 +7981,7 @@ async fn download_with_tools(
                 single_key,
                 dest.clone(),
                 conns.clamp(1, 32),
-                format_headers(&headers, s.http_headers.as_ref()),
+                format_headers_with_cookies(&headers, s.http_headers.as_ref(), s.cookies.as_deref()),
                 limiter.clone(),
                 sub.clone(),
                 Some(&phase),
@@ -10201,6 +10368,7 @@ https://example.com/itag/311/v.m3u8
             url: None,
             protocol: Some("m3u8_native".into()),
             http_headers: None,
+            cookies: None,
             requested_formats: None,
             uploader: None,
             channel: None,
@@ -10758,6 +10926,7 @@ video/480p/index.m3u8
             url: None,
             protocol: Some("m3u8_native".into()),
             http_headers: None,
+            cookies: None,
             requested_formats: None,
             uploader: None,
             channel: None,
@@ -11711,6 +11880,7 @@ https://example.com/itag/617/v.m3u8
             engine::HeaderMap::new(),
             RateLimiter::new(0),
             stats,
+            true,
             CancellationToken::new(),
         )
         .await
@@ -11831,6 +12001,7 @@ https://example.com/itag/617/v.m3u8
             engine::HeaderMap::new(),
             RateLimiter::new(0),
             stats,
+            true,
             CancellationToken::new(),
         )
         .await
@@ -11872,6 +12043,7 @@ https://example.com/itag/617/v.m3u8
             engine::HeaderMap::new(),
             RateLimiter::new(0),
             stats2,
+            true,
             CancellationToken::new(),
         )
         .await;
@@ -11920,6 +12092,7 @@ https://example.com/itag/617/v.m3u8
             engine::HeaderMap::new(),
             RateLimiter::new(0),
             stats,
+            true,
             CancellationToken::new(),
         )
         .await
@@ -11968,6 +12141,7 @@ https://example.com/itag/617/v.m3u8
             engine::HeaderMap::new(),
             RateLimiter::new(0),
             stats,
+            true,
             CancellationToken::new(),
         )
         .await
@@ -11976,6 +12150,68 @@ https://example.com/itag/617/v.m3u8
             matches!(err, Error::Incomplete { got: 7, total: 10 }),
             "short chunked 200 after known total 10 must fail with Incomplete, got {err:?}"
         );
+        srv.abort();
+    }
+
+    #[test]
+    fn youtube_clen_parses_sgoap_audio_segment() {
+        let audio_seg = "https://rr3---sn-abc.googlevideo.com/videoplayback/id/123/itag/233/sgoap/clen%3D3871021%3Bdur%3D634.694%3Bgir%3Dyes%3Bitag%3D139%3Blmt%3D1796627076326410/file/seg.ts";
+        assert_eq!(youtube_clen(audio_seg), Some(3_871_021));
+    }
+
+    #[test]
+    fn format_headers_preserves_cookie_user_agent_and_strips_set_cookie_attrs() {
+        let extra = vec![
+            ("Cookie".to_string(), "ttwid=abc; tt_chain_token=xyz".to_string()),
+            ("User-Agent".to_string(), "Mozilla/5.0 Test".to_string()),
+        ];
+        let hm = format_headers(&extra, None);
+        assert_eq!(hm.get("cookie").and_then(|v| v.to_str().ok()), Some("ttwid=abc; tt_chain_token=xyz"));
+        assert_eq!(hm.get("user-agent").and_then(|v| v.to_str().ok()), Some("Mozilla/5.0 Test"));
+
+        let raw_cookies = "ttwid=1%7Cabc; Domain=.tiktok.com; Path=/; Secure; Expires=1829337000; tt_chain_token=\"tok\"; Domain=.tiktok.com; Path=/; HttpOnly";
+        let hm2 = format_headers_with_cookies(&[], None, Some(raw_cookies));
+        assert_eq!(
+            hm2.get("cookie").and_then(|v| v.to_str().ok()),
+            Some("ttwid=1%7Cabc; tt_chain_token=\"tok\"")
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_hls_segment_without_in_flight_keeps_received_live_and_downloaded_zero() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789")
+                .await;
+        });
+
+        let client = engine::client().unwrap();
+        let stats = Arc::new(Stats::default());
+        let (idx, data, complete) = fetch_hls_segment(
+            client,
+            0,
+            format!("http://{addr}/seg0.ts"),
+            Vec::new(),
+            engine::HeaderMap::new(),
+            RateLimiter::new(0),
+            stats.clone(),
+            false,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(idx, 0);
+        assert!(complete);
+        assert_eq!(data, b"0123456789");
+        assert_eq!(stats.received(), 10, "live speed counter must still count incoming bytes");
+        assert_eq!(stats.downloaded(), 0, "unresumable in-flight bytes must not inflate downloaded before completion");
         srv.abort();
     }
 

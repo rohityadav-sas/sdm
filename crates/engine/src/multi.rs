@@ -74,6 +74,10 @@ struct Sched {
     /// Target worker count to recover toward after transient 429/503 pushback clears.
     target: usize,
     last_busy: Option<Instant>,
+    /// Last time any worker made forward progress writing bytes to disk.
+    last_progress: Instant,
+    /// Last time any worker encountered a retry/busy/trickle failure.
+    last_failure: Option<Instant>,
     /// True once a signed URL is known/observed to be expiring (no further splitting or ramping).
     link_expiring: bool,
     /// Known local deadline when a signed URL stops accepting new Range requests.
@@ -141,6 +145,14 @@ impl Sched {
             return false;
         }
         if self.last_busy.is_some_and(|t| t.elapsed() < RAMP_EVERY) {
+            return false;
+        }
+        // Never ramp fresh workers back onto a server that is actively failing or stalled at 0 B/s;
+        // otherwise fresh workers with `fails = 0` livelock forever instead of surfacing the error.
+        if self.last_failure.is_some_and(|t| t.elapsed() < RAMP_EVERY) {
+            return false;
+        }
+        if self.last_progress.elapsed() >= RAMP_EVERY {
             return false;
         }
         self.segs.iter().any(|s| !s.active && s.written < s.end)
@@ -459,7 +471,11 @@ async fn flush(ctx: &Ctx, i: usize, buf: &mut Vec<u8>, off: &mut u64) -> Result<
     *buf = data;
     buf.clear();
     *off += n;
-    ctx.sched().segs[i].written += n;
+    {
+        let mut s = ctx.sched();
+        s.segs[i].written += n;
+        s.last_progress = Instant::now();
+    }
     ctx.stats.downloaded.fetch_add(n, Relaxed);
     Ok(())
 }
@@ -698,6 +714,7 @@ async fn run_segment_with(ctx: &Ctx, i: &mut usize, owner: &mut u64, max_retries
                 return Ok(Flow::Released);
             }
             Err(Fail::Trickle) => {
+                ctx.sched().last_failure = Some(Instant::now());
                 trickles += 1;
                 tokio::select! {
                     _ = ctx.stop.cancelled() => return Ok(Flow::Done),
@@ -707,6 +724,7 @@ async fn run_segment_with(ctx: &Ctx, i: &mut usize, owner: &mut u64, max_retries
             }
             Err(Fail::Retry(e)) => {
                 let mut s = ctx.sched();
+                s.last_failure = Some(Instant::now());
                 if s.segs[*i].owner == *owner {
                     s.segs[*i].http_end = 0;
                     s.segs[*i].disconnected = true;
@@ -729,22 +747,25 @@ async fn run_segment_with(ctx: &Ctx, i: &mut usize, owner: &mut u64, max_retries
             Err(Fail::Busy(after, e)) => {
                 // The server refuses this many connections: hand the segment back
                 // and run with fewer workers instead of hammering it.
+                ctx.sched().last_failure = Some(Instant::now());
                 if fails >= 1 && ctx.release(*i, *owner) {
                     return Ok(Flow::Released);
                 }
                 (after, e)
             }
         };
-        let written_now = {
+        let (written_now, global_stalled) = {
             let mut s = ctx.sched();
             if s.segs[*i].owner != *owner {
                 s.live = s.live.saturating_sub(1);
                 return Ok(Flow::Released);
             }
-            s.segs[*i].written
+            let stalled = s.last_progress.elapsed() >= Duration::from_secs(35)
+                && s.last_busy.is_none_or(|t| t.elapsed() >= Duration::from_secs(35));
+            (s.segs[*i].written, stalled)
         };
         fails = if written_now > before { 1 } else { fails + 1 };
-        if fails > max_retries {
+        if fails > max_retries || (fails >= 5 && global_stalled) {
             // Other workers may still be fine (e.g. a server that limits connections
             // by silently dropping extra sockets): drop this worker, not the download.
             if ctx.release(*i, *owner) {
@@ -874,6 +895,8 @@ pub(crate) async fn run(
             live: workers,
             target: workers,
             last_busy: None,
+            last_progress: Instant::now(),
+            last_failure: None,
             link_expiring: short_expiry,
             expires_at,
         }),
@@ -993,6 +1016,8 @@ mod tests {
                 live: 2,
                 target: 2,
                 last_busy: None,
+                last_progress: Instant::now(),
+                last_failure: None,
                 link_expiring: false,
                 expires_at: None,
             }),
@@ -1013,5 +1038,31 @@ mod tests {
         let r1 = run_segment_with(&ctx, &mut seg0, &mut own0, 2, Duration::from_millis(5)).await;
         assert!(r1.is_err(), "last remaining worker exhausting retries must fail cleanly");
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn can_add_worker_refuses_to_ramp_while_stalled_or_failing() {
+        let mut sched = Sched {
+            segs: vec![
+                Seg { active: true, owner: 1, ..Seg::new(0, 1_000_000) },
+                Seg::new(1_000_000, 2_000_000),
+            ],
+            next_owner: 1,
+            live: 1,
+            target: 4,
+            last_busy: None,
+            last_progress: Instant::now(),
+            last_failure: None,
+            link_expiring: false,
+            expires_at: None,
+        };
+        assert!(sched.can_add_worker(), "healthy idle segment should allow ramping");
+
+        sched.last_failure = Some(Instant::now());
+        assert!(!sched.can_add_worker(), "must not ramp fresh workers during recent failures");
+
+        sched.last_failure = None;
+        sched.last_progress = Instant::now() - RAMP_EVERY - Duration::from_secs(1);
+        assert!(!sched.can_add_worker(), "must not ramp fresh workers when download made no recent progress");
     }
 }

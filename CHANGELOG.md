@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.1.7
+
+- Prevent multi-connection livelocks on stalled or failing servers by pausing worker ramping during failures or 0 B/s stalls and failing fast once retries are exhausted.
+- Move HLS disk writes, flushes, and resume metadata checkpoints onto a dedicated background writer task, add repeated fresh-connection head-of-line hedges, and avoid pinning `TotalStabilizer` at `100%` when an earlier size estimate was smaller than the real download.
+- Fix HLS progress accounting so winning hedges never wipe other in-flight sockets' bytes, skip saving/counting unresumable in-flight partials for YouTube HLS segments, reset `base_len` on HTTP `200` fallbacks, and propagate writer flush errors on pause.
+- Preserve `Cookie` and `User-Agent` headers in `format_headers()` for native HTTP probes/downloads and forward per-format `cookies` fields returned by `yt-dlp`.
+
 ## v2.1.6
 
 - Preserve full multi-connection speed on short-expiry signed URLs (such as AWS S3 `X-Amz-Expires=30`) by launching parallel open-ended range requests upfront, freezing late splits, adopting nearby dropped segments without re-opening HTTP requests, and automatically resuming when a refreshed link is clicked.
