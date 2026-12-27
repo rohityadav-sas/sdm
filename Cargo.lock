@@ -4021,6 +4021,7 @@ dependencies = [
  "tempfile",
  "testkit",
  "tokio",
+ "x11-dl",
  "x11rb",
  "zip",
 ]

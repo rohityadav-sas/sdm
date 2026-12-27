@@ -111,8 +111,8 @@ fn browser_extension_and_cli_requests() {
 
     // a captured download with the browser's cookies completes (with intercept preflight)
     // and switches away from non-download tabs like Preferences to All Downloads
-    ui.set_page(4);
-    ui.invoke_page_changed(4);
+    ui.set_page(8);
+    ui.invoke_page_changed(8);
     let msg = Message::new(
         Request::Add {
             url: site.url("files/secret.bin"),
@@ -152,9 +152,9 @@ fn browser_extension_and_cli_requests() {
         store::load_history(&data).iter().any(|h| h.name == "secret.bin" && h.complete && h.headers.is_empty())
     });
     ui.set_default_conns(2);
-    // Staying on Active tab keeps Active selected when a new download is captured.
-    ui.set_page(1);
-    ui.invoke_page_changed(1);
+    // Staying on a category tab (Other) keeps it selected when a new download is captured.
+    ui.set_page(7);
+    ui.invoke_page_changed(7);
     let slow = testkit::serve(Cfg { bps: 500_000, require: Some(("Cookie".into(), "sid=42".into())), ..Cfg::new(8_000_000) });
     let paused_msg = Message::new(
         Request::Add {
@@ -170,7 +170,7 @@ fn browser_extension_and_cli_requests() {
         Some(Source::Extension),
     );
     assert!(request(&data, paused_msg).ok);
-    assert_eq!(ui.get_page(), 1, "Active tab remains selected when already active");
+    assert_eq!(ui.get_page(), 7, "Category tab remains selected when already viewing downloads");
     pump_until(10, "paused.bin progress", || progress(&ui, 0) > 0.05);
     ui.set_page(0);
     ui.invoke_page_changed(0);
@@ -194,8 +194,8 @@ fn browser_extension_and_cli_requests() {
 
     // Clicking extension on a video page opens ONLY the standalone video dialog
     // without touching the main window page or opening MainWindow's overlay.
-    ui.set_page(4);
-    ui.invoke_page_changed(4);
+    ui.set_page(8);
+    ui.invoke_page_changed(8);
     let video_dialog_msg = Message::new(
         Request::Add {
             url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
@@ -212,7 +212,7 @@ fn browser_extension_and_cli_requests() {
     assert!(request(&data, video_dialog_msg.clone()).ok);
     assert!(_app.is_standalone_video_dialog_open(), "extension click must open standalone VideoDialogWindow");
     assert!(!ui.get_video_dialog_open(), "main window VideoDialog overlay must remain closed");
-    assert_eq!(ui.get_page(), 4, "main window page must not switch when only standalone dialog opens");
+    assert_eq!(ui.get_page(), 8, "main window page must not switch when only standalone dialog opens");
     let seq_first = _app.video_dialog_seq();
 
     // Clicking extension again on the exact same link must reuse/focus the

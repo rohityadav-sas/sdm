@@ -98,10 +98,9 @@ fn background_downloads_bulk_actions_and_sparkline() {
             (0..ui.get_downloads().row_count()).map(|i| status(&ui, i)).collect::<Vec<_>>()
         };
         assert_eq!(rows(0).len(), 2);
-        assert_eq!(rows(2), vec![Some(Status::Done)]);
-        assert_eq!(rows(3), vec![Some(Status::Paused)]);
+        assert_eq!(rows(7).len(), 2);
         assert!(rows(1).is_empty());
-        assert_eq!((ui.get_count_all(), ui.get_done_count(), ui.get_count_stopped(), ui.get_count_busy()), (2, 1, 1, 0));
+        assert_eq!((ui.get_count_all(), ui.get_done_count(), ui.get_count_other(), ui.get_count_video()), (2, 1, 2, 0));
         assert_eq!(rows(0).len(), 2);
 
         for n in ["c", "d", "e"] {

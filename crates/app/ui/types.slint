@@ -22,6 +22,7 @@ export enum ResizeDir { n, s, e, w, ne, nw, se, sw }
 export struct DownloadItem {
     id: int,
     name: string,
+    display_name: string,
     kind: FileKind,
     status: Status,
     progress: float,
@@ -30,6 +31,20 @@ export struct DownloadItem {
     total: string,
     speed: string,
     detail: string,
+    thumbnail: image,
+    duration: string,
+    ext: string,
+    quality: string,
+}
+
+export struct GroupedSection {
+    key: string,
+    is_date: bool,
+    kind: FileKind,
+    label: string,
+    count: int,
+    collapsed: bool,
+    items: [DownloadItem],
 }
 
 export struct VideoQualityOption {
@@ -52,4 +67,12 @@ export struct VideoSubtitleItem {
     name: string,
     exts: string,
     selected: bool,
+}
+
+export struct PlaylistVideoItem {
+    index: int,
+    title: string,
+    duration: string,
+    selected: bool,
+    thumbnail: image,
 }

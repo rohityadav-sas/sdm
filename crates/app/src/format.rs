@@ -50,14 +50,12 @@ pub fn fmt_eta(secs: u64) -> String {
 
 pub fn fmt_ago(secs: u64) -> String {
     match secs {
-        0..=10 => "just now".into(),
-        11..=59 => format!("{secs} seconds ago"),
-        60..=119 => "1 minute ago".into(),
-        120..=3599 => format!("{} minutes ago", secs / 60),
-        3600..=7199 => "1 hour ago".into(),
-        7200..=86399 => format!("{} hours ago", secs / 3600),
-        86400..=172799 => "yesterday".into(),
-        _ => format!("{} days ago", secs / 86400),
+        0..=10 => "Just now".into(),
+        11..=59 => format!("{secs}s ago"),
+        60..=3599 => format!("{}m ago", secs / 60),
+        3600..=86399 => format!("{}h ago", secs / 3600),
+        86400..=172799 => "Yesterday".into(),
+        _ => format!("{}d ago", secs / 86400),
     }
 }
 

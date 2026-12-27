@@ -10,14 +10,14 @@
 use crate::format::*;
 use crate::store::{self, Saved, Settings};
 use crate::{
-    DownloadItem, ExtState, MainWindow, ResizeDir, Status, Theme, ToolItem, ToolState, UpdateState, VideoAudioItem, VideoDialogWindow,
-    VideoQualityOption, VideoSubtitleItem, install, ipc, sys, tools, update, ytdlp,
+    DownloadItem, ExtState, FileKind, GroupedSection, MainWindow, PlaylistVideoItem, ResizeDir, Status, Theme, ToolItem, ToolState,
+    UpdateState, VideoAudioItem, VideoDialogWindow, VideoQualityOption, VideoSubtitleItem, install, ipc, sys, tools, update, ytdlp,
 };
 use engine::{CancellationToken, Outcome, RateLimiter, Stats, Target};
 use slint::winit_030::{WinitWindowAccessor, winit};
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fmt::Write;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
@@ -180,6 +180,9 @@ struct Item {
     video_prefs: Option<ytdlp::VideoPrefs>,
     video_pre_extract: Option<Arc<ytdlp::PreExtracted>>,
     video_thumb: Option<Arc<ytdlp::ThumbData>>,
+    thumb_image: Option<slint::Image>,
+    duration: String,
+    quality: String,
     video_fallback_tried: bool,
     /// Cookies / referer from the browser (needed again to resume).
     headers: Vec<(String, String)>,
@@ -200,6 +203,16 @@ impl Item {
         match &self.state {
             State::Running(j) => Some(j),
             _ => None,
+        }
+    }
+
+    fn file_kind(&self) -> FileKind {
+        match (self.video_quality, kind_of(&self.name)) {
+            (Some(4), _) if self.path.is_none() => FileKind::Audio,
+            (Some(_), _) if self.path.is_none() => FileKind::Video,
+            (Some(4), FileKind::Other | FileKind::Doc) => FileKind::Audio,
+            (Some(_), FileKind::Other | FileKind::Doc) => FileKind::Video,
+            (_, k) => k,
         }
     }
 
@@ -360,15 +373,27 @@ impl Item {
                 }
             }
             (State::Queued, _) => (String::new(), "Queued".into()),
-            (State::Done { at }, _) => (String::new(), format!("Finished {}", fmt_ago(now_secs().saturating_sub(*at)))),
+            (State::Done { at }, _) => (String::new(), fmt_ago(now_secs().saturating_sub(*at))),
             (State::Failed(e), _) => (String::new(), e.clone()),
-            _ => (String::new(), format!("Paused at {percent}")),
+            _ => (String::new(), "Paused".into()),
         };
         let displayed_done = if self.approx && self.total > 0 { self.done.min(self.total) } else { self.done };
+        let kind = self.file_kind();
+        let ext = item_ext_badge(&self.name, self.path.as_deref());
+        let display_name = if !ext.is_empty()
+            && let Some((stem, suffix)) = self.name.rsplit_once('.')
+            && !stem.is_empty()
+            && suffix.eq_ignore_ascii_case(&ext)
+        {
+            stem.to_string()
+        } else {
+            self.name.clone()
+        };
         DownloadItem {
             id: self.id,
             name: self.name.as_str().into(),
-            kind: kind_of(&self.name),
+            display_name: display_name.into(),
+            kind,
             status,
             progress,
             percent: percent.into(),
@@ -380,6 +405,10 @@ impl Item {
             },
             speed: speed.into(),
             detail: detail.into(),
+            thumbnail: self.thumb_image.clone().unwrap_or_default(),
+            duration: self.duration.as_str().into(),
+            ext: ext.into(),
+            quality: self.quality.as_str().into(),
         }
     }
 
@@ -402,6 +431,8 @@ impl Item {
             video_quality: self.video_quality,
             video_format: self.video_format.clone(),
             video_prefs: self.video_prefs.clone(),
+            duration: (!self.duration.is_empty()).then(|| self.duration.clone()),
+            quality: (!self.quality.is_empty()).then(|| self.quality.clone()),
         }
     }
 
@@ -430,6 +461,9 @@ impl Item {
             video_prefs: s.video_prefs,
             video_pre_extract: None,
             video_thumb: None,
+            thumb_image: None,
+            duration: s.duration.unwrap_or_default(),
+            quality: s.quality.unwrap_or_default(),
             state: if s.complete { State::Done { at: s.finished.unwrap_or_else(now_secs) } } else { State::Paused },
             url: s.url,
             headers: s.headers,
@@ -519,12 +553,23 @@ enum Added {
 
 struct VideoDialogState {
     seq: u64,
+    url: String,
     phase: Arc<ytdlp::phase::Phase>,
     cancel: CancellationToken,
+    playlist_cancel: Option<CancellationToken>,
+    playlist_thumb_cancel: Option<CancellationToken>,
     headers: Vec<(String, String)>,
     title_hint: Option<String>,
     sub_hints: Vec<ipc::SubtitleHint>,
+    playlist_mode: bool,
     inspection: Option<ytdlp::VideoInspection>,
+    playlist: Option<ytdlp::PlaylistInfo>,
+    playlist_loading: bool,
+    playlist_error: Option<String>,
+    playlist_auth_required: bool,
+    single_loading: bool,
+    single_error: Option<String>,
+    single_auth_required: bool,
     thumb: Option<Arc<ytdlp::ThumbData>>,
 }
 
@@ -699,6 +744,10 @@ struct Ctl {
     limiter: Arc<RateLimiter>,
     items: Vec<Item>,
     model: Rc<VecModel<DownloadItem>>,
+    grouped_model: Rc<VecModel<GroupedSection>>,
+    group_mode: i32,
+    collapsed_groups: HashSet<String>,
+    current_page: i32,
     next_id: i32,
     cfg: Config,
     persist: PersistQueue,
@@ -1012,10 +1061,414 @@ impl VideoUi {
     delegate_video_get!(get_video_dialog_selected_quality, i32);
     delegate_video_set!(set_video_dialog_selected_quality, i32);
     delegate_video_set!(set_video_dialog_tab, i32);
+    delegate_video_set!(set_video_dialog_has_playlist_context, bool);
+    delegate_video_set!(set_video_dialog_is_pure_playlist, bool);
+    delegate_video_set!(set_video_dialog_playlist_mode, bool);
+    delegate_video_set!(set_video_dialog_playlist_title, SharedString);
+    delegate_video_set!(set_video_dialog_playlist_folder_preview, SharedString);
+    delegate_video_get!(get_video_dialog_playlist_use_subfolder, bool);
+    delegate_video_set!(set_video_dialog_playlist_use_subfolder, bool);
+    delegate_video_get!(get_video_dialog_playlist_numbered, bool);
+    delegate_video_set!(set_video_dialog_playlist_numbered, bool);
+    delegate_video_set!(set_video_dialog_playlist_show_thumbnails, bool);
+    delegate_video_get!(get_video_dialog_playlist_quality, i32);
+    delegate_video_set!(set_video_dialog_playlist_quality, i32);
+    delegate_video_get!(get_video_dialog_playlist_entries, ModelRc<PlaylistVideoItem>);
+    delegate_video_set!(set_video_dialog_playlist_entries, ModelRc<PlaylistVideoItem>);
+    delegate_video_set!(set_video_dialog_playlist_selected_count, i32);
+}
+
+const CATEGORY_ORDER: [FileKind; 7] = [
+    FileKind::Video,
+    FileKind::Audio,
+    FileKind::Archive,
+    FileKind::Doc,
+    FileKind::Image,
+    FileKind::App,
+    FileKind::Other,
+];
+
+fn category_idx(kind: FileKind) -> usize {
+    match kind {
+        FileKind::Video => 0,
+        FileKind::Audio => 1,
+        FileKind::Archive => 2,
+        FileKind::Doc => 3,
+        FileKind::Image => 4,
+        FileKind::App => 5,
+        FileKind::Other => 6,
+    }
+}
+
+fn category_label(kind: FileKind) -> &'static str {
+    match kind {
+        FileKind::Video => "Videos",
+        FileKind::Audio => "Audio",
+        FileKind::Archive => "Compressed",
+        FileKind::Doc => "Documents",
+        FileKind::Image => "Images",
+        FileKind::App => "Programs",
+        FileKind::Other => "Other",
+    }
+}
+
+fn category_folder(kind: FileKind) -> &'static str {
+    category_label(kind)
+}
+
+fn resolve_download_dir(ui: &MainWindow, name: &str, video_quality: Option<i32>, explicit: Option<PathBuf>) -> PathBuf {
+    if let Some(d) = explicit.filter(|d| !d.as_os_str().is_empty()) {
+        return d;
+    }
+    let base = PathBuf::from(ui.get_download_folder().as_str());
+    if !ui.get_auto_subfolders() {
+        return base;
+    }
+    let kind = match (video_quality, kind_of(name)) {
+        (Some(4), FileKind::Other | FileKind::Doc) => FileKind::Audio,
+        (Some(_), FileKind::Other | FileKind::Doc) => FileKind::Video,
+        (_, k) => k,
+    };
+    base.join(category_folder(kind))
+}
+
+fn thumb_file(thumbs_dir: &std::path::Path, id: i32) -> PathBuf {
+    thumbs_dir.join(format!("{id}.png"))
+}
+
+fn delete_thumb_file(data_dir: &std::path::Path, id: i32) {
+    let _ = std::fs::remove_file(data_dir.join("thumbs").join(format!("{id}.png")));
+}
+
+fn thumb_target_size(kind: FileKind) -> (u32, u32) {
+    match kind {
+        FileKind::Video => (144, 80),
+        FileKind::Doc => (68, 88),
+        _ => (84, 84),
+    }
+}
+
+fn encode_and_cache_thumb(img: image::DynamicImage, kind: FileKind, cache_path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
+    let (tw, th) = thumb_target_size(kind);
+    let resized = img.resize_to_fill(tw, th, image::imageops::FilterType::Triangle);
+    if let Some(parent) = cache_path.parent() {
+        let _ = store::create_private_dir(parent);
+    }
+    let _ = resized.save_with_format(cache_path, image::ImageFormat::Png);
+    let rgba = resized.to_rgba8();
+    Some((rgba.width(), rgba.height(), rgba.into_raw()))
+}
+
+fn file_ext_lower(path: &std::path::Path) -> String {
+    path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default()
+}
+
+fn item_ext_badge(name: &str, path: Option<&std::path::Path>) -> String {
+    let from_path = path.and_then(|p| p.extension()).and_then(|e| e.to_str()).unwrap_or("");
+    let raw = if !from_path.is_empty() {
+        from_path
+    } else {
+        name.rsplit_once('.').map(|(_, e)| e).unwrap_or("")
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 6 || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return String::new();
+    }
+    trimmed.to_ascii_uppercase()
+}
+
+fn supports_local_preview(kind: FileKind, name: &str) -> bool {
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    match kind {
+        FileKind::Video | FileKind::Audio => true,
+        FileKind::Image => matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "avif"),
+        FileKind::Doc => matches!(ext.as_str(), "pdf" | "epub"),
+        FileKind::App => ext == "apk",
+        _ => false,
+    }
+}
+
+fn extract_image_preview(path: &std::path::Path, cache_path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() == 0 || meta.len() > 25 * 1024 * 1024 {
+        return None;
+    }
+    let img = image::open(path).ok()?;
+    encode_and_cache_thumb(img, FileKind::Image, cache_path)
+}
+
+fn extract_pdf_preview(path: &std::path::Path, cache_path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
+    let pdftoppm = tools::find_tool("pdftoppm")?;
+    let tmp = tempfile::TempDir::new().ok()?;
+    let prefix = tmp.path().join("page");
+    let status = std::process::Command::new(pdftoppm)
+        .args(["-png", "-f", "1", "-l", "1", "-singlefile", "-scale-to", "180"])
+        .arg(path)
+        .arg(&prefix)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .ok()?;
+    if !status.success() {
+        return None;
+    }
+    let out_png = prefix.with_extension("png");
+    let img = image::open(&out_png).ok()?;
+    encode_and_cache_thumb(img, FileKind::Doc, cache_path)
+}
+
+fn extract_zip_image_entry<R: std::io::Read + std::io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    name: &str,
+) -> Option<image::DynamicImage> {
+    use std::io::Read;
+    let entry = archive.by_name(name).ok()?;
+    if entry.size() == 0 || entry.size() > 8 * 1024 * 1024 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(entry.size().min(2 * 1024 * 1024) as usize);
+    entry.take(8 * 1024 * 1024).read_to_end(&mut bytes).ok()?;
+    image::load_from_memory(&bytes).ok()
+}
+
+fn extract_epub_cover(path: &std::path::Path, cache_path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut archive = zip::ZipArchive::new(file).ok()?;
+    let mut best_cover: Option<(u8, u64, String)> = None;
+    for i in 0..archive.len().min(500) {
+        let Ok(entry) = archive.by_index(i) else { continue };
+        let Ok(name) = entry.name().map(|s| s.into_owned()) else { continue };
+        let lower = name.to_ascii_lowercase();
+        let is_img = lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".png") || lower.ends_with(".webp");
+        if !is_img || entry.size() == 0 || entry.size() > 8 * 1024 * 1024 {
+            continue;
+        }
+        let score = if lower.contains("cover") { 2 } else { 1 };
+        let size = entry.size();
+        if best_cover.as_ref().is_none_or(|(bs, bsz, _)| (score, size) > (*bs, *bsz)) {
+            best_cover = Some((score, size, name));
+        }
+    }
+    let (_, _, cover_name) = best_cover?;
+    let img = extract_zip_image_entry(&mut archive, &cover_name)?;
+    encode_and_cache_thumb(img, FileKind::Doc, cache_path)
+}
+
+fn extract_apk_icon(path: &std::path::Path, cache_path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut archive = zip::ZipArchive::new(file).ok()?;
+    let mut best: Option<(u8, u64, String)> = None;
+    for i in 0..archive.len().min(2000) {
+        let Ok(entry) = archive.by_index(i) else { continue };
+        let Ok(name) = entry.name().map(|s| s.into_owned()) else { continue };
+        let lower = name.to_ascii_lowercase();
+        if !lower.starts_with("res/") || (!lower.ends_with(".png") && !lower.ends_with(".webp")) || lower.ends_with(".9.png") {
+            continue;
+        }
+        let in_mipmap = lower.contains("mipmap");
+        let is_launcher = lower.contains("ic_launcher") || lower.contains("launcher");
+        let is_icon = lower.contains("icon");
+        if !in_mipmap && !is_launcher && !is_icon {
+            continue;
+        }
+        if lower.contains("background") || lower.contains("monochrome") || lower.contains("notification") {
+            continue;
+        }
+        let score = match (is_launcher, in_mipmap, !lower.contains("foreground")) {
+            (true, true, true) => 4,
+            (true, true, false) => 3,
+            (true, false, _) => 2,
+            _ => 1,
+        };
+        let size = entry.size();
+        if size == 0 || size > 4 * 1024 * 1024 {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(bs, bsz, _)| (score, size) > (*bs, *bsz)) {
+            best = Some((score, size, name));
+        }
+    }
+    let (_, _, icon_name) = best?;
+    let img = extract_zip_image_entry(&mut archive, &icon_name)?;
+    encode_and_cache_thumb(img, FileKind::App, cache_path)
+}
+
+fn extract_local_preview(path: &std::path::Path, kind: FileKind, cache_path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
+    let ext = file_ext_lower(path);
+    match kind {
+        FileKind::Video | FileKind::Audio => extract_thumb_with_ffmpeg(path, kind, cache_path),
+        FileKind::Image => extract_image_preview(path, cache_path),
+        FileKind::Doc if ext == "pdf" => extract_pdf_preview(path, cache_path),
+        FileKind::Doc if ext == "epub" => extract_epub_cover(path, cache_path),
+        FileKind::App if ext == "apk" => extract_apk_icon(path, cache_path),
+        _ => None,
+    }
+}
+
+fn extract_thumb_with_ffmpeg(path: &std::path::Path, kind: FileKind, cache_path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
+    let ffmpeg = tools::find_tool("ffmpeg")?;
+    let mut cmd = std::process::Command::new(ffmpeg);
+    cmd.args(["-v", "error", "-nostdin"]);
+    cmd.arg("-i").arg(path).args(["-map", "0:v:0", "-frames:v", "1", "-an", "-f", "image2pipe", "-vcodec", "png", "-"]);
+    let out = cmd.output().ok()?;
+    if !out.status.success() || out.stdout.is_empty() {
+        return None;
+    }
+    let img = image::load_from_memory(&out.stdout).ok()?;
+    encode_and_cache_thumb(img, kind, cache_path)
+}
+
+fn quality_label_from_dims(w: u32, h: u32) -> Option<String> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let short = w.min(h);
+    let long = w.max(h);
+    let p = match (short, long) {
+        (s, l) if s >= 2000 || l >= 3600 => 2160,
+        (s, l) if s >= 1300 || l >= 2400 => 1440,
+        (s, l) if s >= 960 || l >= 1800 => 1080,
+        (s, l) if s >= 640 || l >= 1200 => 720,
+        (s, l) if s >= 440 || l >= 800 => 480,
+        (s, l) if s >= 320 || l >= 560 => 360,
+        (s, l) if s >= 220 || l >= 400 => 240,
+        (s, _) => s,
+    };
+    Some(format!("{p}p"))
+}
+
+fn normalize_quality_hint(label: &str) -> String {
+    let lower = label.to_ascii_lowercase();
+    if lower.contains("audio") {
+        return String::new();
+    }
+    if lower.contains("2160") || lower.contains("4k") {
+        return "2160p".into();
+    }
+    if lower.contains("1440") || lower.contains("2k") {
+        return "1440p".into();
+    }
+    for tier in ["1080p", "720p", "480p", "360p", "240p", "144p"] {
+        if lower.contains(tier) {
+            return tier.into();
+        }
+    }
+    String::new()
+}
+
+fn probe_video_meta_with_ffprobe(path: &std::path::Path) -> (Option<String>, Option<String>) {
+    let Some(ffprobe) = tools::find_tool("ffprobe") else { return (None, None) };
+    let Ok(out) = std::process::Command::new(ffprobe)
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-show_entries", "format=duration", "-of", "json"])
+        .arg(path)
+        .output()
+    else {
+        return (None, None);
+    };
+    if !out.status.success() {
+        return (None, None);
+    }
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+        return (None, None);
+    };
+    let duration = v
+        .get("format")
+        .and_then(|f| f.get("duration"))
+        .and_then(|d| d.as_str())
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|secs| secs.is_finite() && *secs > 0.0)
+        .map(ytdlp::fmt_duration_secs);
+    let stream = v.get("streams").and_then(|s| s.as_array()).and_then(|a| a.first());
+    let width = stream.and_then(|s| s.get("width")).and_then(|n| n.as_u64()).unwrap_or(0) as u32;
+    let height = stream.and_then(|s| s.get("height")).and_then(|n| n.as_u64()).unwrap_or(0) as u32;
+    let quality = quality_label_from_dims(width, height);
+    (duration, quality)
+}
+
+async fn load_or_fetch_row_media(
+    client: engine::Client,
+    thumbs_dir: PathBuf,
+    id: i32,
+    kind: FileKind,
+    local_path: Option<PathBuf>,
+    thumb_url: Option<String>,
+    need_thumb: bool,
+    need_meta: bool,
+) -> (Option<(u32, u32, Vec<u8>)>, Option<String>, Option<String>) {
+    let cache_path = thumb_file(&thumbs_dir, id);
+    let thumb = if need_thumb {
+        let cached = if cache_path.is_file() {
+            let cp = cache_path.clone();
+            tokio::task::spawn_blocking(move || {
+                let img = image::open(&cp).ok()?;
+                let rgba = img.to_rgba8();
+                Some((rgba.width(), rgba.height(), rgba.into_raw()))
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+        if cached.is_some() {
+            cached
+        } else {
+            let fetched = if let Some(ref url) = thumb_url
+                && !url.trim().is_empty()
+            {
+                let resp = tokio::time::timeout(Duration::from_secs(8), client.get(url.trim()).send()).await.ok().and_then(|r| r.ok());
+                if let Some(resp) = resp
+                    && resp.status().is_success()
+                    && let Some(bytes) = tokio::time::timeout(Duration::from_secs(8), resp.bytes()).await.ok().and_then(|r| r.ok())
+                    && bytes.len() <= 6 * 1024 * 1024
+                {
+                    let cp = cache_path.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let img = image::load_from_memory(&bytes).ok()?;
+                        encode_and_cache_thumb(img, kind, &cp)
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if fetched.is_some() {
+                fetched
+            } else if let Some(ref lp) = local_path
+                && lp.is_file()
+            {
+                let lp = lp.clone();
+                let cp = cache_path.clone();
+                tokio::task::spawn_blocking(move || extract_local_preview(&lp, kind, &cp))
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let (duration, quality) = if need_meta && kind == FileKind::Video
+        && let Some(lp) = local_path
+        && lp.is_file()
+    {
+        tokio::task::spawn_blocking(move || probe_video_meta_with_ffprobe(&lp)).await.ok().unwrap_or((None, None))
+    } else {
+        (None, None)
+    };
+
+    (thumb, duration, quality)
 }
 
 fn should_suppress_complete_notification(background: bool, visible: bool, focused: bool, minimized: bool, page: i32) -> bool {
-    !background && visible && focused && !minimized && matches!(page, 0 | 1 | 2)
+    !background && visible && focused && !minimized && matches!(page, 0..=7)
 }
 
 fn is_html_filename(name: &str) -> bool {
@@ -1027,6 +1480,45 @@ fn is_explicit_html_url(url: &str) -> bool {
     engine::Url::parse(url.trim())
         .ok()
         .is_some_and(|u| is_html_filename(u.path()))
+}
+
+/// Returns `true` when `name` has an explicit non-video file extension
+/// (document, archive, image, program, or common source/data file), so an HTML
+/// response must never be misclassified as a video page and sent to `yt-dlp`.
+fn is_non_video_file_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if matches!(kind_of(&lower), FileKind::Doc | FileKind::Archive | FileKind::Image | FileKind::App) {
+        return true;
+    }
+    let Some((_, ext)) = lower.rsplit_once('.') else { return false };
+    matches!(
+        ext,
+        "tex" | "md" | "markdown" | "csv" | "tsv" | "json" | "yaml" | "yml" | "toml" | "xml" | "sql" | "log"
+            | "py" | "rs" | "go" | "java" | "kt" | "js" | "mjs" | "ts" | "tsx" | "jsx" | "c" | "cc" | "cpp" | "h" | "hpp" | "sh"
+            | "rtf" | "odt" | "ods" | "odp" | "djvu" | "bin" | "img" | "torrent"
+    )
+}
+
+/// Convert a GitHub file viewer URL (`github.com/<owner>/<repo>/blob/...`) into its raw
+/// download URL while preserving the `github.com` host so session cookies still work for private repos.
+fn github_raw_url(url: &str) -> Option<String> {
+    let mut parsed = engine::Url::parse(url.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host != "github.com" && host != "www.github.com" {
+        return None;
+    }
+    let segments: Vec<&str> = parsed.path_segments()?.collect();
+    if segments.len() < 5 || segments[2] != "blob" {
+        return None;
+    }
+    if parsed.query_pairs().any(|(k, v)| k == "raw" && matches!(v.as_ref(), "1" | "true")) {
+        return None;
+    }
+    parsed.query_pairs_mut().append_pair("raw", "1");
+    Some(parsed.to_string())
 }
 
 fn invoke_ui<T: Send + 'static>(f: impl FnOnce(&mut Ctl) -> T + Send + 'static, timeout: Duration) -> Option<T> {
@@ -1102,8 +1594,268 @@ impl Ctl {
 
     fn sync_row(&self, i: usize) {
         let row = self.items[i].row();
-        if self.model.row_data(i).as_ref() != Some(&row) {
-            self.model.set_row_data(i, row);
+        let prev = self.model.row_data(i);
+        if prev.as_ref() != Some(&row) {
+            let kind_changed = prev.as_ref().is_some_and(|p| p.kind != row.kind);
+            let done_changed = prev.as_ref().is_some_and(|p| (p.status == Status::Done) != (row.status == Status::Done));
+            self.model.set_row_data(i, row.clone());
+            if self.group_mode != 0 {
+                if done_changed || (self.group_mode == 1 && kind_changed) {
+                    self.rebuild_grouped();
+                } else {
+                    for s_idx in 0..self.grouped_model.row_count() {
+                        let Some(sec) = self.grouped_model.row_data(s_idx) else { continue };
+                        if self.group_mode == 1 && sec.key != "type:active" && sec.kind != row.kind {
+                            continue;
+                        }
+                        if let Some(vm) = sec.items.as_any().downcast_ref::<VecModel<DownloadItem>>() {
+                            for j in 0..vm.row_count() {
+                                if vm.row_data(j).is_some_and(|it| it.id == row.id) {
+                                    vm.set_row_data(j, row);
+                                    return;
+                                }
+                            }
+                        }
+                        if self.group_mode == 1 && sec.key != "type:active" {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn item_matches_page(&self, it: &Item) -> bool {
+        let kind = it.file_kind();
+        match self.current_page {
+            1 => kind == FileKind::Video,
+            2 => kind == FileKind::Audio,
+            3 => kind == FileKind::Archive,
+            4 => kind == FileKind::Doc,
+            5 => kind == FileKind::Image,
+            6 => kind == FileKind::App,
+            7 => kind == FileKind::Other,
+            _ => true,
+        }
+    }
+
+    fn rebuild_grouped(&self) {
+        if self.group_mode == 0 || (self.group_mode == 1 && self.current_page != 0) {
+            if self.grouped_model.row_count() > 0 {
+                self.grouped_model.set_vec(Vec::new());
+            }
+            return;
+        }
+        if self.group_mode == 2 {
+            const DATE_BUCKETS: [(&str, &str); 6] = [
+                ("date:active", "Active"),
+                ("date:today", "Today"),
+                ("date:yesterday", "Yesterday"),
+                ("date:week", "This Week"),
+                ("date:month", "This Month"),
+                ("date:older", "Older"),
+            ];
+            let now = now_secs();
+            let mut buckets: [Vec<DownloadItem>; 6] = Default::default();
+            for it in &self.items {
+                if !self.item_matches_page(it) {
+                    continue;
+                }
+                let b_idx = match it.state {
+                    State::Done { at } if at > 0 => match now.saturating_sub(at) / 86_400 {
+                        0 => 1,
+                        1 => 2,
+                        2..=6 => 3,
+                        7..=29 => 4,
+                        _ => 5,
+                    },
+                    State::Done { .. } => 5,
+                    _ => 0,
+                };
+                buckets[b_idx].push(it.row());
+            }
+            let mut sections = Vec::with_capacity(6);
+            for (idx, group_items) in buckets.into_iter().enumerate() {
+                if group_items.is_empty() {
+                    continue;
+                }
+                let (key, label) = DATE_BUCKETS[idx];
+                sections.push(GroupedSection {
+                    key: key.into(),
+                    is_date: true,
+                    kind: FileKind::Other,
+                    label: label.into(),
+                    count: group_items.len() as i32,
+                    collapsed: self.collapsed_groups.contains(key),
+                    items: ModelRc::new(VecModel::from(group_items)),
+                });
+            }
+            self.grouped_model.set_vec(sections);
+            return;
+        }
+        let mut sections = Vec::with_capacity(8);
+        let active_items: Vec<DownloadItem> = self
+            .items
+            .iter()
+            .filter(|it| !matches!(it.state, State::Done { .. }))
+            .map(Item::row)
+            .collect();
+        if !active_items.is_empty() {
+            let count = active_items.len() as i32;
+            sections.push(GroupedSection {
+                key: "type:active".into(),
+                is_date: true,
+                kind: FileKind::Other,
+                label: "Active".into(),
+                count,
+                collapsed: self.collapsed_groups.contains("type:active"),
+                items: ModelRc::new(VecModel::from(active_items)),
+            });
+        }
+        for kind in CATEGORY_ORDER {
+            let group_items: Vec<DownloadItem> = self
+                .items
+                .iter()
+                .filter(|it| matches!(it.state, State::Done { .. }) && it.file_kind() == kind)
+                .map(Item::row)
+                .collect();
+            if group_items.is_empty() {
+                continue;
+            }
+            let count = group_items.len() as i32;
+            let key = format!("type:{}", category_label(kind).to_lowercase());
+            let collapsed = self.collapsed_groups.contains(&key);
+            sections.push(GroupedSection {
+                key: key.into(),
+                is_date: false,
+                kind,
+                label: category_label(kind).into(),
+                count,
+                collapsed,
+                items: ModelRc::new(VecModel::from(group_items)),
+            });
+        }
+        self.grouped_model.set_vec(sections);
+    }
+
+    fn set_group_mode(&mut self, mode: i32) {
+        let mode = mode.clamp(0, 2);
+        if self.group_mode == mode {
+            return;
+        }
+        self.group_mode = mode;
+        self.rebuild_grouped();
+        self.save_settings();
+    }
+
+    fn toggle_group_section(&mut self, key: String) {
+        let collapsed = self.collapsed_groups.insert(key.clone());
+        if !collapsed {
+            self.collapsed_groups.remove(&key);
+        }
+        // Update only the toggled section in-place so Slint keeps the Card alive
+        // and animates its height, opacity, and chevron rotation smoothly.
+        for i in 0..self.grouped_model.row_count() {
+            if let Some(mut sec) = self.grouped_model.row_data(i)
+                && sec.key.as_str() == key
+            {
+                sec.collapsed = collapsed;
+                self.grouped_model.set_row_data(i, sec);
+                return;
+            }
+        }
+        self.rebuild_grouped();
+    }
+
+    fn spawn_media_for_ids(&self, ids: Vec<i32>) {
+        if ids.is_empty() {
+            return;
+        }
+        let thumbs_dir = self.cfg.data_dir.join("thumbs");
+        let jobs: Vec<(i32, FileKind, Option<PathBuf>, Option<String>, bool, bool)> = ids
+            .into_iter()
+            .filter_map(|id| {
+                let it = self.items.iter().find(|it| it.id == id)?;
+                let kind = it.file_kind();
+                if !supports_local_preview(kind, &it.name) {
+                    return None;
+                }
+                let need_thumb = it.thumb_image.is_none();
+                let need_meta = kind == FileKind::Video
+                    && matches!(it.state, State::Done { .. })
+                    && (it.duration.is_empty() || it.quality.is_empty());
+                if !need_thumb && !need_meta {
+                    return None;
+                }
+                let local_path = it.path.clone().filter(|p| p.is_file());
+                let thumb_url = it.video_prefs.as_ref().and_then(|p| p.thumbnail_url.clone());
+                if thumb_url.is_none() && local_path.is_none() && !thumb_file(&thumbs_dir, id).is_file() {
+                    return None;
+                }
+                Some((id, kind, local_path, thumb_url, need_thumb, need_meta))
+            })
+            .collect();
+        if jobs.is_empty() {
+            return;
+        }
+        let client = self.client.clone();
+        let sem = Arc::new(tokio::sync::Semaphore::new(3));
+        self.rt.spawn(async move {
+            let mut set = tokio::task::JoinSet::new();
+            for (id, kind, local_path, thumb_url, need_thumb, need_meta) in jobs {
+                let Ok(permit) = sem.clone().acquire_owned().await else { break };
+                let c = client.clone();
+                let td = thumbs_dir.clone();
+                set.spawn(async move {
+                    let _permit = permit;
+                    let (thumb, duration, quality) =
+                        load_or_fetch_row_media(c, td, id, kind, local_path, thumb_url, need_thumb, need_meta).await;
+                    if thumb.is_some() || duration.is_some() || quality.is_some() {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            with_ctl(move |ctl| ctl.on_row_media_loaded(id, thumb, duration, quality));
+                        });
+                    }
+                });
+            }
+            while set.join_next().await.is_some() {}
+        });
+    }
+
+    fn spawn_missing_media(&self) {
+        let ids: Vec<i32> = self.items.iter().map(|it| it.id).collect();
+        self.spawn_media_for_ids(ids);
+    }
+
+    fn on_row_media_loaded(&mut self, id: i32, thumb: Option<(u32, u32, Vec<u8>)>, duration: Option<String>, quality: Option<String>) {
+        let Some(i) = self.idx(id) else { return };
+        let mut save = false;
+        let mut changed = false;
+        if let Some((w, h, rgba)) = thumb
+            && self.items[i].thumb_image.is_none()
+        {
+            let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&rgba, w, h);
+            self.items[i].thumb_image = Some(slint::Image::from_rgba8(buf));
+            changed = true;
+        }
+        if let Some(dur) = duration
+            && self.items[i].duration.is_empty()
+        {
+            self.items[i].duration = dur;
+            changed = true;
+            save = true;
+        }
+        if let Some(q) = quality
+            && self.items[i].quality.is_empty()
+        {
+            self.items[i].quality = q;
+            changed = true;
+            save = true;
+        }
+        if changed {
+            self.sync_row(i);
+        }
+        if save {
+            self.save_soon();
         }
     }
 
@@ -1113,17 +1865,17 @@ impl Ctl {
 
     /// Sidebar counters and the header's total speed. Returns the total speed.
     fn refresh_stats(&self) -> f64 {
-        let (mut speed, mut active, mut done, mut busy, mut stopped) = (0.0, 0, 0, 0, 0);
+        let (mut speed, mut active, mut done) = (0.0, 0, 0);
+        let mut counts = [0i32; 7];
         for it in &self.items {
+            counts[category_idx(it.file_kind())] += 1;
             match it.status() {
                 Status::Downloading => {
                     speed += it.speed;
                     active += 1;
-                    busy += 1;
                 }
-                Status::Queued => busy += 1,
                 Status::Done => done += 1,
-                Status::Paused | Status::Error => stopped += 1,
+                _ => {}
             }
         }
         if let Some(ui) = self.ui.upgrade() {
@@ -1132,8 +1884,13 @@ impl Ctl {
             ui.set_active_count(active);
             ui.set_done_count(done);
             ui.set_count_all(self.items.len() as i32);
-            ui.set_count_busy(busy);
-            ui.set_count_stopped(stopped);
+            ui.set_count_video(counts[0]);
+            ui.set_count_audio(counts[1]);
+            ui.set_count_archive(counts[2]);
+            ui.set_count_doc(counts[3]);
+            ui.set_count_image(counts[4]);
+            ui.set_count_app(counts[5]);
+            ui.set_count_other(counts[6]);
         }
         speed
     }
@@ -1165,11 +1922,14 @@ impl Ctl {
     }
 
     fn settings_from_ui(&mut self, ui: &MainWindow) -> Settings {
-        let size = ui.window().size();
-        let f = ui.window().scale_factor().max(0.5);
-        let (w, h) = ((size.width as f32 / f) as i32, (size.height as f32 / f) as i32);
-        if w >= 760 && h >= 560 {
-            self.win_size = (w, h);
+        let is_max = ui.window().with_winit_window(|win| win.is_maximized() || win.fullscreen().is_some()).unwrap_or(false);
+        if !is_max {
+            let size = ui.window().size();
+            let f = ui.window().scale_factor().max(0.5);
+            let (w, h) = ((size.width as f32 / f) as i32, (size.height as f32 / f) as i32);
+            if w >= 760 && h >= 560 {
+                self.win_size = (w, h);
+            }
         }
         Settings {
             download_folder: ui.get_download_folder().into(),
@@ -1185,6 +1945,9 @@ impl Ctl {
             video_quality: 0,
             video_cookies: self.video_cookies.clone(),
             tools_prompted: self.tools_prompted,
+            auto_subfolders: ui.get_auto_subfolders(),
+            group_by_type: self.group_mode == 1,
+            group_mode: Some(self.group_mode),
         }
     }
 
@@ -1286,18 +2049,34 @@ impl Ctl {
         let it = &mut self.items[i];
         // Ignore results of tasks this item no longer runs (removed and re-added, shut down, ...).
         let Some(job) = it.job().filter(|j| Arc::ptr_eq(&j.stats, stats)) else { return };
-        if matches!(&res, Err(engine::Error::HtmlPage)) && it.video_quality.is_none() && !it.video_fallback_tried {
-            it.video_fallback_tried = true;
-            it.video_quality = Some(0);
-            it.name = "Fetching video info…".into();
-            it.path = None;
-            it.total = 0;
-            it.done = 0;
-            it.approx = false;
-            it.state = State::Queued;
-            self.sync_row(i);
-            self.start(i);
-            return;
+        if matches!(&res, Err(engine::Error::HtmlPage)) && it.video_quality.is_none() {
+            if let Some(raw_url) = github_raw_url(&it.url) {
+                it.url = raw_url;
+                it.path = None;
+                it.total = 0;
+                it.done = 0;
+                it.approx = false;
+                it.state = State::Queued;
+                self.sync_row(i);
+                self.start(i);
+                return;
+            }
+            if !it.video_fallback_tried && !is_non_video_file_name(&it.name) {
+                it.video_fallback_tried = true;
+                it.video_quality = Some(0);
+                if it.name.trim().is_empty() {
+                    it.name = "Fetching video info…".into();
+                }
+                it.path = None;
+                it.total = 0;
+                it.done = 0;
+                it.approx = false;
+                it.state = State::Queued;
+                self.sync_row(i);
+                self.refresh_stats();
+                self.start(i);
+                return;
+            }
         }
         let resume = job.pausing && job.resume;
         it.absorb(stats);
@@ -1305,6 +2084,12 @@ impl Ctl {
         let (mut finished, mut failed) = (None, None);
         it.state = match res {
             Ok(Outcome::Done(path)) => {
+                if let Some(fname) = path.file_name().map(|s| s.to_string_lossy().into_owned())
+                    && !fname.is_empty()
+                    && it.video_quality.is_some()
+                {
+                    it.name = fname;
+                }
                 it.path = Some(path);
                 it.total = it.total.max(it.done);
                 it.done = it.total;
@@ -1316,6 +2101,11 @@ impl Ctl {
             Ok(Outcome::Paused) if resume => State::Queued,
             Ok(Outcome::Paused) => State::Paused,
             Err(e) => {
+                // If an automatic HTML→yt-dlp fallback failed, revert so the item
+                // doesn't stay stranded inside the Videos category.
+                if it.video_fallback_tried && it.video_format.is_none() {
+                    it.video_quality = None;
+                }
                 let why = friendly(&e);
                 failed = Some(format!("{}: {why}", it.name));
                 State::Failed(why)
@@ -1323,6 +2113,7 @@ impl Ctl {
         };
         self.sync_row(i);
         if let Some(name) = finished {
+            self.spawn_media_for_ids(vec![id]);
             self.toast(&format!("Finished {name}"));
             if self.notifications() && !self.is_in_front_downloads_tab() {
                 sys::notify("Download complete", &name);
@@ -1418,11 +2209,16 @@ impl Ctl {
         name: Option<String>,
         probed: Option<engine::Probed>,
     ) -> Added {
-        let url = url.trim();
+        let normalized_url = if quality.is_none() { github_raw_url(url) } else { None };
+        let url = normalized_url.as_deref().unwrap_or(url.trim());
         let Some(ui) = self.ui.upgrade() else { return Added::Invalid };
         if !is_http_link(url) {
             self.toast(if url.is_empty() { "Nothing to download yet" } else { "That doesn't look like a web link" });
             return Added::Invalid;
+        }
+        if ytdlp::is_playlist_url(url) {
+            self.open_video_dialog(url);
+            return Added::Existing;
         }
         let video_quality = ytdlp::is_video_url(url).then(|| quality.unwrap_or(0).clamp(0, 4));
         let want_key = video_quality.map(|_| ytdlp::dedupe_key(url));
@@ -1473,11 +2269,12 @@ impl Ctl {
             .unwrap_or_else(|| if video_quality.is_some() { "Fetching video info…".into() } else { engine::name_from_url(url) });
         let needs_quick_title = video_quality.is_some() && initial_name == "Fetching video info…";
         let item_id = self.next_id;
+        let item_dir = resolve_download_dir(&ui, &initial_name, video_quality, dir);
         let item = Item {
             id: item_id,
             url: url.to_string(),
             name: initial_name,
-            dir: dir.filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| ui.get_download_folder().as_str().into()),
+            dir: item_dir,
             path: None,
             total: 0,
             approx: false,
@@ -1488,6 +2285,9 @@ impl Ctl {
             video_prefs: None,
             video_pre_extract: None,
             video_thumb: None,
+            thumb_image: None,
+            duration: String::new(),
+            quality: String::new(),
             video_fallback_tried: false,
             headers,
             state: State::Queued,
@@ -1504,6 +2304,7 @@ impl Ctl {
         self.next_id += 1;
         self.model.insert(0, item.row());
         self.items.insert(0, item);
+        self.rebuild_grouped();
         if needs_quick_title {
             let client = self.client.clone();
             let u = url.to_string();
@@ -1577,6 +2378,10 @@ impl Ctl {
             vw.set_cookie_browsers(ui.get_cookie_browsers());
         }
         vw.on_inspect_video(|u| with_ctl(move |c| c.reopen_current_video_dialog(&u)));
+        vw.on_set_playlist_mode(|v| with_ctl(move |c| c.set_playlist_mode(v)));
+        vw.on_toggle_playlist_entry(|idx| with_ctl(move |c| c.toggle_playlist_entry(idx)));
+        vw.on_set_all_playlist_entries(|v| with_ctl(move |c| c.set_all_playlist_entries(v)));
+        vw.on_toggle_playlist_thumbnails(|v| with_ctl(move |c| c.toggle_playlist_thumbnails(v)));
         vw.on_retry_video_with_browser(|idx| with_ctl(move |c| c.retry_video_with_browser(idx)));
         vw.on_pick_video_cookies_file(|| with_ctl(|c| c.pick_video_cookies_file()));
         vw.on_toggle_video_audio(|idx| with_ctl(move |c| c.toggle_video_audio(idx)));
@@ -1660,21 +2465,41 @@ impl Ctl {
         }
         if let Some(prev) = self.video_inspect.take() {
             prev.cancel.cancel();
+            if let Some(pc) = prev.playlist_cancel {
+                pc.cancel();
+            }
+            if let Some(tc) = prev.playlist_thumb_cancel {
+                tc.cancel();
+            }
         }
         self.video_seq += 1;
         let seq = self.video_seq;
+        let is_pure_playlist = ytdlp::is_playlist_url(url);
+        let has_playlist_context = ytdlp::has_playlist_context(url);
         let phase = Arc::new(ytdlp::phase::Phase::new(ytdlp::phase::EXTRACTING));
-        phase.set_step("video", "Fetching video info");
+        phase.set_step("video", if is_pure_playlist { "Loading playlist entries" } else { "Fetching video info" });
         let cancel = CancellationToken::new();
+        let playlist_cancel = is_pure_playlist.then(CancellationToken::new);
         let title_hint = title_hint.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
         self.video_inspect = Some(VideoDialogState {
             seq,
+            url: url.to_string(),
             phase: phase.clone(),
             cancel: cancel.clone(),
+            playlist_cancel: playlist_cancel.clone(),
+            playlist_thumb_cancel: None,
             headers: headers.clone(),
             title_hint: title_hint.clone(),
             sub_hints,
+            playlist_mode: is_pure_playlist,
             inspection: None,
+            playlist: None,
+            playlist_loading: is_pure_playlist,
+            playlist_error: None,
+            playlist_auth_required: false,
+            single_loading: !is_pure_playlist,
+            single_error: None,
+            single_auth_required: false,
             thumb: None,
         });
 
@@ -1720,9 +2545,28 @@ impl Ctl {
         target.set_video_dialog_subtitles(ModelRc::new(VecModel::default()));
         target.set_video_dialog_selected_quality(0);
         target.set_video_dialog_tab(0);
+        target.set_video_dialog_has_playlist_context(has_playlist_context);
+        target.set_video_dialog_is_pure_playlist(is_pure_playlist);
+        target.set_video_dialog_playlist_mode(is_pure_playlist);
+        target.set_video_dialog_playlist_title(SharedString::new());
+        target.set_video_dialog_playlist_folder_preview(SharedString::new());
+        target.set_video_dialog_playlist_use_subfolder(true);
+        target.set_video_dialog_playlist_numbered(true);
+        target.set_video_dialog_playlist_show_thumbnails(false);
+        target.set_video_dialog_playlist_quality(0);
+        target.set_video_dialog_playlist_entries(ModelRc::new(VecModel::default()));
+        target.set_video_dialog_playlist_selected_count(0);
         match target {
             VideoUi::Main(ref ui) => ui.set_video_dialog_open(true),
             VideoUi::Dialog(ref vw) => present_slint_window(vw, Some((760.0, 630.0)), self.ui.upgrade().as_ref()),
+        }
+
+        if is_pure_playlist {
+            self.video_inspect_timer.start(TimerMode::Repeated, Duration::from_millis(150), || {
+                with_ctl(|c| c.sync_video_inspect_status());
+            });
+            self.start_playlist_inspect(seq);
+            return;
         }
 
         {
@@ -1770,6 +2614,254 @@ impl Ctl {
         });
     }
 
+    fn start_playlist_inspect(&mut self, seq: u64) {
+        let Some(state) = self.video_inspect.as_mut().filter(|s| s.seq == seq) else { return };
+        if let Some(prev) = state.playlist_cancel.take() {
+            prev.cancel();
+        }
+        let cancel = CancellationToken::new();
+        state.playlist_cancel = Some(cancel.clone());
+        state.playlist_loading = true;
+        state.playlist_error = None;
+        state.playlist_auth_required = false;
+        let u = state.url.clone();
+        let headers = state.headers.clone();
+        let phase_bg = state.phase.clone();
+        phase_bg.set_stage(ytdlp::phase::EXTRACTING);
+        phase_bg.set_step("yt-dlp", "Loading playlist entries");
+        let client = self.client.clone();
+        let cookies = ytdlp::cached_cookie_for_url(&u)
+            .or_else(|| self.video_cookies.trim().starts_with("file:").then(|| self.video_cookies.trim().to_string()))
+            .unwrap_or_default();
+        self.rt.spawn(async move {
+            let res = ytdlp::inspect_playlist_with_phase(&client, &u, &cookies, &headers, &phase_bg, &cancel).await;
+            let _ = slint::invoke_from_event_loop(move || with_ctl(move |c| c.on_playlist_inspected(seq, res)));
+        });
+    }
+
+    fn on_playlist_inspected(&mut self, seq: u64, res: engine::Result<Option<ytdlp::PlaylistInfo>>) {
+        if !self.video_inspect.as_ref().is_some_and(|s| s.seq == seq) {
+            return;
+        }
+        self.refresh_tools_from_disk();
+        let Some(state) = self.video_inspect.as_mut().filter(|s| s.seq == seq) else { return };
+        state.playlist_loading = false;
+        match res {
+            Ok(Some(info)) => {
+                if let Some(ref resolved) = info.resolved_cookies {
+                    ytdlp::cache_cookie_for_url(&info.url, resolved);
+                }
+                state.playlist_error = None;
+                state.playlist_auth_required = false;
+                state.playlist = Some(info);
+            }
+            Ok(None) => return,
+            Err(e) => {
+                let msg = friendly(&e);
+                state.playlist_auth_required = ytdlp::is_auth_required_error(&msg);
+                state.playlist_error = Some(msg);
+            }
+        }
+        let should_apply = state.playlist_mode;
+        if should_apply {
+            self.video_inspect_timer.stop();
+            self.apply_playlist_mode_ui(seq);
+        }
+    }
+
+    fn apply_playlist_mode_ui(&self, seq: u64) {
+        let Some(state) = self.video_inspect.as_ref().filter(|s| s.seq == seq) else { return };
+        let Some(ui) = self.dialog_target() else { return };
+        ui.set_video_dialog_playlist_mode(true);
+        ui.set_video_dialog_loading(state.playlist_loading);
+        if state.playlist_loading {
+            ui.set_video_dialog_status(state.phase.status_text().unwrap_or_else(|| "Loading playlist entries…".into()).into());
+            ui.set_video_dialog_error(SharedString::new());
+            ui.set_video_dialog_auth_required(false);
+            return;
+        }
+        ui.set_video_dialog_status(SharedString::new());
+        if let Some(ref err) = state.playlist_error {
+            ui.set_video_dialog_error(err.as_str().into());
+            ui.set_video_dialog_auth_required(state.playlist_auth_required);
+            return;
+        }
+        ui.set_video_dialog_error(SharedString::new());
+        ui.set_video_dialog_auth_required(false);
+        if let Some(ref pl) = state.playlist {
+            ui.set_video_dialog_extractor(pl.extractor.as_str().into());
+            ui.set_video_dialog_playlist_title(pl.title.as_str().into());
+            let folder_name = ytdlp::sanitize_folder_name(&pl.title);
+            ui.set_video_dialog_playlist_folder_preview(folder_name.into());
+            let existing = ui.get_video_dialog_playlist_entries();
+            if existing.row_count() != pl.entries.len() {
+                let rows: Vec<PlaylistVideoItem> = pl
+                    .entries
+                    .iter()
+                    .map(|e| PlaylistVideoItem {
+                        index: e.index as i32,
+                        title: e.title.as_str().into(),
+                        duration: e.duration.as_str().into(),
+                        selected: true,
+                        thumbnail: slint::Image::default(),
+                    })
+                    .collect();
+                let count = rows.len() as i32;
+                ui.set_video_dialog_playlist_entries(ModelRc::new(VecModel::from(rows)));
+                ui.set_video_dialog_playlist_selected_count(count);
+            }
+        }
+    }
+
+    fn apply_single_mode_ui(&self, seq: u64) {
+        let Some(state) = self.video_inspect.as_ref().filter(|s| s.seq == seq) else { return };
+        let Some(ui) = self.dialog_target() else { return };
+        ui.set_video_dialog_playlist_mode(false);
+        ui.set_video_dialog_loading(state.single_loading);
+        if state.single_loading {
+            ui.set_video_dialog_status(state.phase.status_text().unwrap_or_else(|| "Fetching video info…".into()).into());
+            ui.set_video_dialog_error(SharedString::new());
+            ui.set_video_dialog_auth_required(false);
+            return;
+        }
+        ui.set_video_dialog_status(SharedString::new());
+        if let Some(ref err) = state.single_error {
+            ui.set_video_dialog_error(err.as_str().into());
+            ui.set_video_dialog_auth_required(state.single_auth_required);
+            return;
+        }
+        ui.set_video_dialog_error(SharedString::new());
+        ui.set_video_dialog_auth_required(false);
+        if let Some(ref info) = state.inspection {
+            ui.set_video_dialog_title(info.title.as_str().into());
+            ui.set_video_dialog_extractor(info.extractor.as_str().into());
+            ui.set_video_dialog_duration(info.duration.as_str().into());
+            ui.set_video_dialog_live_badge(info.live_badge.as_str().into());
+        }
+    }
+
+    fn set_playlist_mode(&mut self, enable: bool) {
+        let Some((seq, has_playlist, pl_loading, pl_err)) = self.video_inspect.as_mut().map(|s| {
+            s.playlist_mode = enable;
+            (s.seq, s.playlist.is_some(), s.playlist_loading, s.playlist_error.is_some())
+        }) else { return };
+        if enable {
+            if !has_playlist && !pl_loading && !pl_err {
+                self.start_playlist_inspect(seq);
+                self.video_inspect_timer.start(TimerMode::Repeated, Duration::from_millis(150), || {
+                    with_ctl(|c| c.sync_video_inspect_status());
+                });
+            }
+            self.apply_playlist_mode_ui(seq);
+        } else {
+            self.apply_single_mode_ui(seq);
+        }
+    }
+
+    fn toggle_playlist_entry(&self, idx: i32) {
+        let Some(ui) = self.dialog_target() else { return };
+        let model = ui.get_video_dialog_playlist_entries();
+        let i = idx as usize;
+        if let Some(mut row) = model.row_data(i) {
+            row.selected = !row.selected;
+            model.set_row_data(i, row);
+            let cnt = (0..model.row_count()).filter(|&k| model.row_data(k).is_some_and(|r| r.selected)).count() as i32;
+            ui.set_video_dialog_playlist_selected_count(cnt);
+        }
+    }
+
+    fn set_all_playlist_entries(&self, selected: bool) {
+        let Some(ui) = self.dialog_target() else { return };
+        let model = ui.get_video_dialog_playlist_entries();
+        for i in 0..model.row_count() {
+            if let Some(mut row) = model.row_data(i)
+                && row.selected != selected
+            {
+                row.selected = selected;
+                model.set_row_data(i, row);
+            }
+        }
+        ui.set_video_dialog_playlist_selected_count(if selected { model.row_count() as i32 } else { 0 });
+    }
+
+    fn toggle_playlist_thumbnails(&mut self, enable: bool) {
+        let Some(ui) = self.dialog_target() else { return };
+        ui.set_video_dialog_playlist_show_thumbnails(enable);
+        let Some(state) = self.video_inspect.as_mut() else { return };
+        if let Some(prev) = state.playlist_thumb_cancel.take() {
+            prev.cancel();
+        }
+        if !enable {
+            return;
+        }
+        let Some(ref pl) = state.playlist else { return };
+        let model = ui.get_video_dialog_playlist_entries();
+        let jobs: Vec<(usize, String)> = pl
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, e)| {
+                let url = e.thumbnail_url.as_ref()?.trim();
+                if url.is_empty() {
+                    return None;
+                }
+                let missing = model.row_data(idx).is_some_and(|r| r.thumbnail.size().width == 0);
+                missing.then(|| (idx, url.to_string()))
+            })
+            .collect();
+        if jobs.is_empty() {
+            return;
+        }
+        let seq = state.seq;
+        let cancel = CancellationToken::new();
+        state.playlist_thumb_cancel = Some(cancel.clone());
+        let client = self.client.clone();
+        let sem = Arc::new(tokio::sync::Semaphore::new(4));
+        self.rt.spawn(async move {
+            let mut set = tokio::task::JoinSet::new();
+            for (idx, url) in jobs {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let Ok(permit) = sem.clone().acquire_owned().await else { break };
+                if cancel.is_cancelled() {
+                    drop(permit);
+                    break;
+                }
+                let c = client.clone();
+                let tok = cancel.clone();
+                set.spawn(async move {
+                    let _permit = permit;
+                    let fetched = tokio::select! {
+                        () = tok.cancelled() => None,
+                        res = ytdlp::fetch_thumbnail_small(&c, &url, 176, 100) => res,
+                    };
+                    if let Some((w, h, rgba)) = fetched
+                        && !tok.is_cancelled()
+                    {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            with_ctl(move |ctl| ctl.set_playlist_thumbnail(seq, idx, w, h, rgba));
+                        });
+                    }
+                });
+            }
+            while set.join_next().await.is_some() {}
+        });
+    }
+
+    fn set_playlist_thumbnail(&self, seq: u64, idx: usize, width: u32, height: u32, rgba: Vec<u8>) {
+        if !self.video_inspect.as_ref().is_some_and(|s| s.seq == seq) {
+            return;
+        }
+        let Some(ui) = self.dialog_target() else { return };
+        let model = ui.get_video_dialog_playlist_entries();
+        if let Some(mut row) = model.row_data(idx) {
+            let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&rgba, width, height);
+            row.thumbnail = slint::Image::from_rgba8(buf);
+            model.set_row_data(idx, row);
+        }
+    }
+
     fn sync_video_inspect_status(&self) {
         let Some(state) = self.video_inspect.as_ref() else {
             self.video_inspect_timer.stop();
@@ -1788,28 +2880,48 @@ impl Ctl {
     }
 
     fn on_video_inspected(&mut self, seq: u64, res: engine::Result<Option<ytdlp::VideoInspection>>) {
-        if !self.video_inspect.as_ref().is_some_and(|s| s.seq == seq) {
+        let Some(playlist_mode) = self.video_inspect.as_ref().filter(|s| s.seq == seq).map(|s| s.playlist_mode) else {
             return;
+        };
+        if !playlist_mode {
+            self.video_inspect_timer.stop();
         }
-        self.video_inspect_timer.stop();
-        let Some(ui) = self.dialog_target() else { return };
-        ui.set_video_dialog_loading(false);
-        ui.set_video_dialog_status(SharedString::new());
         self.refresh_tools_from_disk();
         let mut info = match res {
             Ok(Some(info)) => info,
-            Ok(None) => return,
+            Ok(None) => {
+                if let Some(state) = self.video_inspect.as_mut().filter(|s| s.seq == seq) {
+                    state.single_loading = false;
+                }
+                return;
+            }
             Err(e) => {
                 let msg = friendly(&e);
-                ui.set_video_dialog_auth_required(ytdlp::is_auth_required_error(&msg));
-                ui.set_video_dialog_error(msg.into());
+                let auth = ytdlp::is_auth_required_error(&msg);
+                if let Some(state) = self.video_inspect.as_mut().filter(|s| s.seq == seq) {
+                    state.single_loading = false;
+                    state.single_auth_required = auth;
+                    state.single_error = Some(msg.clone());
+                }
+                if !playlist_mode
+                    && let Some(ui) = self.dialog_target()
+                {
+                    ui.set_video_dialog_loading(false);
+                    ui.set_video_dialog_status(SharedString::new());
+                    ui.set_video_dialog_auth_required(auth);
+                    ui.set_video_dialog_error(msg.into());
+                }
                 return;
             }
         };
         if let Some(ref resolved) = info.resolved_cookies {
             ytdlp::cache_cookie_for_url(&info.url, resolved);
         }
+        let dialog_ui = (!playlist_mode).then(|| self.dialog_target()).flatten();
         let Some(state) = self.video_inspect.as_mut().filter(|s| s.seq == seq) else { return };
+        state.single_loading = false;
+        state.single_error = None;
+        state.single_auth_required = false;
         ytdlp::merge_subtitle_hints(&mut info.subtitles, &state.sub_hints);
         if let Some(ref hint) = state.title_hint
             && ytdlp::should_apply_title_hint(&info.title, &info.url)
@@ -1822,34 +2934,37 @@ impl Ctl {
             }
         }
 
-        ui.set_video_dialog_title(info.title.as_str().into());
-        ui.set_video_dialog_extractor(info.extractor.as_str().into());
-        ui.set_video_dialog_duration(info.duration.as_str().into());
-        ui.set_video_dialog_live_badge(info.live_badge.as_str().into());
-
-        let q_model = VecModel::from(
-            info.qualities
-                .iter()
-                .map(|q| VideoQualityOption {
-                    label: q.label.as_str().into(),
-                    detail: q.detail.as_str().into(),
-                    size: q.size.as_str().into(),
-                })
-                .collect::<Vec<_>>(),
-        );
-        let (audio_rows, show_audio) = build_audio_rows(&info.audio_tracks);
-        let audio_selected = audio_rows.iter().filter(|a| a.selected).count() as i32;
-        let a_model = VecModel::from(audio_rows);
-        let (sub_rows, show_subtitles) = build_subtitle_rows(&info.subtitles);
-        let sub_selected = sub_rows.iter().filter(|s| s.selected).count() as i32;
-        let s_model = VecModel::from(sub_rows);
-        ui.set_video_dialog_show_audio(show_audio);
-        ui.set_video_dialog_audio_selected_count(audio_selected);
-        ui.set_video_dialog_show_subtitles(show_subtitles);
-        ui.set_video_dialog_subtitle_selected_count(sub_selected);
-        ui.set_video_dialog_qualities(ModelRc::new(q_model));
-        ui.set_video_dialog_audios(ModelRc::new(a_model));
-        ui.set_video_dialog_subtitles(ModelRc::new(s_model));
+        if let Some(ui) = dialog_ui {
+            ui.set_video_dialog_loading(false);
+            ui.set_video_dialog_status(SharedString::new());
+            ui.set_video_dialog_title(info.title.as_str().into());
+            ui.set_video_dialog_extractor(info.extractor.as_str().into());
+            ui.set_video_dialog_duration(info.duration.as_str().into());
+            ui.set_video_dialog_live_badge(info.live_badge.as_str().into());
+            let q_model = VecModel::from(
+                info.qualities
+                    .iter()
+                    .map(|q| VideoQualityOption {
+                        label: q.label.as_str().into(),
+                        detail: q.detail.as_str().into(),
+                        size: q.size.as_str().into(),
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            let (audio_rows, show_audio) = build_audio_rows(&info.audio_tracks);
+            let audio_selected = audio_rows.iter().filter(|a| a.selected).count() as i32;
+            let a_model = VecModel::from(audio_rows);
+            let (sub_rows, show_subtitles) = build_subtitle_rows(&info.subtitles);
+            let sub_selected = sub_rows.iter().filter(|s| s.selected).count() as i32;
+            let s_model = VecModel::from(sub_rows);
+            ui.set_video_dialog_show_audio(show_audio);
+            ui.set_video_dialog_audio_selected_count(audio_selected);
+            ui.set_video_dialog_show_subtitles(show_subtitles);
+            ui.set_video_dialog_subtitle_selected_count(sub_selected);
+            ui.set_video_dialog_qualities(ModelRc::new(q_model));
+            ui.set_video_dialog_audios(ModelRc::new(a_model));
+            ui.set_video_dialog_subtitles(ModelRc::new(s_model));
+        }
 
         let need_thumb = state.thumb.is_none();
         let thumb_url = info.thumbnail_url.clone();
@@ -1964,6 +3079,12 @@ impl Ctl {
         self.video_inspect_timer.stop();
         if let Some(prev) = self.video_inspect.take() {
             prev.cancel.cancel();
+            if let Some(pc) = prev.playlist_cancel {
+                pc.cancel();
+            }
+            if let Some(tc) = prev.playlist_thumb_cancel {
+                tc.cancel();
+            }
         }
         if let Some(ui) = self.dialog_target() {
             ui.set_video_dialog_status(SharedString::new());
@@ -1987,6 +3108,146 @@ impl Ctl {
         let Some(dialog) = self.dialog_target() else { return };
         let Some(state) = self.video_inspect.take() else { return };
         state.cancel.cancel();
+        if let Some(pc) = state.playlist_cancel {
+            pc.cancel();
+        }
+        if let Some(tc) = state.playlist_thumb_cancel {
+            tc.cancel();
+        }
+        if state.playlist_mode {
+            let Some(pl) = state.playlist else { return };
+            let use_subfolder = dialog.get_video_dialog_playlist_use_subfolder();
+            let numbered = dialog.get_video_dialog_playlist_numbered();
+            let q_sel = dialog.get_video_dialog_playlist_quality();
+            let (quality_i32, format_expr) = ytdlp::playlist_quality_spec(q_sel);
+            let entries_model = dialog.get_video_dialog_playlist_entries();
+            let selected: Vec<ytdlp::PlaylistEntry> = pl
+                .entries
+                .into_iter()
+                .enumerate()
+                .filter(|(idx, _)| entries_model.row_data(*idx).is_some_and(|r| r.selected))
+                .map(|(_, e)| e)
+                .collect();
+            let from_standalone = self.video_win_open;
+            if from_standalone {
+                self.video_win_open = false;
+                if let Some(vw) = &self.video_win {
+                    let _ = vw.hide();
+                }
+            } else {
+                ui.set_video_dialog_open(false);
+            }
+            if selected.is_empty() {
+                return;
+            }
+            let base_dir = PathBuf::from(ui.get_download_folder().as_str());
+            let dir = if use_subfolder {
+                base_dir.join(ytdlp::sanitize_folder_name(&pl.title))
+            } else {
+                base_dir
+            };
+            let _ = std::fs::create_dir_all(&dir);
+            let conns = ui.get_default_conns().clamp(1, 32);
+            let cookies = pl
+                .resolved_cookies
+                .or_else(|| ytdlp::cached_cookie_for_url(&pl.url))
+                .or_else(|| self.video_cookies.trim().starts_with("file:").then(|| self.video_cookies.trim().to_string()));
+            let mut added = 0usize;
+            let mut to_add = Vec::new();
+            for entry in selected {
+                let want_key = ytdlp::dedupe_key(&entry.url);
+                if self.items.iter().any(|it| !matches!(it.state, State::Done { .. }) && Self::same_target(it, &entry.url, Some(&want_key))) {
+                    continue;
+                }
+                to_add.push(entry);
+            }
+            // Insert in reverse so `1.` sits at the very top of the list (`1, 2, 3, ..., N`)
+            // and start the first `max_active` items from the front so `1, 2, 3, 4` run first.
+            for entry in to_add.into_iter().rev() {
+                let stem = if numbered {
+                    ytdlp::playlist_item_stem(entry.index, &entry.title)
+                } else {
+                    ytdlp::playlist_plain_stem(&entry.title)
+                };
+                let prefs = ytdlp::VideoPrefs {
+                    subtitles: Vec::new(),
+                    embed_subtitles: true,
+                    embed_thumbnail: true,
+                    thumbnail_url: entry.thumbnail_url,
+                    embed_chapters: true,
+                    chapters: Vec::new(),
+                    embed_metadata: None,
+                    cookies: cookies.clone(),
+                    filename_stem: Some(stem.clone()),
+                };
+                let item_id = self.next_id;
+                let entry_dur = entry.duration;
+                let item = Item {
+                    id: item_id,
+                    url: entry.url,
+                    name: stem,
+                    dir: dir.clone(),
+                    path: None,
+                    total: 0,
+                    approx: false,
+                    done: 0,
+                    conns,
+                    video_quality: Some(quality_i32),
+                    video_format: Some(format_expr.to_string()),
+                    video_prefs: Some(prefs),
+                    video_pre_extract: None,
+                    video_thumb: None,
+                    thumb_image: None,
+                    duration: entry_dur,
+                    quality: String::new(),
+                    video_fallback_tried: false,
+                    headers: state.headers.clone(),
+                    state: State::Queued,
+                    speed: 0.0,
+                    raw_speed: 0.0,
+                    window_rate: 0.0,
+                    window_span: 0.0,
+                    last_received: 0,
+                    last_progress_at: None,
+                    cap_locked: false,
+                    eta: EtaClock::default(),
+                    samples: VecDeque::new(),
+                };
+                self.next_id += 1;
+                self.model.insert(0, item.row());
+                self.items.insert(0, item);
+                added += 1;
+            }
+            // Start playlist items from the front (`1, 2, 3, 4`) before general queue pump.
+            for idx in 0..added {
+                if self.running_count() >= self.max_active() {
+                    break;
+                }
+                if idx < self.items.len() && matches!(self.items[idx].state, State::Queued) {
+                    self.start(idx);
+                }
+            }
+            self.pump_queue();
+            if from_standalone {
+                if ui.get_page() > 7 {
+                    ui.set_page(0);
+                    ui.invoke_page_changed(0);
+                }
+                self.raise();
+            } else {
+                self.refresh_stats();
+            }
+            if added > 0 {
+                let ids: Vec<i32> = self.items.iter().take(added).map(|it| it.id).collect();
+                self.rebuild_grouped();
+                self.spawn_media_for_ids(ids);
+                self.toast(&format!("Queued {added} video{}", if added == 1 { "" } else { "s" }));
+            } else {
+                self.toast("All selected videos are already in your list");
+            }
+            self.save_soon();
+            return;
+        }
         let Some(info) = state.inspection else { return };
         let q_idx = (dialog.get_video_dialog_selected_quality().max(0) as usize).min(info.qualities.len().saturating_sub(1));
         let Some(q) = info.qualities.get(q_idx) else { return };
@@ -2020,11 +3281,17 @@ impl Ctl {
             }
         }
 
-        let dir = PathBuf::from(ui.get_download_folder().as_str());
+        let is_audio_pick = q.label.to_ascii_lowercase().contains("audio");
+        let dir = resolve_download_dir(&ui, &info.title, Some(if is_audio_pick { 4 } else { 0 }), None);
+        let _ = std::fs::create_dir_all(&dir);
         let conns = ui.get_default_conns().clamp(1, 32);
         let embed_thumb = true;
         let embed_chapters = !info.chapters_raw.is_empty();
         // Prefer fetching full-resolution `thumbnail_url` during download over the 480x360 preview thumbnail.
+        let seeded_thumb = state.thumb.as_ref().map(|t| {
+            let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&t.rgba, t.width, t.height);
+            slint::Image::from_rgba8(buf)
+        });
         let thumb = if info.thumbnail_url.is_some() { None } else { state.thumb };
         let prefs = ytdlp::VideoPrefs {
             subtitles: selected_subs,
@@ -2038,6 +3305,7 @@ impl Ctl {
                 .resolved_cookies
                 .or_else(|| ytdlp::cached_cookie_for_url(&info.url))
                 .or_else(|| self.video_cookies.trim().starts_with("file:").then(|| self.video_cookies.trim().to_string())),
+            filename_stem: None,
         };
         let from_standalone = self.video_win_open;
         if from_standalone {
@@ -2074,7 +3342,7 @@ impl Ctl {
             }
             self.start(i);
             if from_standalone {
-                if !matches!(ui.get_page(), 0 | 1) {
+                if ui.get_page() > 7 {
                     ui.set_page(0);
                     ui.invoke_page_changed(0);
                 }
@@ -2095,11 +3363,14 @@ impl Ctl {
             approx: false,
             done: 0,
             conns,
-            video_quality: Some(0),
+            video_quality: Some(if is_audio_pick { 4 } else { 0 }),
             video_format: Some(format_expr),
             video_prefs: Some(prefs),
             video_pre_extract: pre_extract,
             video_thumb: thumb,
+            thumb_image: seeded_thumb,
+            duration: info.duration,
+            quality: if is_audio_pick { String::new() } else { normalize_quality_hint(&q.label) },
             video_fallback_tried: false,
             headers: state.headers,
             state: State::Queued,
@@ -2116,13 +3387,15 @@ impl Ctl {
         self.next_id += 1;
         self.model.insert(0, item.row());
         self.items.insert(0, item);
+        self.rebuild_grouped();
+        self.spawn_media_for_ids(vec![item_id]);
         if self.running_count() < self.max_active() {
             self.start(0);
         } else {
             self.toast("Added to the queue");
         }
         if from_standalone {
-            if !matches!(ui.get_page(), 0 | 1) {
+            if ui.get_page() > 7 {
                 ui.set_page(0);
                 ui.invoke_page_changed(0);
             }
@@ -2197,12 +3470,66 @@ impl Ctl {
         self.save_soon();
     }
 
-    /// Start waiting downloads (oldest first) while there are free slots.
+    /// Start waiting downloads (picking lowest numbered/oldest in top-to-bottom order for playlist batches).
     fn pump_queue(&mut self) {
         while self.running_count() < self.max_active() {
-            let Some(i) = self.items.iter().rposition(|i| matches!(i.state, State::Queued)) else { break };
+            let next_idx = self
+                .items
+                .iter()
+                .position(|i| matches!(i.state, State::Queued) && i.video_prefs.as_ref().and_then(|p| p.filename_stem.as_deref()).is_some())
+                .or_else(|| self.items.iter().rposition(|i| matches!(i.state, State::Queued)));
+            let Some(i) = next_idx else { break };
             self.start(i);
         }
+    }
+
+    fn set_sort(&mut self, mode: i32) {
+        let natural_cmp = |a: &str, b: &str| {
+            let (mut ia, mut ib) = (a.chars().peekable(), b.chars().peekable());
+            loop {
+                match (ia.peek().copied(), ib.peek().copied()) {
+                    (None, None) => return std::cmp::Ordering::Equal,
+                    (None, Some(_)) => return std::cmp::Ordering::Less,
+                    (Some(_), None) => return std::cmp::Ordering::Greater,
+                    (Some(ca), Some(cb)) if ca.is_ascii_digit() && cb.is_ascii_digit() => {
+                        let (mut na, mut nb) = (0u64, 0u64);
+                        while ia.peek().is_some_and(|c| c.is_ascii_digit()) {
+                            na = na.saturating_mul(10).saturating_add(ia.next().unwrap().to_digit(10).unwrap() as u64);
+                        }
+                        while ib.peek().is_some_and(|c| c.is_ascii_digit()) {
+                            nb = nb.saturating_mul(10).saturating_add(ib.next().unwrap().to_digit(10).unwrap() as u64);
+                        }
+                        if na != nb {
+                            return na.cmp(&nb);
+                        }
+                    }
+                    (Some(ca), Some(cb)) => {
+                        let ord = ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase());
+                        if ord != std::cmp::Ordering::Equal {
+                            return ord;
+                        }
+                        ia.next();
+                        ib.next();
+                    }
+                }
+            }
+        };
+        match mode {
+            1 => self.items.sort_by_key(|it| it.id),
+            2 => self.items.sort_by(|a, b| natural_cmp(&a.name, &b.name)),
+            3 => self.items.sort_by(|a, b| natural_cmp(&b.name, &a.name)),
+            _ => self.items.sort_by_key(|it| std::cmp::Reverse(it.id)),
+        }
+        self.model.set_vec(self.items.iter().map(Item::row).collect::<Vec<_>>());
+        self.rebuild_grouped();
+        self.save_soon();
+        let label = match mode {
+            1 => "Sorted: oldest first",
+            2 => "Sorted: name (A–Z)",
+            3 => "Sorted: name (Z–A)",
+            _ => "Sorted: newest first",
+        };
+        self.toast(label);
     }
 
     fn request_remove(&mut self, id: i32) {
@@ -2233,7 +3560,9 @@ impl Ctl {
     fn remove_with_options(&mut self, id: i32, delete_file: bool) {
         let Some(i) = self.idx(id) else { return };
         let it = self.items.remove(i);
+        delete_thumb_file(&self.cfg.data_dir, it.id);
         self.model.remove(i);
+        self.rebuild_grouped();
         if self.pending_remove == Some(id) {
             self.pending_remove = None;
         }
@@ -2269,14 +3598,122 @@ impl Ctl {
     /// Remove finished downloads from the list (the files stay on disk).
     fn clear_done(&mut self) {
         let before = self.items.len();
-        self.items.retain(|it| !matches!(it.state, State::Done { .. }));
+        let data_dir = self.cfg.data_dir.clone();
+        self.items.retain(|it| {
+            let done = matches!(it.state, State::Done { .. });
+            if done {
+                delete_thumb_file(&data_dir, it.id);
+            }
+            !done
+        });
         let n = before - self.items.len();
         if n > 0 {
             self.model.set_vec(self.items.iter().map(Item::row).collect::<Vec<_>>());
+            self.rebuild_grouped();
             self.refresh_stats();
             self.save_soon();
         }
         self.toast(&if n == 0 { "Nothing to clear".to_string() } else { format!("Cleared {n} completed") });
+    }
+
+    fn request_clear_all(&mut self) {
+        if self.items.is_empty() {
+            self.toast("Nothing to clear");
+            return;
+        }
+        let Some(ui) = self.ui.upgrade() else { return };
+        let total = self.items.len() as i32;
+        let incomplete = self.items.iter().filter(|it| !matches!(it.state, State::Done { .. })).count() as i32;
+        let done_files = self
+            .items
+            .iter()
+            .filter(|it| matches!(it.state, State::Done { .. }) && it.path.as_ref().is_some_and(|p| p.exists()))
+            .count() as i32;
+        ui.set_clear_all_total_count(total);
+        ui.set_clear_all_incomplete_count(incomplete);
+        ui.set_clear_all_done_count(done_files);
+        ui.set_clear_all_include_incomplete(true);
+        ui.set_clear_all_delete_files(false);
+        ui.set_clear_all_dialog_open(true);
+    }
+
+    fn confirm_clear_all(&mut self, include_incomplete: bool, delete_files: bool) {
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_clear_all_dialog_open(false);
+        }
+        if !include_incomplete {
+            let mut n = 0usize;
+            let mut deleted = 0usize;
+            let mut kept = Vec::with_capacity(self.items.len());
+            for it in std::mem::take(&mut self.items) {
+                if matches!(it.state, State::Done { .. }) {
+                    n += 1;
+                    delete_thumb_file(&self.cfg.data_dir, it.id);
+                    if delete_files
+                        && let Some(p) = it.path.as_ref().filter(|p| p.exists())
+                        && std::fs::remove_file(p).is_ok()
+                    {
+                        deleted += 1;
+                    }
+                } else {
+                    kept.push(it);
+                }
+            }
+            self.items = kept;
+            if n > 0 {
+                self.model.set_vec(self.items.iter().map(Item::row).collect::<Vec<_>>());
+                self.rebuild_grouped();
+                self.refresh_stats();
+                self.save_soon();
+            }
+            self.toast(&if n == 0 {
+                "Nothing to clear".to_string()
+            } else if deleted > 0 {
+                format!("Cleared {n} completed · deleted {deleted} file{}", if deleted == 1 { "" } else { "s" })
+            } else {
+                format!("Cleared {n} completed")
+            });
+            return;
+        }
+        let removed: Vec<Item> = std::mem::take(&mut self.items);
+        let n = removed.len();
+        let mut deleted = 0usize;
+        self.model.set_vec(Vec::new());
+        self.grouped_model.set_vec(Vec::new());
+        self.pending_remove = None;
+        for it in removed {
+            delete_thumb_file(&self.cfg.data_dir, it.id);
+            let is_video = it.video_quality.is_some();
+            match it.state {
+                State::Running(job) => {
+                    job.cancel.cancel();
+                    self.rt.spawn(async move {
+                        let _ = job.handle.await;
+                        if let Some(p) = it.path.or_else(|| job.stats.info().map(|i| i.path.clone())) {
+                            if is_video { ytdlp::cleanup(&p); } else { engine::discard(&p); }
+                        }
+                    });
+                }
+                State::Done { .. } => {
+                    if delete_files
+                        && let Some(p) = it.path.as_ref().filter(|p| p.exists())
+                        && std::fs::remove_file(p).is_ok()
+                    {
+                        deleted += 1;
+                    }
+                }
+                _ => it.path.iter().for_each(|p| if is_video { ytdlp::cleanup(p); } else { engine::discard(p); }),
+            }
+        }
+        self.refresh_stats();
+        self.save_soon();
+        self.toast(&if n == 0 {
+            "Nothing to clear".to_string()
+        } else if deleted > 0 {
+            format!("Cleared {n} download{} · deleted {deleted} file{}", if n == 1 { "" } else { "s" }, if deleted == 1 { "" } else { "s" })
+        } else {
+            format!("Cleared {n} download{}", if n == 1 { "" } else { "s" })
+        });
     }
 
     fn apply_limits(&mut self) {
@@ -2324,6 +3761,22 @@ impl Ctl {
         if let (Some(i), Some(ui)) = (self.idx(id), self.ui.upgrade()) {
             ui.invoke_write_clipboard(self.items[i].url.as_str().into());
             self.toast("Link copied");
+        }
+    }
+
+    fn paste_into_bar(&self) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        match links_in(&ui.invoke_read_clipboard()).into_iter().next() {
+            Some(link) => ui.set_link_text(link.into()),
+            None => self.toast("No download link found in the clipboard"),
+        }
+    }
+
+    fn paste_into_dialog(&self) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        match links_in(&ui.invoke_read_clipboard()).into_iter().next() {
+            Some(link) => ui.set_dialog_url(link.into()),
+            None => self.toast("No download link found in the clipboard"),
         }
     }
 
@@ -2417,6 +3870,13 @@ impl Ctl {
                     self.open_video_dialog_target(trimmed, headers.into_iter().collect(), filename, subtitles, true, false);
                     return ipc::Reply::ok();
                 }
+                if ytdlp::is_playlist_url(trimmed) {
+                    self.open_video_dialog_target(trimmed, headers.into_iter().collect(), filename, subtitles, from_extension, false);
+                    if !from_extension {
+                        self.raise_with_startup(startup_id);
+                    }
+                    return ipc::Reply::ok();
+                }
                 // Chrome restores interrupted downloads when it starts after a
                 // crash and offers them to the extension again. If SDM already
                 // finished this URL and the file is still there, keep the
@@ -2442,7 +3902,7 @@ impl Ctl {
                 // download already visible rather than flashing empty first.
                 if should_raise {
                     if let Some(ui) = self.ui.upgrade()
-                        && !matches!(ui.get_page(), 0 | 1)
+                        && ui.get_page() > 7
                     {
                         ui.set_page(0);
                         ui.invoke_page_changed(0);
@@ -3048,12 +4508,26 @@ impl Ctl {
         self.save_settings();
     }
 
+    fn retry_current_video_or_playlist(&mut self, u: &str, cookie_src: &str) {
+        ytdlp::cache_cookie_for_url(u, cookie_src);
+        if let Some((seq, true)) = self.video_inspect.as_ref().map(|s| (s.seq, s.playlist_mode)) {
+            let canon = ytdlp::canonical_playlist_url(u);
+            ytdlp::cache_cookie_for_url(&canon, cookie_src);
+            self.start_playlist_inspect(seq);
+            self.apply_playlist_mode_ui(seq);
+            self.video_inspect_timer.start(TimerMode::Repeated, Duration::from_millis(150), || {
+                with_ctl(|c| c.sync_video_inspect_status());
+            });
+            return;
+        }
+        self.reopen_current_video_dialog(u);
+    }
+
     fn retry_video_with_browser(&mut self, idx: i32) {
         let Some(&(_, key)) = self.cookie_browsers.get(idx.max(0) as usize) else { return };
         let Some(ui) = self.dialog_target() else { return };
         let u = ui.get_video_dialog_url().to_string();
-        ytdlp::cache_cookie_for_url(&u, key);
-        self.reopen_current_video_dialog(&u);
+        self.retry_current_video_or_playlist(&u, key);
     }
 
     fn pick_video_cookies_file(&mut self) {
@@ -3071,8 +4545,7 @@ impl Ctl {
                     c.save_settings();
                     if let Some(ui) = c.dialog_target() {
                         let u = ui.get_video_dialog_url().to_string();
-                        ytdlp::cache_cookie_for_url(&u, &path_str);
-                        c.reopen_current_video_dialog(&u);
+                        c.retry_current_video_or_playlist(&u, &path_str);
                     }
                 });
             });
@@ -3116,7 +4589,10 @@ impl App {
 
         // ---- settings -> UI ---------------------------------------------------
         let s = store::load_settings(&cfg.data_dir);
+        let group_mode = s.effective_group_mode();
         ui.set_download_folder(s.download_folder.as_str().into());
+        ui.set_auto_subfolders(s.auto_subfolders);
+        ui.set_group_mode(group_mode);
         ui.set_default_conns(s.connections.clamp(1, 32));
         ui.set_max_active(s.max_active.clamp(1, 8));
         ui.set_speed_limit(s.speed_limit.clamp(0, SPEED_LIMITS.len() as i32 - 1));
@@ -3157,16 +4633,26 @@ impl App {
         let filtered = Rc::new(slint::FilterModel::new(model.clone(), {
             let page = page.clone();
             move |d: &DownloadItem| match page.get() {
-                1 => matches!(d.status, Status::Downloading | Status::Queued),
-                2 => d.status == Status::Done,
-                3 => matches!(d.status, Status::Paused | Status::Error),
+                1 => d.kind == FileKind::Video,
+                2 => d.kind == FileKind::Audio,
+                3 => d.kind == FileKind::Archive,
+                4 => d.kind == FileKind::Doc,
+                5 => d.kind == FileKind::Image,
+                6 => d.kind == FileKind::App,
+                7 => d.kind == FileKind::Other,
                 _ => true,
             }
         }));
+        let grouped_model = Rc::new(VecModel::default());
         ui.set_downloads(ModelRc::from(filtered.clone()));
+        ui.set_grouped_sections(ModelRc::from(grouped_model.clone()));
         ui.on_page_changed(move |p| {
             page.set(p);
             filtered.reset();
+            with_ctl(move |c| {
+                c.current_page = p;
+                c.rebuild_grouped();
+            });
         });
 
         let update_enabled = cfg.ipc;
@@ -3199,6 +4685,10 @@ impl App {
             next_id: items.iter().map(|i| i.id).max().unwrap_or(0) + 1,
             items,
             model,
+            grouped_model,
+            group_mode,
+            collapsed_groups: HashSet::new(),
+            current_page: 0,
             cfg,
             persist,
             tick: Timer::default(),
@@ -3233,6 +4723,8 @@ impl App {
         }));
         CTL.with(|c| *c.borrow_mut() = Rc::downgrade(&ctl));
         ctl.borrow().refresh_stats();
+        ctl.borrow().rebuild_grouped();
+        ctl.borrow().spawn_missing_media();
         ctl.borrow().sync_tools_summary();
         if ctl.borrow().pending_whats_new.is_some() {
             Timer::single_shot(Duration::ZERO, || with_ctl(|c| c.maybe_show_whats_new()));
@@ -3259,6 +4751,10 @@ impl App {
             on_add_quick => |c, url| c.add_quick(&url);
             on_link_edited => |c, text| c.on_link_edited(&text);
             on_inspect_video => |c, url| c.open_video_dialog(&url);
+            on_set_playlist_mode => |c, v| c.set_playlist_mode(v);
+            on_toggle_playlist_entry => |c, idx| c.toggle_playlist_entry(idx);
+            on_set_all_playlist_entries => |c, v| c.set_all_playlist_entries(v);
+            on_toggle_playlist_thumbnails => |c, v| c.toggle_playlist_thumbnails(v);
             on_retry_video_with_browser => |c, idx| c.retry_video_with_browser(idx);
             on_pick_video_cookies_file => |c| c.pick_video_cookies_file();
             on_toggle_video_audio => |c, idx| c.toggle_video_audio(idx);
@@ -3267,6 +4763,8 @@ impl App {
             on_set_all_video_subtitles => |c, v| c.set_all_video_subtitles(v);
             on_submit_video_dialog => |c| c.submit_video_dialog();
             on_cancel_video_dialog => |c| c.cancel_video_dialog();
+            on_paste_into_bar => |c| c.paste_into_bar();
+            on_paste_into_dialog => |c| c.paste_into_dialog();
             on_paste_requested => |c| c.paste();
             on_toggle => |c, id| c.toggle(id);
             on_request_remove => |c, id| c.request_remove(id);
@@ -3282,6 +4780,11 @@ impl App {
             on_pause_all => |c| c.pause_all();
             on_resume_all => |c| c.resume_all();
             on_clear_done => |c| c.clear_done();
+            on_request_clear_all => |c| c.request_clear_all();
+            on_confirm_clear_all => |c, inc, del| c.confirm_clear_all(inc, del);
+            on_set_sort => |c, mode| c.set_sort(mode);
+            on_set_group_mode => |c, v| c.set_group_mode(v);
+            on_toggle_group_section => |c, key| c.toggle_group_section(key.into());
             on_open_download_folder => |c| c.open_download_folder();
             on_quit_requested => |c| c.quit();
             on_check_tool_update => |c, idx| c.check_tool_update(idx.max(0) as usize, false);
@@ -3311,8 +4814,45 @@ impl App {
                 }
             }
         };
+        let sync_squared = {
+            let w = ui.as_weak();
+            move || {
+                if let Some(ui) = w.upgrade() {
+                    // Maximised / fullscreen windows have square corners and no edge grips.
+                    let squared = ui.window().with_winit_window(|win| win.is_maximized() || win.fullscreen().is_some()).unwrap_or(false);
+                    if ui.get_squared() != squared {
+                        ui.set_squared(squared);
+                    }
+                }
+            }
+        };
+        let sync_squared_later = {
+            let sync = sync_squared.clone();
+            let t_fast = Rc::new(Timer::default());
+            let t_slow = Rc::new(Timer::default());
+            move || {
+                sync();
+                // On XWayland/Mutter, `_NET_WM_STATE` updates asynchronously after
+                // ConfigureNotify, so re-check briefly so unmaximizing always
+                // restores rounded corners and resize grips (reusing two timers so
+                // continuous interactive resize allocates zero per-frame timers).
+                let s1 = sync.clone();
+                t_fast.start(TimerMode::SingleShot, Duration::from_millis(80), move || s1());
+                let s2 = sync.clone();
+                t_slow.start(TimerMode::SingleShot, Duration::from_millis(240), move || s2());
+            }
+        };
         ui.on_begin_drag(with_win(|win| drop(win.drag_window())));
-        ui.on_toggle_maximize(with_win(|win| win.set_maximized(!win.is_maximized())));
+        ui.on_toggle_maximize({
+            let w = ui.as_weak();
+            let later = sync_squared_later.clone();
+            move || {
+                if let Some(ui) = w.upgrade() {
+                    ui.window().with_winit_window(|win| win.set_maximized(!win.is_maximized()));
+                }
+                later();
+            }
+        });
         ui.on_begin_resize({
             let w = ui.as_weak();
             move |dir| {
@@ -3330,16 +4870,7 @@ impl App {
                 }
             }
         });
-        ui.on_frame_changed({
-            let w = ui.as_weak();
-            move || {
-                if let Some(ui) = w.upgrade() {
-                    // Maximised / fullscreen windows have square corners and no edge grips.
-                    let squared = ui.window().with_winit_window(|win| win.is_maximized() || win.fullscreen().is_some()).unwrap_or(false);
-                    ui.set_squared(squared);
-                }
-            }
-        });
+        ui.on_frame_changed(sync_squared_later);
 
         // Keep "Finished 4 minutes ago" fresh.
         let slow = Timer::default();
@@ -3444,6 +4975,9 @@ mod tests {
             video_prefs: None,
             video_pre_extract: None,
             video_thumb: None,
+            thumb_image: None,
+            duration: String::new(),
+            quality: String::new(),
             video_fallback_tried: false,
             headers: Vec::new(),
             state: State::Queued,
@@ -3460,11 +4994,84 @@ mod tests {
     }
 
     #[test]
+    fn local_previews_extract_image_epub_and_apk() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cache = tmp.path().join("thumb.png");
+
+        // Build a tiny 16x16 valid PNG in memory
+        let mut png_bytes = Vec::new();
+        let img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(16, 16, image::Rgba([53, 132, 228, 255])));
+        img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png).unwrap();
+
+        // Image preview
+        let img_path = tmp.path().join("photo.png");
+        std::fs::write(&img_path, &png_bytes).unwrap();
+        let (w, h, _) = extract_local_preview(&img_path, FileKind::Image, &cache).unwrap();
+        assert_eq!((w, h), (84, 84));
+        assert!(cache.is_file());
+
+        // EPUB cover preview
+        let epub_path = tmp.path().join("book.epub");
+        {
+            use std::io::Write;
+            let f = std::fs::File::create(&epub_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("OEBPS/images/cover.png", zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(&png_bytes).unwrap();
+            zw.finish().unwrap();
+        }
+        let cache_epub = tmp.path().join("epub.png");
+        let (w, h, _) = extract_local_preview(&epub_path, FileKind::Doc, &cache_epub).unwrap();
+        assert_eq!((w, h), (68, 88));
+
+        // APK launcher icon preview
+        let apk_path = tmp.path().join("app.apk");
+        {
+            use std::io::Write;
+            let f = std::fs::File::create(&apk_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("res/mipmap-xxxhdpi-v4/ic_launcher.png", zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(&png_bytes).unwrap();
+            zw.finish().unwrap();
+        }
+        let cache_apk = tmp.path().join("apk.png");
+        let (w, h, _) = extract_local_preview(&apk_path, FileKind::App, &cache_apk).unwrap();
+        assert_eq!((w, h), (84, 84));
+
+        assert!(supports_local_preview(FileKind::Image, "search.jpg"));
+        assert!(supports_local_preview(FileKind::Doc, "lab0-setup.pdf"));
+        assert!(supports_local_preview(FileKind::Doc, "novel.epub"));
+        assert!(supports_local_preview(FileKind::App, "sdm.apk"));
+        assert!(!supports_local_preview(FileKind::Archive, "pack.rar"));
+        assert!(!supports_local_preview(FileKind::Doc, "notes.txt"));
+        assert!(!supports_local_preview(FileKind::App, "setup.exe"));
+    }
+
+    #[test]
+    fn github_raw_url_and_non_video_fallback_guard() {
+        assert_eq!(
+            github_raw_url("https://github.com/owner/repo/blob/main/lab0-setup/079BCT070%20-%20Rohit/lab0-setup.pdf"),
+            Some("https://github.com/owner/repo/blob/main/lab0-setup/079BCT070%20-%20Rohit/lab0-setup.pdf?raw=1".into())
+        );
+        assert_eq!(github_raw_url("https://github.com/owner/repo/blob/main/lab0-setup.pdf?raw=1"), None);
+        assert_eq!(github_raw_url("https://github.com/owner/repo/tree/main/lab0-setup"), None);
+        assert_eq!(github_raw_url("https://example.com/blob/main/file.pdf"), None);
+
+        assert!(is_non_video_file_name("lab0-setup.pdf"));
+        assert!(is_non_video_file_name("report.tex"));
+        assert!(is_non_video_file_name("archive.rar"));
+        assert!(is_non_video_file_name("photo.png"));
+        assert!(is_non_video_file_name("app.apk"));
+        assert!(!is_non_video_file_name("watch"));
+        assert!(!is_non_video_file_name("reel_page"));
+    }
+
+    #[test]
     fn suppresses_complete_notification_only_when_focused_on_downloads_tabs() {
-        for page in [0, 1, 2] {
+        for page in 0..=7 {
             assert!(should_suppress_complete_notification(false, true, true, false, page));
         }
-        for page in [3, 4, 5] {
+        for page in [8, 9] {
             assert!(!should_suppress_complete_notification(false, true, true, false, page));
         }
         assert!(!should_suppress_complete_notification(true, true, true, false, 0));
@@ -3554,6 +5161,8 @@ mod tests {
             video_quality: None,
             video_format: None,
             video_prefs: None,
+            duration: None,
+            quality: None,
         };
         let it = Item::from_saved(saved.clone());
         assert_eq!((it.done, it.total), (800, 1000));
@@ -3663,6 +5272,7 @@ mod tests {
             chapters: vec![(0.0, 10.0, "Intro".into())],
             embed_metadata: Some(("Title".into(), Some("Artist".into()))),
             cookies: Some("chrome".into()),
+            filename_stem: Some("1. Intro".into()),
         };
         it.video_quality = Some(0);
         it.video_format = Some("137+140".into());
@@ -3924,5 +5534,20 @@ mod tests {
         drop(bad_q);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_labels_use_1440p_and_2160p_instead_of_2k_4k() {
+        assert_eq!(quality_label_from_dims(3840, 2160).as_deref(), Some("2160p"));
+        assert_eq!(quality_label_from_dims(2160, 3840).as_deref(), Some("2160p"));
+        assert_eq!(quality_label_from_dims(2560, 1440).as_deref(), Some("1440p"));
+        assert_eq!(quality_label_from_dims(1920, 1080).as_deref(), Some("1080p"));
+        assert_eq!(quality_label_from_dims(720, 1280).as_deref(), Some("720p"));
+        assert_eq!(quality_label_from_dims(854, 480).as_deref(), Some("480p"));
+        assert_eq!(quality_label_from_dims(0, 1080), None);
+        assert_eq!(normalize_quality_hint("4K HDR"), "2160p");
+        assert_eq!(normalize_quality_hint("2K"), "1440p");
+        assert_eq!(normalize_quality_hint("1080p"), "1080p");
+        assert_eq!(normalize_quality_hint("Best Audio"), "");
     }
 }

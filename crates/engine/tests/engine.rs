@@ -1253,3 +1253,95 @@ async fn refreshed_presigned_url_resumes_partial_download_without_restarting() {
     assert!(stats.received() < total / 2, "must only download remaining bytes (received {})", stats.received());
     assert!(no_partials(&dir));
 }
+
+#[tokio::test]
+async fn unquoted_etag_omits_if_range_and_completes() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let total: u64 = 4_000_000;
+    let body = Arc::new(expected(total));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+
+    tokio::spawn({
+        let body = body.clone();
+        async move {
+            loop {
+                let Ok((mut s, _)) = l.accept().await else { break };
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let k = s.read(&mut buf).await.unwrap_or(0);
+                    let req_txt = String::from_utf8_lossy(&buf[..k]);
+                    // Strict RFC 9110 server: an unquoted ETag in If-Range never matches -> 200 OK.
+                    if req_txt.to_ascii_lowercase().contains("if-range:") {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nETag: 22d15b61-1210-4df3-84ef-102cd3ec7e73-0\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = s.write_all(head.as_bytes()).await;
+                        return;
+                    }
+                    let (start, end) = parse_range_header(&req_txt, total);
+                    let len = end - start + 1;
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nETag: 22d15b61-1210-4df3-84ef-102cd3ec7e73-0\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+                    );
+                    if s.write_all(head.as_bytes()).await.is_ok() {
+                        let _ = s.write_all(&body[start as usize..=end as usize]).await;
+                    }
+                });
+            }
+        }
+    });
+
+    let dir = tmp("unquoted-etag");
+    let r = Request { connections: 4, ..Request::new(format!("http://{addr}/drive.zip"), Target::Dir(dir.to_path_buf())) };
+    let out = fetch_req(&r).await.expect("unquoted ETag must not trigger malformed If-Range failure");
+    assert_eq!(std::fs::read(&out).unwrap(), *body);
+    assert!(no_partials(&dir));
+}
+
+#[tokio::test]
+async fn unquoted_etag_change_on_206_fails_with_file_changed() {
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let total: u64 = 4_000_000;
+    let body = Arc::new(expected(total));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+
+    tokio::spawn({
+        let body = body.clone();
+        let hits = hits.clone();
+        async move {
+            loop {
+                let Ok((mut s, _)) = l.accept().await else { break };
+                let body = body.clone();
+                let hits = hits.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let k = s.read(&mut buf).await.unwrap_or(0);
+                    let req_txt = String::from_utf8_lossy(&buf[..k]);
+                    let (start, end) = parse_range_header(&req_txt, total);
+                    let len = end - start + 1;
+                    let n = hits.fetch_add(1, SeqCst);
+                    let etag = if n == 0 { "rev-1" } else { "rev-2" };
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nETag: {etag}\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+                    );
+                    if s.write_all(head.as_bytes()).await.is_ok() {
+                        let _ = s.write_all(&body[start as usize..=end as usize]).await;
+                    }
+                });
+            }
+        }
+    });
+
+    let dir = tmp("unquoted-etag-change");
+    let r = Request { connections: 2, ..Request::new(format!("http://{addr}/drive.zip"), Target::Dir(dir.to_path_buf())) };
+    let err = fetch_req(&r).await.unwrap_err();
+    assert!(matches!(err, Error::FileChanged), "changed unquoted ETag on 206 must fail with FileChanged, got {err}");
+    assert!(!no_partials(&dir));
+}

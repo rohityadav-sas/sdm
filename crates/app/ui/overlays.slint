@@ -1,6 +1,6 @@
 import { Theme } from "theme.slint";
-import { IconButton, Button, Entry, Segmented, Card, Toggle, ProgressBar, CheckBox } from "components.slint";
-import { VideoQualityOption, VideoAudioItem, VideoSubtitleItem, ToolItem, ToolState } from "types.slint";
+import { IconButton, Button, Entry, Segmented, Card, ClippedCard, Thumbnail, Toggle, ProgressBar, CheckBox, Glyph, VectorIcon, PixelGrid } from "components.slint";
+import { VideoQualityOption, VideoAudioItem, VideoSubtitleItem, PlaylistVideoItem, ToolItem, ToolState } from "types.slint";
 
 /// "New download" dialog.
 export component AddDialog inherits Rectangle {
@@ -8,6 +8,7 @@ export component AddDialog inherits Rectangle {
     in-out property <string> url;
     in-out property <int> quality: 0;
     in-out property <bool> is-video: false;
+    callback paste-clicked();
     callback submit(string, int);
     callback url-edited(string);
     callback inspect-video(string);
@@ -33,8 +34,8 @@ export component AddDialog inherits Rectangle {
 
     card := Rectangle {
         width: min(520px, root.width - 48px);
-        x: (root.width - self.width) / 2;
-        y: (root.height - self.height) / 2 + (1 - root.p) * 16px;
+        x: PixelGrid.center(root.width - self.width);
+        y: PixelGrid.center(root.height - self.height) + (1 - root.p) * 16px;
         height: dl.preferred-height;
         opacity: root.p;
         transform-scale: 0.97 + 0.03 * root.p;
@@ -63,14 +64,30 @@ export component AddDialog inherits Rectangle {
                     height: 34px;
                     Rectangle { width: 34px; }
                     Text { text: "New Download"; color: Theme.fg; font-size: 16px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; horizontal-stretch: 1; }
-                    IconButton { icon: @image-url("icons/x.svg"); clicked => { root.close(); } }
+                    IconButton { icon: Glyph.x; clicked => { root.close(); } }
                 }
 
-                url-entry := Entry {
-                    text <=> root.url;
-                    placeholder: "Link";
-                    icon: @image-url("icons/link.svg");
-                    accepted(t) => { root.submit(root.url, root.quality); }
+                Rectangle {
+                    height: 40px;
+                    url-entry := Entry {
+                        width: 100%;
+                        text <=> root.url;
+                        placeholder: "Link";
+                        icon: Glyph.link;
+                        accepted(t) => { root.submit(root.url, root.quality); }
+                    }
+                    if root.url == "" : IconButton {
+                        x: parent.width - self.width - 5px;
+                        y: PixelGrid.center(parent.height - self.height);
+                        size: 30px;
+                        icon-size: 16px;
+                        icon: Glyph.paste;
+                        tip: "Paste Link";
+                        clicked => {
+                            root.paste-clicked();
+                            url-entry.focus-input();
+                        }
+                    }
                 }
 
                 if root.is-video : Card {
@@ -146,6 +163,36 @@ export component Toast inherits Rectangle {
     }
 }
 
+component OptionPill inherits Rectangle {
+    in property <string> text;
+    in property <bool> checked: false;
+    callback toggled();
+
+    height: 26px;
+    width: pill-lbl.preferred-width + 20px;
+    border-radius: 13px;
+    border-width: 1px;
+    border-color: root.checked ? Theme.accent.with-alpha(0.45) : Theme.border;
+    background: root.checked
+        ? (pill-ta.has-hover ? Theme.accent.with-alpha(0.22) : Theme.accent.with-alpha(0.14))
+        : (pill-ta.has-hover ? Theme.control-hover : Theme.control);
+    animate background { duration: 120ms; }
+    animate border-color { duration: 120ms; }
+
+    pill-lbl := Text {
+        text: root.text;
+        color: root.checked ? Theme.accent-text : Theme.dim;
+        font-size: 12px;
+        font-weight: root.checked ? 600 : 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    pill-ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.toggled(); }
+    }
+}
+
 /// Body of the rich yt-dlp inspector dialog, shared between the in-app overlay and standalone dialog window.
 export component VideoDialogPanel inherits Rectangle {
     in-out property <string> url;
@@ -169,9 +216,24 @@ export component VideoDialogPanel inherits Rectangle {
     in property <bool> show-subtitles: false;
     in property <int> subtitle-selected-count: 0;
     in-out property <int> tab: 0;
+    in property <bool> has-playlist-context: false;
+    in property <bool> is-pure-playlist: false;
+    in-out property <bool> playlist-mode: false;
+    in property <string> playlist-title;
+    in property <string> playlist-folder-preview;
+    in-out property <bool> playlist-use-subfolder: true;
+    in-out property <bool> playlist-numbered: true;
+    in-out property <bool> playlist-show-thumbnails: false;
+    in-out property <int> playlist-quality: 0;
+    in property <[PlaylistVideoItem]> playlist-entries;
+    in property <int> playlist-selected-count: 0;
 
     callback close();
     callback refetch(string);
+    callback set-playlist-mode(bool);
+    callback toggle-playlist-entry(int);
+    callback set-all-playlist-entries(bool);
+    callback toggle-playlist-thumbnails(bool);
     callback retry-with-browser(int);
     callback pick-cookies-file();
     callback toggle-audio(int);
@@ -213,8 +275,8 @@ export component VideoDialogPanel inherits Rectangle {
                         ext-lbl := Text { text: root.extractor; color: Theme.accent; font-size: 12px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
                     }
                     if root.extractor == "" : Rectangle { width: 34px; }
-                    Text { text: "Video Download Options"; color: Theme.fg; font-size: 16px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; horizontal-stretch: 1; }
-                    IconButton { icon: @image-url("icons/x.svg"); clicked => { root.close(); } }
+                    Text { text: root.playlist-mode ? "Playlist Download Options" : "Video Download Options"; color: Theme.fg; font-size: 16px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; horizontal-stretch: 1; }
+                    IconButton { icon: Glyph.x; clicked => { root.close(); } }
                 }
             }
 
@@ -223,11 +285,17 @@ export component VideoDialogPanel inherits Rectangle {
                     Entry {
                         horizontal-stretch: 1;
                         text <=> root.url;
-                        placeholder: "Video link";
-                        icon: @image-url("icons/link.svg");
+                        placeholder: "Video or playlist link";
+                        icon: Glyph.link;
                         accepted(t) => { root.refetch(t); }
                     }
                     Button { height: 40px; text: "Fetch"; clicked => { root.refetch(root.url); } }
+                }
+
+                if root.has-playlist-context && !root.is-pure-playlist : Segmented {
+                    options: ["This video", "Full playlist"];
+                    current: root.playlist-mode ? 1 : 0;
+                    changed(i) => { root.set-playlist-mode(i == 1); }
                 }
 
                 if root.loading : Card {
@@ -238,11 +306,11 @@ export component VideoDialogPanel inherits Rectangle {
                         padding: 24px;
                         if root.thumbnail.width > 0 : HorizontalLayout {
                             alignment: center;
-                            Rectangle {
+                            Thumbnail {
                                 width: 192px;
                                 height: 108px;
-                                border-radius: 8px;
-                                clip: true;
+                                radius: 8px;
+                                fill: transparent;
                                 Image { width: parent.width; height: parent.height; source: root.thumbnail; image-fit: cover; }
                             }
                         }
@@ -264,7 +332,7 @@ export component VideoDialogPanel inherits Rectangle {
                         spacing: 12px;
                         padding: 24px;
                         Text {
-                            text: root.auth-required ? "Sign-in verification required" : "Couldn't inspect video";
+                            text: root.auth-required ? "Sign-in verification required" : (root.playlist-mode ? "Couldn't inspect playlist" : "Couldn't inspect video");
                             color: root.auth-required ? Theme.fg : Theme.error;
                             font-size: 15px;
                             font-weight: 700;
@@ -316,7 +384,204 @@ export component VideoDialogPanel inherits Rectangle {
                     }
                 }
 
-                if !root.loading && root.error == "" : VerticalLayout {
+                if !root.loading && root.error == "" && root.playlist-mode : VerticalLayout {
+                    vertical-stretch: 1;
+                    spacing: 10px;
+
+                    Card {
+                        VerticalLayout {
+                            padding: 10px;
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            spacing: 8px;
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: root.playlist-title;
+                                    color: Theme.fg;
+                                    font-size: 14px;
+                                    font-weight: 700;
+                                    horizontal-stretch: 1;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: root.playlist-entries.length + (root.playlist-entries.length == 1 ? " video" : " videos");
+                                    color: Theme.dim;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            Segmented {
+                                height: 32px;
+                                options: ["Best", "1080p", "720p", "480p", "360p", "Audio"];
+                                current <=> root.playlist-quality;
+                            }
+                        }
+                    }
+
+                    ClippedCard {
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            HorizontalLayout {
+                                height: 40px;
+                                padding-left: 14px;
+                                padding-right: 12px;
+                                spacing: 8px;
+                                Rectangle {
+                                    width: master-row.preferred-width + 4px;
+                                    height: 28px;
+                                    y: 6px;
+                                    border-radius: 6px;
+                                    background: master-ta.has-hover ? Theme.hover : transparent;
+                                    master-row := HorizontalLayout {
+                                        padding-left: 2px;
+                                        padding-right: 4px;
+                                        spacing: 8px;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            CheckBox { checked: root.playlist-entries.length > 0 && root.playlist-selected-count == root.playlist-entries.length; }
+                                        }
+                                        Text {
+                                            text: root.playlist-selected-count + " / " + root.playlist-entries.length;
+                                            color: root.playlist-selected-count > 0 ? Theme.fg : Theme.dim;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    master-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => {
+                                            root.set-all-playlist-entries(!(root.playlist-entries.length > 0 && root.playlist-selected-count == root.playlist-entries.length));
+                                        }
+                                    }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                                VerticalLayout {
+                                    alignment: center;
+                                    OptionPill {
+                                        text: "Folder";
+                                        checked: root.playlist-use-subfolder;
+                                        toggled => { root.playlist-use-subfolder = !root.playlist-use-subfolder; }
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    OptionPill {
+                                        text: "Numbered";
+                                        checked: root.playlist-numbered;
+                                        toggled => { root.playlist-numbered = !root.playlist-numbered; }
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    OptionPill {
+                                        text: "Thumbnails";
+                                        checked: root.playlist-show-thumbnails;
+                                        toggled => { root.toggle-playlist-thumbnails(!root.playlist-show-thumbnails); }
+                                    }
+                                }
+                            }
+                            Rectangle { height: 1px; background: Theme.separator; }
+                            Flickable {
+                                vertical-stretch: 1;
+                                content-height: plist.preferred-height;
+                                plist := VerticalLayout {
+                                    for item[i] in root.playlist-entries : Rectangle {
+                                        height: root.playlist-show-thumbnails ? 64px : 36px;
+                                        background: item.selected ? Theme.selected : pta.has-hover ? Theme.hover : transparent;
+                                        if i > 0 : Rectangle { y: 0; height: 1px; background: Theme.separator; }
+                                        HorizontalLayout {
+                                            padding-left: 14px;
+                                            padding-right: 14px;
+                                            spacing: 10px;
+                                            VerticalLayout {
+                                                alignment: center;
+                                                CheckBox { checked: item.selected; }
+                                            }
+                                            if root.playlist-show-thumbnails : VerticalLayout {
+                                                alignment: center;
+                                                Thumbnail {
+                                                    width: 88px;
+                                                    height: 50px;
+                                                    radius: 6px;
+                                                    if item.thumbnail.width > 0 : Image {
+                                                        width: parent.width;
+                                                        height: parent.height;
+                                                        source: item.thumbnail;
+                                                        image-fit: cover;
+                                                    }
+                                                    if item.thumbnail.width == 0 : VectorIcon {
+                                                        size: 18px;
+                                                        glyph: Glyph.video;
+                                                        tint: Theme.dim;
+                                                    }
+                                                    if item.duration != "" : Rectangle {
+                                                        x: parent.width - p-dur.preferred-width - 10px;
+                                                        y: parent.height - 19px;
+                                                        width: p-dur.preferred-width + 6px;
+                                                        height: 15px;
+                                                        border-radius: 3px;
+                                                        background: #000000cc;
+                                                        p-dur := Text {
+                                                            text: item.duration;
+                                                            color: #ffffff;
+                                                            font-size: 10px;
+                                                            font-weight: 700;
+                                                            horizontal-alignment: center;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if !root.playlist-show-thumbnails && root.playlist-numbered : Text {
+                                                text: item.index + ".";
+                                                color: Theme.dim;
+                                                font-size: 12px;
+                                                font-weight: 600;
+                                                min-width: 24px;
+                                                vertical-alignment: center;
+                                                horizontal-alignment: right;
+                                            }
+                                            if !root.playlist-show-thumbnails : Text {
+                                                text: item.title;
+                                                color: item.selected ? Theme.fg : Theme.dim;
+                                                font-size: 13px;
+                                                font-weight: item.selected ? 500 : 400;
+                                                vertical-alignment: center;
+                                                horizontal-stretch: 1;
+                                                overflow: elide;
+                                            }
+                                            if root.playlist-show-thumbnails : VerticalLayout {
+                                                alignment: center;
+                                                horizontal-stretch: 1;
+                                                Text {
+                                                    text: root.playlist-numbered ? (item.index + ". " + item.title) : item.title;
+                                                    color: item.selected ? Theme.fg : Theme.dim;
+                                                    font-size: 13px;
+                                                    font-weight: item.selected ? 600 : 400;
+                                                    wrap: word-wrap;
+                                                    max-height: 38px;
+                                                    overflow: elide;
+                                                }
+                                            }
+                                            if !root.playlist-show-thumbnails && item.duration != "" : Text {
+                                                text: item.duration;
+                                                color: Theme.dim;
+                                                font-size: 12px;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        pta := TouchArea { mouse-cursor: pointer; clicked => { root.toggle-playlist-entry(i); } }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !root.loading && root.error == "" && !root.playlist-mode : VerticalLayout {
                     vertical-stretch: 1;
                     spacing: 10px;
 
@@ -324,23 +589,20 @@ export component VideoDialogPanel inherits Rectangle {
                         HorizontalLayout {
                             padding: 12px;
                             spacing: 14px;
-                            Rectangle {
+                            Thumbnail {
                                 width: 192px;
                                 height: 108px;
-                                border-radius: 8px;
-                                clip: true;
-                                background: Theme.control;
+                                radius: 8px;
                                 if root.thumbnail.width > 0 : Image {
                                     width: parent.width;
                                     height: parent.height;
                                     source: root.thumbnail;
                                     image-fit: cover;
                                 }
-                                if root.thumbnail.width == 0 : Image {
-                                    width: 32px;
-                                    height: 32px;
-                                    source: @image-url("icons/video.svg");
-                                    colorize: Theme.dim;
+                                if root.thumbnail.width == 0 : VectorIcon {
+                                    size: 32px;
+                                    glyph: Glyph.video;
+                                    tint: Theme.dim;
                                 }
                                 if root.duration != "" : Rectangle {
                                     x: parent.width - dur-lbl.preferred-width - 14px;
@@ -381,9 +643,8 @@ export component VideoDialogPanel inherits Rectangle {
                         current <=> root.tab;
                     }
 
-                    Card {
+                    ClippedCard {
                         vertical-stretch: 1;
-                        clip: true;
 
                         if (!root.show-audio && !root.show-subtitles) || root.tab == 0 : VerticalLayout {
                             Flickable {
@@ -538,7 +799,12 @@ export component VideoDialogPanel inherits Rectangle {
                 spacing: 10px;
                 alignment: end;
                 Button { text: "Cancel"; clicked => { root.close(); } }
-                if !root.loading && root.error == "" : Button { text: "Download"; suggested: true; clicked => { root.submit(); } }
+                if !root.loading && root.error == "" && !root.playlist-mode : Button { text: "Download"; suggested: true; clicked => { root.submit(); } }
+                if !root.loading && root.error == "" && root.playlist-mode && root.playlist-selected-count > 0 : Button {
+                    text: root.playlist-selected-count == 1 ? "Download 1 video" : "Download " + root.playlist-selected-count + " videos";
+                    suggested: true;
+                    clicked => { root.submit(); }
+                }
             }
         }
     }
@@ -568,9 +834,24 @@ export component VideoDialog inherits Rectangle {
     in property <bool> show-subtitles: false;
     in property <int> subtitle-selected-count: 0;
     in-out property <int> tab: 0;
+    in property <bool> has-playlist-context: false;
+    in property <bool> is-pure-playlist: false;
+    in-out property <bool> playlist-mode: false;
+    in property <string> playlist-title;
+    in property <string> playlist-folder-preview;
+    in-out property <bool> playlist-use-subfolder: true;
+    in-out property <bool> playlist-numbered: true;
+    in-out property <bool> playlist-show-thumbnails: false;
+    in-out property <int> playlist-quality: 0;
+    in property <[PlaylistVideoItem]> playlist-entries;
+    in property <int> playlist-selected-count: 0;
 
     callback close();
     callback refetch(string);
+    callback set-playlist-mode(bool);
+    callback toggle-playlist-entry(int);
+    callback set-all-playlist-entries(bool);
+    callback toggle-playlist-thumbnails(bool);
     callback retry-with-browser(int);
     callback pick-cookies-file();
     callback toggle-audio(int);
@@ -592,8 +873,8 @@ export component VideoDialog inherits Rectangle {
     Rectangle {
         width: min(760px, root.width - 48px);
         height: min(630px, root.height - 48px);
-        x: (root.width - self.width) / 2;
-        y: (root.height - self.height) / 2 + (1 - root.p) * 16px;
+        x: PixelGrid.center(root.width - self.width);
+        y: PixelGrid.center(root.height - self.height) + (1 - root.p) * 16px;
         opacity: root.p;
         transform-scale: 0.97 + 0.03 * root.p;
         background: Theme.window;
@@ -630,8 +911,23 @@ export component VideoDialog inherits Rectangle {
             show-subtitles: root.show-subtitles;
             subtitle-selected-count: root.subtitle-selected-count;
             tab <=> root.tab;
+            has-playlist-context: root.has-playlist-context;
+            is-pure-playlist: root.is-pure-playlist;
+            playlist-mode <=> root.playlist-mode;
+            playlist-title: root.playlist-title;
+            playlist-folder-preview: root.playlist-folder-preview;
+            playlist-use-subfolder <=> root.playlist-use-subfolder;
+            playlist-numbered <=> root.playlist-numbered;
+            playlist-show-thumbnails <=> root.playlist-show-thumbnails;
+            playlist-quality <=> root.playlist-quality;
+            playlist-entries: root.playlist-entries;
+            playlist-selected-count: root.playlist-selected-count;
             close => { root.close(); }
             refetch(u) => { root.refetch(u); }
+            set-playlist-mode(v) => { root.set-playlist-mode(v); }
+            toggle-playlist-entry(i) => { root.toggle-playlist-entry(i); }
+            set-all-playlist-entries(v) => { root.set-all-playlist-entries(v); }
+            toggle-playlist-thumbnails(v) => { root.toggle-playlist-thumbnails(v); }
             retry-with-browser(i) => { root.retry-with-browser(i); }
             pick-cookies-file => { root.pick-cookies-file(); }
             toggle-audio(i) => { root.toggle-audio(i); }
@@ -665,8 +961,8 @@ export component ToolsSetupDialog inherits Rectangle {
 
     Rectangle {
         width: min(500px, root.width - 48px);
-        x: (root.width - self.width) / 2;
-        y: (root.height - self.height) / 2 + (1 - root.p) * 14px;
+        x: PixelGrid.center(root.width - self.width);
+        y: PixelGrid.center(root.height - self.height) + (1 - root.p) * 14px;
         height: box.preferred-height;
         opacity: root.p;
         background: Theme.window;
@@ -713,7 +1009,7 @@ export component ToolsSetupDialog inherits Rectangle {
                                         spacing: 5px;
                                         VerticalLayout {
                                             alignment: center;
-                                            Image { source: @image-url("icons/check.svg"); colorize: Theme.success; width: 15px; height: 15px; }
+                                            VectorIcon { glyph: Glyph.check; tint: Theme.success; size: 15px; }
                                         }
                                         Text { text: "Ready"; color: Theme.success; font-size: 12px; font-weight: 700; vertical-alignment: center; }
                                     }
@@ -774,8 +1070,8 @@ export component UninstallDialog inherits Rectangle {
 
     Rectangle {
         width: min(440px, root.width - 48px);
-        x: (root.width - self.width) / 2;
-        y: (root.height - self.height) / 2 + (1 - root.p) * 14px;
+        x: PixelGrid.center(root.width - self.width);
+        y: PixelGrid.center(root.height - self.height) + (1 - root.p) * 14px;
         height: box.preferred-height;
         opacity: root.p;
         background: Theme.window;
@@ -830,8 +1126,8 @@ export component DeleteDialog inherits Rectangle {
 
     Rectangle {
         width: min(440px, root.width - 48px);
-        x: (root.width - self.width) / 2;
-        y: (root.height - self.height) / 2 + (1 - root.p) * 14px;
+        x: PixelGrid.center(root.width - self.width);
+        y: PixelGrid.center(root.height - self.height) + (1 - root.p) * 14px;
         height: box.preferred-height;
         opacity: root.p;
         background: Theme.window;
@@ -877,11 +1173,11 @@ export component DeleteDialog inherits Rectangle {
                                 border-width: 2px;
                                 border-color: root.delete-file ? Theme.error : Theme.dim;
                                 background: root.delete-file ? Theme.error : transparent;
-                                if root.delete-file : Image {
-                                    source: @image-url("icons/check.svg");
-                                    width: 12px;
-                                    height: 12px;
-                                    colorize: #ffffff;
+                                if root.delete-file : VectorIcon {
+                                    glyph: Glyph.check;
+                                    size: 12px;
+                                    tint: #ffffff;
+                                    stroke-ratio: 2.5 / 24.0;
                                 }
                             }
                         }
@@ -896,6 +1192,158 @@ export component DeleteDialog inherits Rectangle {
                         text: root.has-file && root.delete-file ? "Delete" : "Remove";
                         destructive: true;
                         clicked => { root.confirm(root.has-file && root.delete-file); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component ClearAllDialog inherits Rectangle {
+    in-out property <bool> open: false;
+    in property <int> total-count: 0;
+    in property <int> incomplete-count: 0;
+    in property <int> done-count: 0;
+    in-out property <bool> clear-incomplete: true;
+    in-out property <bool> delete-files: false;
+    callback confirm(bool, bool);
+    callback close();
+
+    property <float> p: root.open ? 1.0 : 0.0;
+    animate p { duration: 180ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+    visible: root.p > 0.001;
+
+    Rectangle {
+        background: #000000;
+        opacity: 0.45 * root.p;
+        TouchArea { enabled: root.open; clicked => { root.close(); } }
+    }
+
+    Rectangle {
+        width: min(440px, root.width - 48px);
+        x: PixelGrid.center(root.width - self.width);
+        y: PixelGrid.center(root.height - self.height) + (1 - root.p) * 14px;
+        height: box.preferred-height;
+        opacity: root.p;
+        background: Theme.window;
+        border-radius: 16px;
+        border-width: 1px;
+        border-color: Theme.border;
+        drop-shadow-blur: 20px;
+        drop-shadow-color: #00000070;
+        drop-shadow-offset-y: 12px;
+
+        TouchArea { }
+        FocusScope {
+            key-pressed(event) => {
+                if (event.text == Key.Escape && root.open) {
+                    root.close();
+                    return accept;
+                }
+                return reject;
+            }
+            box := VerticalLayout {
+                padding: 20px;
+                spacing: 14px;
+                Text { text: "Clear all downloads?"; color: Theme.fg; font-size: 16px; font-weight: 700; }
+                Text {
+                    text: root.clear-incomplete
+                        ? (root.delete-files && root.done-count > 0
+                            ? "Removes " + root.total-count + (root.total-count == 1 ? " entry" : " entries") + " and deletes " + root.done-count + " completed " + (root.done-count == 1 ? "file" : "files") + " from disk."
+                            : "Removes " + root.total-count + (root.total-count == 1 ? " entry" : " entries") + " from the list. Completed files stay on disk.")
+                        : (root.delete-files && root.done-count > 0
+                            ? "Removes completed entries and deletes " + root.done-count + " completed " + (root.done-count == 1 ? "file" : "files") + " from disk. Incomplete downloads are kept."
+                            : "Removes completed entries from the list. Incomplete downloads are kept.");
+                    color: Theme.dim;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+                if root.incomplete-count > 0 : Rectangle {
+                    height: 36px;
+                    border-radius: 8px;
+                    background: inc-ta.has-hover ? Theme.hover : transparent;
+                    inc-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.clear-incomplete = !root.clear-incomplete; }
+                    }
+                    HorizontalLayout {
+                        padding-left: 4px;
+                        padding-right: 4px;
+                        spacing: 10px;
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 18px;
+                                height: 18px;
+                                border-radius: 5px;
+                                border-width: 2px;
+                                border-color: root.clear-incomplete ? Theme.error : Theme.dim;
+                                background: root.clear-incomplete ? Theme.error : transparent;
+                                if root.clear-incomplete : VectorIcon {
+                                    glyph: Glyph.check;
+                                    size: 12px;
+                                    tint: #ffffff;
+                                    stroke-ratio: 2.5 / 24.0;
+                                }
+                            }
+                        }
+                        Text {
+                            text: "Also clear " + root.incomplete-count + " incomplete " + (root.incomplete-count == 1 ? "download" : "downloads");
+                            color: Theme.fg;
+                            font-size: 14px;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                }
+                if root.done-count > 0 : Rectangle {
+                    height: 36px;
+                    border-radius: 8px;
+                    background: del-ta.has-hover ? Theme.hover : transparent;
+                    del-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.delete-files = !root.delete-files; }
+                    }
+                    HorizontalLayout {
+                        padding-left: 4px;
+                        padding-right: 4px;
+                        spacing: 10px;
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 18px;
+                                height: 18px;
+                                border-radius: 5px;
+                                border-width: 2px;
+                                border-color: root.delete-files ? Theme.error : Theme.dim;
+                                background: root.delete-files ? Theme.error : transparent;
+                                if root.delete-files : VectorIcon {
+                                    glyph: Glyph.check;
+                                    size: 12px;
+                                    tint: #ffffff;
+                                    stroke-ratio: 2.5 / 24.0;
+                                }
+                            }
+                        }
+                        Text {
+                            text: "Also delete " + root.done-count + " completed " + (root.done-count == 1 ? "file" : "files") + " from disk";
+                            color: Theme.fg;
+                            font-size: 14px;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 10px;
+                    Button { text: "Cancel"; clicked => { root.close(); } }
+                    Button {
+                        text: root.clear-incomplete
+                            ? (root.delete-files && root.done-count > 0 ? "Delete all" : "Clear all")
+                            : (root.delete-files && root.done-count > 0 ? "Delete completed" : "Clear completed");
+                        destructive: true;
+                        clicked => { root.confirm(root.clear-incomplete, root.delete-files && root.done-count > 0); }
                     }
                 }
             }
@@ -921,8 +1369,8 @@ export component UpdatedDialog inherits Rectangle {
 
     Rectangle {
         width: min(480px, root.width - 48px);
-        x: (root.width - self.width) / 2;
-        y: (root.height - self.height) / 2 + (1 - root.p) * 14px;
+        x: PixelGrid.center(root.width - self.width);
+        y: PixelGrid.center(root.height - self.height) + (1 - root.p) * 14px;
         height: box.preferred-height;
         opacity: root.p;
         transform-scale: 0.97 + 0.03 * root.p;
@@ -957,11 +1405,10 @@ export component UpdatedDialog inherits Rectangle {
                             height: 28px;
                             border-radius: 14px;
                             background: Theme.success.with-alpha(0.16);
-                            Image {
-                                source: @image-url("icons/check.svg");
-                                colorize: Theme.success;
-                                width: 16px;
-                                height: 16px;
+                            VectorIcon {
+                                glyph: Glyph.check;
+                                tint: Theme.success;
+                                size: 16px;
                             }
                         }
                     }
@@ -974,7 +1421,7 @@ export component UpdatedDialog inherits Rectangle {
                         horizontal-stretch: 1;
                         overflow: elide;
                     }
-                    IconButton { icon: @image-url("icons/x.svg"); clicked => { root.close(); } }
+                    IconButton { icon: Glyph.x; clicked => { root.close(); } }
                 }
 
                 if root.changelog == "" : Text {
@@ -987,9 +1434,8 @@ export component UpdatedDialog inherits Rectangle {
                 if root.changelog != "" : VerticalLayout {
                     spacing: 8px;
                     Text { text: "Changelog"; color: Theme.dim; font-size: 12px; font-weight: 600; }
-                    Card {
+                    ClippedCard {
                         height: min(240px, notes.preferred-height + 24px);
-                        clip: true;
                         Flickable {
                             x: 14px;
                             y: 12px;

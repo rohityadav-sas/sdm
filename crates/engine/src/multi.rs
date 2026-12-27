@@ -9,7 +9,7 @@
 use crate::probe::{ContentRange, Probe, is_url_expired, now_unix_secs, parse_content_range, parse_url_expiry};
 use crate::state::{Meta, Paths, check_space, finish, preallocate, save_meta, validate_segments};
 use crate::{ConnGuard, Error, Outcome, RateLimiter, Request, Result, Stats};
-use reqwest::header::{CONTENT_RANGE, HeaderMap, IF_RANGE, RANGE, RETRY_AFTER};
+use reqwest::header::{CONTENT_RANGE, ETAG, HeaderMap, IF_RANGE, LAST_MODIFIED, RANGE, RETRY_AFTER};
 use reqwest::{Client, Response, StatusCode};
 use std::fs::{File, OpenOptions};
 use std::sync::atomic::Ordering::Relaxed;
@@ -165,8 +165,11 @@ struct Ctx {
     url: String,
     headers: HeaderMap,
     total: u64,
-    /// Strong ETag or Last-Modified sent via `If-Range` to detect mid-download replacement.
+    /// Valid RFC 9110 strong quoted ETag or Last-Modified sent via `If-Range` to detect mid-download replacement.
     if_range: Option<String>,
+    /// Probed validators checked on `206` responses when servers use non-standard/unquoted ETags.
+    etag: Option<String>,
+    last_modified: Option<String>,
     limiter: Option<Arc<RateLimiter>>,
     file: Arc<File>,
     sched: Mutex<Sched>,
@@ -480,6 +483,62 @@ async fn flush(ctx: &Ctx, i: usize, buf: &mut Vec<u8>, off: &mut u64) -> Result<
     Ok(())
 }
 
+/// Return a valid RFC 9110 `If-Range` validator: only a strong *quoted* ETag
+/// (`"..."`) or a non-empty `Last-Modified` HTTP-date. Sending a non-standard
+/// unquoted ETag (e.g. Google Takeout Drive zip downloads) causes strict
+/// servers/proxies to treat `If-Range` as a mismatch and answer `200 OK`.
+fn valid_if_range(etag: Option<&str>, last_modified: Option<&str>) -> Option<String> {
+    if let Some(raw) = etag {
+        let t = raw.trim();
+        if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+            return Some(t.to_owned());
+        }
+    }
+    last_modified.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+fn header_text(resp: &Response, name: reqwest::header::HeaderName) -> Option<&str> {
+    resp.headers().get(name).and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Verify any validator headers echoed on a `206` response still match what we probed.
+/// Missing headers on `206` are allowed so servers that omit them keep working.
+fn validators_match(resp: &Response, want_etag: Option<&str>, want_lm: Option<&str>) -> bool {
+    if let (Some(want), Some(got)) = (want_etag, header_text(resp, ETAG))
+        && got != want.trim()
+    {
+        return false;
+    }
+    if let (Some(want), Some(got)) = (want_lm, header_text(resp, LAST_MODIFIED))
+        && got != want.trim()
+    {
+        return false;
+    }
+    true
+}
+
+/// On `200 OK` in reply to `Range` + `If-Range`, distinguish a server that
+/// ignored `Range` while still serving the exact same file from an actual
+/// file replacement.
+fn ok_matches_probed(resp: &Response, ctx: &Ctx) -> bool {
+    if resp.content_length() != Some(ctx.total) {
+        return false;
+    }
+    let got_etag = header_text(resp, ETAG);
+    let got_lm = header_text(resp, LAST_MODIFIED);
+    let etag_ok = match (ctx.etag.as_deref(), got_etag) {
+        (Some(w), Some(g)) => w.trim() == g,
+        (Some(_), None) => false,
+        (None, _) => true,
+    };
+    let lm_ok = match (ctx.last_modified.as_deref(), got_lm) {
+        (Some(w), Some(g)) => w.trim() == g,
+        (Some(_), None) => false,
+        (None, _) => true,
+    };
+    (got_etag.is_some() || got_lm.is_some()) && etag_ok && lm_ok
+}
+
 async fn connect(ctx: &Ctx, pos: u64, end: u64) -> Result<Option<Response>, Fail> {
     if pos == 0
         && let Some(r) = ctx.first.lock().unwrap().take()
@@ -531,7 +590,14 @@ async fn attempt(ctx: &Ctx, seg_idx: &mut usize, owner: &mut u64, check_trickle:
             let after = resp.headers().get(RETRY_AFTER).and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok());
             return Err(Fail::Busy(after.map(|n| Duration::from_secs(n.min(30))), Error::Http(status)));
         }
-        StatusCode::OK => return Err(Fail::Fatal(if ctx.if_range.is_some() { Error::FileChanged } else { Error::RangeIgnored })),
+        StatusCode::OK => {
+            let err = if ctx.if_range.is_some() {
+                if ok_matches_probed(&resp, ctx) { Error::RangeIgnored } else { Error::FileChanged }
+            } else {
+                Error::RangeIgnored
+            };
+            return Err(Fail::Fatal(err));
+        }
         StatusCode::PRECONDITION_FAILED => return Err(Fail::Fatal(Error::FileChanged)),
         StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED | StatusCode::GONE
             if ctx.stats.received() > 0 || ctx.sched().live > 1 =>
@@ -548,6 +614,9 @@ async fn attempt(ctx: &Ctx, seg_idx: &mut usize, owner: &mut u64, check_trickle:
         return Err(Fail::Fatal(Error::WrongRange));
     };
     if cr_total.is_some_and(|t| t != ctx.total) {
+        return Err(Fail::Fatal(Error::FileChanged));
+    }
+    if !validators_match(&resp, ctx.etag.as_deref(), ctx.last_modified.as_deref()) {
         return Err(Fail::Fatal(Error::FileChanged));
     }
     if start != pos {
@@ -874,12 +943,7 @@ pub(crate) async fn run(
     // Only useful if some remaining range starts at 0; otherwise close it now.
     let first = p.body.take().filter(|_| segs.iter().any(|s| s.written == 0));
     let workers = conns.min(segs.len().max((left / MIN_INIT_SEG) as usize)).max(1);
-    let if_range = p
-        .etag
-        .as_deref()
-        .filter(|e| !e.trim_start().starts_with("W/"))
-        .or(p.last_modified.as_deref())
-        .map(str::to_owned);
+    let if_range = valid_if_range(p.etag.as_deref(), p.last_modified.as_deref());
     let meta = |ctx: &Ctx| Meta::new(req.resume_key(), &p, Some(ctx.sched().remaining()));
     let ctx = Arc::new(Ctx {
         client: client.clone(),
@@ -887,6 +951,8 @@ pub(crate) async fn run(
         headers: p.headers.clone(),
         total,
         if_range,
+        etag: p.etag.clone(),
+        last_modified: p.last_modified.clone(),
         limiter: req.limiter.clone(),
         file: Arc::new(file),
         sched: Mutex::new(Sched {
@@ -1005,6 +1071,8 @@ mod tests {
             headers: HeaderMap::new(),
             total: 2_000_000,
             if_range: None,
+            etag: None,
+            last_modified: None,
             limiter: None,
             file,
             sched: Mutex::new(Sched {
@@ -1064,5 +1132,23 @@ mod tests {
         sched.last_failure = None;
         sched.last_progress = Instant::now() - RAMP_EVERY - Duration::from_secs(1);
         assert!(!sched.can_add_worker(), "must not ramp fresh workers when download made no recent progress");
+    }
+
+    #[test]
+    fn valid_if_range_rejects_unquoted_and_weak_etags() {
+        // Google Takeout Drive style unquoted ETag must not be sent in If-Range.
+        assert_eq!(valid_if_range(Some("22d15b61-1210-4df3-84ef-102cd3ec7e73-752667072968-0"), None), None);
+        // Falls back to Last-Modified when ETag is unquoted or weak.
+        assert_eq!(
+            valid_if_range(Some("unquoted-etag"), Some("Wed, 21 Oct 2015 07:28:00 GMT")),
+            Some("Wed, 21 Oct 2015 07:28:00 GMT".into())
+        );
+        assert_eq!(valid_if_range(Some("W/\"abc\""), Some("Wed, 21 Oct 2015 07:28:00 GMT")), Some("Wed, 21 Oct 2015 07:28:00 GMT".into()));
+        assert_eq!(valid_if_range(Some("W/\"abc\""), None), None);
+        // Valid quoted strong ETag passes through unchanged.
+        assert_eq!(valid_if_range(Some(" \"abc123\" "), None), Some("\"abc123\"".into()));
+        assert_eq!(valid_if_range(Some("\"\""), None), Some("\"\"".into()));
+        // Single quote character is not a valid quoted ETag.
+        assert_eq!(valid_if_range(Some("\""), None), None);
     }
 }

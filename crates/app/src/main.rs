@@ -137,7 +137,9 @@ fn prefer_x11(selector: slint::BackendSelector) -> slint::BackendSelector {
     // opens still see the Wayland session.
     let mut event_loop = EventLoop::with_user_event();
     event_loop.with_x11();
-    selector.with_winit_event_loop_builder(event_loop)
+    selector
+        .with_winit_event_loop_builder(event_loop)
+        .with_winit_custom_application_handler(sdm_app::x11_sync::X11ResizeSync::new())
 }
 
 fn run_gui(url: Option<String>, background: bool) -> Result<(), Box<dyn std::error::Error>> {
@@ -179,6 +181,8 @@ fn run_gui(url: Option<String>, background: bool) -> Result<(), Box<dyn std::err
     let _ = slint::set_xdg_app_id("sdm");
 
     let ui = MainWindow::new()?;
+    #[cfg(target_os = "linux")]
+    sdm_app::x11_sync::install_pre_map_sync(&ui);
     let app = match App::install(&ui, Config::from_system()) {
         Ok(app) => app,
         // Another instance won the race to start: give it our request instead.

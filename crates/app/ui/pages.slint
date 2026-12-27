@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { Button, Toggle, ConnSlider, Segmented, Card, ProgressBar } from "components.slint";
+import { Button, Toggle, ConnSlider, Segmented, Card, ProgressBar, Glyph, VectorIcon, PixelGrid } from "components.slint";
 import { UpdateState, ExtState, ToolState, ToolItem } from "types.slint";
 
 // A titled group of rows inside a card.
@@ -67,8 +67,9 @@ component ScrollPage inherits Flickable {
         x: 0;
         y: 24px;
         width: root.width;
-        padding-left: max(24px, (root.width - 640px) / 2);
-        padding-right: max(24px, (root.width - 640px) / 2);
+        property <length> gutters: max(48px, root.width - 640px);
+        padding-left: PixelGrid.center(self.gutters);
+        padding-right: self.gutters - self.padding-left;
         spacing: 24px;
         alignment: start;
         @children
@@ -97,13 +98,13 @@ component ToolRow inherits Rectangle {
         }
         HorizontalLayout {
             height: 34px;
-            y: (parent.height - self.height) / 2;
+            y: PixelGrid.center(parent.height - self.height);
             spacing: 10px;
             if root.item.state == ToolState.missing : HorizontalLayout {
                 spacing: 8px;
                 VerticalLayout {
                     alignment: center;
-                    Image { source: @image-url("icons/x.svg"); colorize: Theme.error; width: 16px; height: 16px; }
+                    VectorIcon { glyph: Glyph.x; tint: Theme.error; size: 16px; }
                 }
                 Button { text: "Set Up"; suggested: true; clicked => { root.install-or-update(); } }
             }
@@ -113,7 +114,7 @@ component ToolRow inherits Rectangle {
                     spacing: 6px;
                     VerticalLayout {
                         alignment: center;
-                        Image { source: @image-url("icons/check.svg"); colorize: Theme.success; width: 16px; height: 16px; }
+                        VectorIcon { glyph: Glyph.check; tint: Theme.success; size: 16px; }
                     }
                     Text { text: "Ready"; color: Theme.success; font-size: 13px; font-weight: 700; vertical-alignment: center; }
                 }
@@ -141,7 +142,7 @@ component ToolRow inherits Rectangle {
                 spacing: 8px;
                 VerticalLayout {
                     alignment: center;
-                    Image { source: @image-url("icons/x.svg"); colorize: Theme.error; width: 16px; height: 16px; }
+                    VectorIcon { glyph: Glyph.x; tint: Theme.error; size: 16px; }
                 }
                 Button { text: "Retry"; clicked => { root.install-or-update(); } }
             }
@@ -151,6 +152,8 @@ component ToolRow inherits Rectangle {
 
 export component PreferencesPage inherits Rectangle {
     in-out property <string> folder;
+    in-out property <bool> auto-subfolders: false;
+    in-out property <int> group-mode: 1;
     in-out property <int> conns: 16;
     in-out property <int> max-active: 4;
     in-out property <int> speed-limit: 0;
@@ -190,6 +193,26 @@ export component PreferencesPage inherits Rectangle {
                 value: root.folder;
                 divider: false;
                 Button { text: "Choose…"; clicked => { root.browse(); } }
+            }
+            Row {
+                title: "Organize into category subfolders";
+                value: root.auto-subfolders
+                    ? "New downloads save into Videos/, Audio/, Compressed/, etc."
+                    : "Saves all downloads directly in your Downloads folder";
+                Toggle { checked <=> root.auto-subfolders; }
+            }
+            Row {
+                title: "Group downloads by";
+                value: root.group-mode == 1
+                    ? "Collapsible category sections in All Downloads"
+                    : root.group-mode == 2
+                    ? "Active, Today, Yesterday, This Week, This Month, and Older"
+                    : "Flat chronological or sorted list";
+                Segmented {
+                    width: 240px;
+                    options: ["None", "Type", "Date"];
+                    current <=> root.group-mode;
+                }
             }
             SliderRow { title: "Connections per download"; value-text: root.conns + ""; min: 1; max: 32; value <=> root.conns; }
             SliderRow { title: "Concurrent downloads"; value-text: root.max-active + ""; min: 1; max: 8; value <=> root.max-active; }
