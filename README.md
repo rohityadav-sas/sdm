@@ -27,12 +27,12 @@ irm https://raw.githubusercontent.com/rohityadav-sas/sdm/main/scripts/install.ps
 ```
 ---
 
-<br>
+<div align="center">
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/preview-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="assets/preview-light.png">
-  <img alt="Smart Download Manager" src="assets/preview-light.png" width="860">
+  <img alt="SDM showing active downloads, video thumbnails, completed files and the download speed graph" src="assets/preview-light.png" width="860">
 </picture>
 
 </div>
