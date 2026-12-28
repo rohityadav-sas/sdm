@@ -1,5 +1,11 @@
 # Changelog
 
+## v3.0.1
+
+- Linux and Windows releases now ship as smaller ZIP downloads. Quick Install verifies the archive, extracts SDM, and registers it with your desktop and browsers.
+- **Upgrading from v3.0.0 or earlier?** Quit SDM and run [Quick Install](https://github.com/rohityadav-sas/sdm#-installation) once. Future in-app updates and `sdm --update` handle ZIPs automatically.
+- Removed obsolete setup steps for the retired GNOME indicator and Firefox integration, and simplified the download grouping setting.
+
 ## v3.0.0
 
 - **Preview incomplete videos**: Hover a downloading or paused video thumbnail and click Play to stream verified downloaded parts in MPV while SDM continues downloading (supports direct HTTP/DASH, dual-track video + audio without remuxing, and live growing HLS fMP4 via an on-demand token-authenticated localhost server with playback-aware download prioritization).

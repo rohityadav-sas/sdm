@@ -267,7 +267,7 @@ fn batch5_review_behavioral_regressions() {
         let dl = tmp("b5-cd-date-dl");
         let mut settings = store::Settings::default();
         settings.download_folder = dl.to_string_lossy().into_owned();
-        settings.group_mode = Some(2); // Group by Date
+        settings.group_mode = 2; // Group by Date
         store::save_settings(&data, &settings).unwrap();
         store::save_history(
             &data,
@@ -338,7 +338,7 @@ fn batch5_review_behavioral_regressions() {
         let dl = tmp("b5-date-boundary-dl");
         let mut settings = store::Settings::default();
         settings.download_folder = dl.to_string_lossy().into_owned();
-        settings.group_mode = Some(2);
+        settings.group_mode = 2;
         store::save_settings(&data, &settings).unwrap();
 
         // Place 9 completed items 2 seconds before the 86,400s Today -> Yesterday boundary.
@@ -414,7 +414,7 @@ fn batch5_review_behavioral_regressions() {
         let dl = tmp("b5-thumb-dedupe-dl");
         let mut settings = store::Settings::default();
         settings.download_folder = dl.to_string_lossy().into_owned();
-        settings.group_mode = Some(1);
+        settings.group_mode = 1;
         store::save_settings(&data, &settings).unwrap();
 
         let history: Vec<store::Saved> = (1..=9)
@@ -487,7 +487,7 @@ fn batch5_review_behavioral_regressions() {
         let dl = tmp("b5-reprio-collapse-dl");
         let mut settings = store::Settings::default();
         settings.download_folder = dl.to_string_lossy().into_owned();
-        settings.group_mode = Some(1);
+        settings.group_mode = 1;
         store::save_settings(&data, &settings).unwrap();
 
         let mut history = Vec::new();
@@ -602,7 +602,7 @@ fn batch5_review_behavioral_regressions() {
         let dl = tmp(&format!("b5-reprio-scroll-dl-m{group_mode}"));
         let mut settings = store::Settings::default();
         settings.download_folder = dl.to_string_lossy().into_owned();
-        settings.group_mode = Some(group_mode);
+        settings.group_mode = group_mode;
         store::save_settings(&data, &settings).unwrap();
 
         // 40 videos: index 0 has id=40 (y=0), index 25 has id=15 (y≈2200).
@@ -705,7 +705,7 @@ fn batch5_review_behavioral_regressions() {
         std::fs::create_dir_all(&thumbs_dir).unwrap();
         let mut settings = store::Settings::default();
         settings.download_folder = dl.to_string_lossy().into_owned();
-        settings.group_mode = Some(1);
+        settings.group_mode = 1;
         store::save_settings(&data, &settings).unwrap();
 
         // Write valid cached 144x80 PNGs for IDs 3, 2, 1.
@@ -831,7 +831,7 @@ fn batch5_review_behavioral_regressions() {
             let dl = tmp(&format!("b5-complete-race-dl-{case_name}"));
             let mut settings = store::Settings::default();
             settings.download_folder = dl.to_string_lossy().into_owned();
-            settings.group_mode = Some(1);
+            settings.group_mode = 1;
             store::save_settings(&data, &settings).unwrap();
 
             // Pre-save a paused video download with a gated remote thumbnail URL and no duration/quality.

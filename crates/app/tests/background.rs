@@ -647,7 +647,7 @@ fn background_downloads_bulk_actions_and_sparkline() {
         let dl7 = tmp("bg-group-virt-dl");
         let mut settings = store::Settings::default();
         settings.download_folder = dl7.to_string_lossy().into_owned();
-        settings.group_mode = Some(1);
+        settings.group_mode = 1;
         store::save_settings(&data7, &settings).unwrap();
 
         let history: Vec<store::Saved> = (0..12)

@@ -32,25 +32,13 @@ pub struct Settings {
     /// Save new non-playlist downloads into category subfolders (`Videos/`, `Audio/`, `Compressed/`, ...).
     #[serde(default)]
     pub auto_subfolders: bool,
-    /// Group `All Downloads` into collapsible category sections (legacy setting; superseded by `group_mode`).
-    #[serde(default = "default_true")]
-    pub group_by_type: bool,
     /// Grouping mode: `0` = None, `1` = Type (`All Downloads`), `2` = Date (all pages).
-    #[serde(default)]
-    pub group_mode: Option<i32>,
+    #[serde(default = "default_group_mode")]
+    pub group_mode: i32,
 }
 
-fn default_true() -> bool {
-    true
-}
-
-impl Settings {
-    pub fn effective_group_mode(&self) -> i32 {
-        match self.group_mode {
-            Some(m) => m.clamp(0, 2),
-            None => if self.group_by_type { 1 } else { 0 },
-        }
-    }
+fn default_group_mode() -> i32 {
+    1
 }
 
 impl Default for Settings {
@@ -70,8 +58,7 @@ impl Default for Settings {
             video_cookies: String::new(),
             tools_prompted: false,
             auto_subfolders: false,
-            group_by_type: true,
-            group_mode: Some(1),
+            group_mode: default_group_mode(),
         }
     }
 }

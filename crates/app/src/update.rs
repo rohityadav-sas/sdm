@@ -1,7 +1,5 @@
-//! Self-update from GitHub Releases. Every release carries one raw binary per
-//! platform (`sdm-linux-x86_64`, `sdm-windows-x86_64.exe`, ...) and a
-//! `SHA256SUMS` file; the download is verified before it replaces the running
-//! executable.
+//! Self-update from GitHub Releases. Verify the platform ZIP before extracting
+//! the executable.
 
 use crate::format::{fmt_eta, fmt_size, fmt_speed};
 use anyhow::{Context, Result, ensure};
@@ -48,12 +46,12 @@ pub fn exe() -> std::io::Result<&'static Path> {
     Ok(EXE.get_or_init(|| path))
 }
 
-/// This platform's release asset, e.g. `sdm-linux-x86_64`.
+/// This platform's release asset, e.g. `sdm-linux-x86_64.zip`.
 /// Returns `None` for targets without published CI release binaries.
 pub fn asset_name() -> Option<String> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("linux", "x86_64") => Some("sdm-linux-x86_64".into()),
-        ("windows", "x86_64") => Some("sdm-windows-x86_64.exe".into()),
+        ("linux", "x86_64") => Some("sdm-linux-x86_64.zip".into()),
+        ("windows", "x86_64") => Some("sdm-windows-x86_64.zip".into()),
         _ => None,
     }
 }
@@ -503,7 +501,7 @@ pub async fn apply_with_progress_in(
     let res = engine::download(client, &req, &progress.stats, &engine::CancellationToken::new()).await;
     let res = match res {
         Ok(engine::Outcome::Done(file)) => {
-            let swapped = verify_and_swap(&file, &info.sha256, Some(progress));
+            let swapped = verify_and_swap(&file, &info.sha256, progress).await;
             let _ = std::fs::remove_file(file);
             if swapped.is_ok() {
                 record_updated_release(data_dir, CURRENT, &info.latest, &info.changelog);
@@ -518,20 +516,38 @@ pub async fn apply_with_progress_in(
     res
 }
 
-fn verify_and_swap(file: &Path, sha256: &str, progress: Option<&UpdateProgress>) -> Result<()> {
-    if let Some(p) = progress {
-        p.set_stage(STAGE_VERIFYING);
-    }
-    ensure!(sha256_of(file)? == sha256, "The download is corrupt (checksum mismatch)");
-    if let Some(p) = progress {
-        p.set_stage(STAGE_INSTALLING);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755))?;
-    }
-    self_replace::self_replace(file).context("Could not replace the executable")
+fn extract_update(file: &Path) -> Result<tempfile::TempPath> {
+    use std::io::{BufReader, Read};
+    let mut archive = zip::ZipArchive::new(BufReader::new(std::fs::File::open(file)?))?;
+    let name = format!("sdm{}", std::env::consts::EXE_SUFFIX);
+    ensure!(archive.len() == 1, "Expected one executable in the SDM archive");
+    let entry = archive.by_name(&name).with_context(|| format!("Missing {name} in the SDM archive"))?;
+    let size = entry.size();
+    ensure!(entry.is_file() && (1..=128 * 1024 * 1024).contains(&size), "Invalid SDM executable");
+    // Never write a path supplied by the archive. Drop also cleans up a failed extraction.
+    let mut staged = tempfile::NamedTempFile::new_in(file.parent().context("Missing update folder")?)?;
+    let written = std::io::copy(&mut entry.take(size + 1), &mut staged)?;
+    ensure!(written == size, "Unexpected SDM executable size");
+    Ok(staged.into_temp_path())
+}
+
+async fn verify_and_swap(file: &Path, sha256: &str, progress: &UpdateProgress) -> Result<()> {
+    progress.set_stage(STAGE_VERIFYING);
+    let path = file.to_owned();
+    let hash = tokio::task::spawn_blocking(move || sha256_of(&path)).await??;
+    ensure!(hash == sha256, "The download is corrupt (checksum mismatch)");
+    progress.set_stage(STAGE_INSTALLING);
+    let path = file.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let executable = extract_update(&path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))?;
+        }
+        self_replace::self_replace(executable).context("Could not replace the executable")
+    })
+    .await?
 }
 
 /// Have 15 minutes passed since the last background check?
@@ -638,13 +654,42 @@ mod tests {
         assert!(asset_name().is_some());
     }
 
-    #[test]
-    fn verifies_checksum() {
-        let f = std::env::temp_dir().join(format!("sdm-sha-{}", std::process::id()));
+    #[tokio::test]
+    async fn verifies_checksum() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("update");
         std::fs::write(&f, b"abc").unwrap();
         assert_eq!(sha256_of(&f).unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-        assert!(verify_and_swap(&f, "00", None).is_err());
-        let _ = std::fs::remove_file(f);
+        let err = verify_and_swap(&f, "00", &UpdateProgress::new()).await.unwrap_err();
+        assert!(err.to_string().contains("checksum mismatch"));
+    }
+
+    #[test]
+    fn extracts_only_the_platform_executable_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("update");
+        let name = format!("sdm{}", std::env::consts::EXE_SUFFIX);
+        let write_zip = |entries: &[(&str, &[u8])]| {
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&file).unwrap());
+            for &(entry, contents) in entries {
+                zip.start_file(entry, zip::write::SimpleFileOptions::default()).unwrap();
+                zip.write_all(contents).unwrap();
+            }
+            zip.finish().unwrap();
+        };
+        write_zip(&[(&name, b"new SDM")]);
+        let staged = extract_update(&file).unwrap();
+        assert_eq!(std::fs::read(&staged).unwrap(), b"new SDM");
+        drop(staged);
+        write_zip(&[(&name, b"")]);
+        assert!(extract_update(&file).is_err());
+        write_zip(&[("../sdm", b"unexpected")]);
+        assert!(extract_update(&file).is_err());
+        write_zip(&[(&name, b"new SDM"), ("extra", b"unexpected")]);
+        assert!(extract_update(&file).is_err());
+        std::fs::write(&file, b"invalid archive").unwrap();
+        assert!(extract_update(&file).is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

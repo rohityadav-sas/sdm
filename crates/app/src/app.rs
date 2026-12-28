@@ -4159,8 +4159,7 @@ impl Ctl {
             video_cookies: self.video_cookies.clone(),
             tools_prompted: self.tools_prompted,
             auto_subfolders: ui.get_auto_subfolders(),
-            group_by_type: self.group_mode == 1,
-            group_mode: Some(self.group_mode),
+            group_mode: self.group_mode,
         }
     }
 
@@ -7332,7 +7331,7 @@ impl App {
         // ---- settings -> UI ---------------------------------------------------
         let loaded_settings = store::try_load_settings(&cfg.data_dir);
         let s = loaded_settings.clone().unwrap_or_default();
-        let group_mode = s.effective_group_mode();
+        let group_mode = s.group_mode.clamp(0, 2);
         ui.set_download_folder(s.download_folder.as_str().into());
         ui.set_auto_subfolders(s.auto_subfolders);
         ui.set_group_mode(group_mode);

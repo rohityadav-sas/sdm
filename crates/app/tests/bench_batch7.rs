@@ -121,7 +121,7 @@ fn bench_batch7_compiler_profile() {
     let dl = tmp("bench7-ui-dl");
     let mut settings = store::Settings::default();
     settings.download_folder = dl.to_string_lossy().into_owned();
-    settings.group_mode = Some(1);
+    settings.group_mode = 1;
     store::save_settings(&data, &settings).unwrap();
     let hist = build_history(1000, &dl);
     store::save_history(&data, &hist).unwrap();

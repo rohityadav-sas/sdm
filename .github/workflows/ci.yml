@@ -1,4 +1,4 @@
-# Build and test on Linux and Windows; publish a release (raw binaries + SHA256SUMS)
+# Build and test on Linux and Windows; publish a release (platform ZIPs + SHA256SUMS)
 # automatically whenever Cargo.toml's version on main does not yet have a release.
 name: ci
 on:
@@ -138,6 +138,27 @@ jobs:
           fi
           cp "$bin" "dist/sdm-${{ matrix.target }}$ext"
           ls -lh "dist/sdm-${{ matrix.target }}$ext"
+      - name: Test Quick Install with Windows PowerShell
+        if: runner.os == 'Windows'
+        shell: powershell
+        env:
+          SDM_NO_OPEN: 1
+        run: |
+          $fixture = Join-Path $env:RUNNER_TEMP 'sdm-release'
+          New-Item -ItemType Directory -Path $fixture | Out-Null
+          $asset = 'sdm-windows-x86_64.zip'
+          Copy-Item dist/sdm-windows-x86_64.exe "$fixture\sdm.exe"
+          Compress-Archive -LiteralPath "$fixture\sdm.exe" -DestinationPath "$fixture\$asset"
+          $hash = (Get-FileHash "$fixture\$asset").Hash
+          "$hash  $asset" | Set-Content "$fixture\SHA256SUMS" -Encoding ASCII
+          function Invoke-WebRequest([string]$Url, [string]$OutFile, [switch]$UseBasicParsing) {
+            Copy-Item (Join-Path $fixture ($Url.Split('/')[-1])) $OutFile
+          }
+          & .\scripts\install.ps1
+          $installed = Join-Path $env:LOCALAPPDATA 'Programs\sdm\sdm.exe'
+          if ((Get-FileHash $installed).Hash -ne (Get-FileHash "$fixture\sdm.exe").Hash) {
+            throw 'Installed executable differs from the build'
+          }
       - uses: actions/upload-artifact@v7
         with:
           name: sdm-${{ matrix.target }}
@@ -152,11 +173,24 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          sparse-checkout: CHANGELOG.md
+          sparse-checkout: |
+            CHANGELOG.md
+            scripts/package-release.sh
+            scripts/install.sh
           sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@v8
         with: { path: dist, pattern: 'sdm-*', merge-multiple: true }
-      - run: cd dist && sha256sum sdm-* > SHA256SUMS
+      - name: Package release downloads
+        run: |
+          bash scripts/package-release.sh dist release
+          cd release
+          sha256sum sdm-* > SHA256SUMS
+          sha256sum --check SHA256SUMS
+      - name: Test Quick Install with the Linux release ZIP
+        run: |
+          export HOME="$RUNNER_TEMP/sdm-home" SDM_NO_OPEN=1
+          sed "s|^base=.*|base=file://$PWD/release|" scripts/install.sh | sh
+          cmp "$HOME/.local/bin/sdm" dist/sdm-linux-x86_64
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -173,7 +207,7 @@ jobs:
               notes="release_notes.md"
             fi
           fi
-          args=("$TAG" dist/* --repo "$GITHUB_REPOSITORY")
+          args=("$TAG" release/* --repo "$GITHUB_REPOSITORY")
           if ! git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
             args+=(--target "$GITHUB_SHA")
           fi

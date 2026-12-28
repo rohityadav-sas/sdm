@@ -10,7 +10,11 @@
 
 ## 📦 Installation
 
+Quick Install downloads the ZIP for your platform, checks its SHA-256 hash, extracts SDM and sets up desktop and browser integration. If you're upgrading from v3.0.0 or earlier, close SDM and run Quick Install once to enable future in-app updates.
+
 ### Quick Install (Linux)
+
+On x86-64, extraction uses `unzip` or Python 3.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/rohityadav-sas/sdm/main/scripts/install.sh | sh

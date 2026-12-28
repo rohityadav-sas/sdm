@@ -59,7 +59,7 @@ fn bench_batch5_ui_performance() {
         let dl = tmp(&format!("bench5-dl-n{n}"));
         let mut settings = store::Settings::default();
         settings.download_folder = dl.to_string_lossy().into_owned();
-        settings.group_mode = Some(1); // grouped by category
+        settings.group_mode = 1; // grouped by category
         store::save_settings(&data, &settings).unwrap();
         store::save_history(&data, &build_history(n, &dl)).unwrap();
 
@@ -125,7 +125,7 @@ fn bench_batch5_ui_performance() {
     let dl = tmp("bench5-active-dl");
     let mut settings = store::Settings::default();
     settings.download_folder = dl.to_string_lossy().into_owned();
-    settings.group_mode = Some(1);
+    settings.group_mode = 1;
     settings.max_active = 4;
     settings.keep_running = true;
     store::save_settings(&data, &settings).unwrap();

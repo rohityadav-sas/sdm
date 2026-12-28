@@ -12,16 +12,16 @@
     $repo = 'rohityadav-sas/sdm'
     $dir = Join-Path $env:LOCALAPPDATA 'Programs\sdm'
     $exe = Join-Path $dir 'sdm.exe'
-    $asset = 'sdm-windows-x86_64.exe'
+    $asset = 'sdm-windows-x86_64.zip'
     $base = "https://github.com/$repo/releases/latest/download"
 
     $useColor = -not $env:NO_COLOR
     $utf8 = ($PSVersionTable.PSVersion.Major -ge 6) -or [bool]$env:WT_SESSION -or ($env:TERM_PROGRAM -eq 'vscode')
     if ($utf8) {
-        $symStep = [char]0x25B8; $symOk = [char]0x2713; $symErr = [char]0x2717
+        $symStep = [char]0x25B8; $symOk = [char]0x2713
     }
     else {
-        $symStep = '>'; $symOk = '+'; $symErr = 'x'
+        $symStep = '>'; $symOk = '+'
     }
     $symWarn = '!'
 
@@ -32,7 +32,6 @@
     function Write-Step([string]$Text) { Write-Part "$symStep $Text" 'Cyan'; Write-Host '' }
     function Write-Warn([string]$Text) { Write-Part "  $symWarn" 'Yellow'; Write-Host " $Text" }
     function Write-Kv([string]$Key, [string]$Value) { Write-Part ('  ' + $Key.PadRight(10)) 'DarkGray'; Write-Host " $Value" }
-    function Write-Fail([string]$Text) { Write-Part "$symErr sdm: error:" 'Red'; Write-Host " $Text" }
 
     function Get-SdmVersion([string]$Path) {
         if (-not (Test-Path $Path)) { return '' }
@@ -64,20 +63,33 @@
         if ($pa -ne 'AMD64' -and $pa -ne 'ARM64') { throw "unsupported architecture: $pa" }
         $oldVer = Get-SdmVersion $exe
 
-        Write-Step "Downloading $asset"
         New-Item -ItemType Directory -Path $tmp | Out-Null
-        Get-WithRetry "$base/$asset" "$tmp\$asset"
-
-        Get-WithRetry "$base/SHA256SUMS" "$tmp\SHA256SUMS"
-        $line = Get-Content "$tmp\SHA256SUMS" | Where-Object { $_ -match " \*?$([regex]::Escape($asset))$" } | Select-Object -First 1
+        $checksums = Join-Path $tmp 'SHA256SUMS'
+        Get-WithRetry "$base/SHA256SUMS" $checksums
+        $sums = Get-Content -LiteralPath $checksums
+        $line = $sums | Where-Object { $_ -match " \*?$([regex]::Escape($asset))$" } | Select-Object -First 1
         if (-not $line) { throw "SHA256SUMS has no entry for $asset" }
+        Write-Step "Downloading $asset"
+        $payload = Join-Path $tmp $asset
+        Get-WithRetry "$base/$asset" $payload
         $expected = ($line -split '\s+')[0]
-        if ((Get-FileHash "$tmp\$asset" -Algorithm SHA256).Hash -ne $expected) {
+        if ((Get-FileHash -LiteralPath $payload -Algorithm SHA256).Hash -ne $expected) {
             throw 'checksum mismatch, refusing to install a corrupted download'
         }
 
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zip = [IO.Compression.ZipFile]::OpenRead($payload)
+        try {
+            $entry = $zip.GetEntry('sdm.exe')
+            if ($zip.Entries.Count -ne 1 -or -not $entry -or $entry.Length -eq 0 -or $entry.Length -gt 128MB) {
+                throw 'expected one valid sdm.exe in the release archive'
+            }
+            $payload = Join-Path $tmp 'sdm.exe'
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $payload)
+        }
+        finally { $zip.Dispose() }
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
-        Move-Item "$tmp\$asset" $exe -Force
+        Move-Item -LiteralPath $payload -Destination $exe -Force
 
         $prev = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
@@ -112,11 +124,7 @@
             Write-Warn 'added install folder to PATH; restart existing terminals to pick it up'
         }
     }
-    catch {
-        Write-Fail $_.Exception.Message
-        return
-    }
     finally {
-        Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }
 }

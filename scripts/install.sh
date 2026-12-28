@@ -69,37 +69,45 @@ fetch() {
 if have sha256sum; then check() { sha256sum -c -; }
 else check() { shasum -a 256 -c -; }; fi
 
-asset="sdm-$os-$arch"
+asset="sdm-$os-$arch.zip"
 base="https://github.com/$repo/releases/latest/download"
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
 old_ver=$(ver_of "$dir/sdm")
 
-has_prebuilt=0
-case "$os-$arch" in
-  linux-x86_64) has_prebuilt=1 ;;
-esac
-
-if [ "$has_prebuilt" = 1 ]; then
+if [ "$os-$arch" = linux-x86_64 ]; then
+  if ! have unzip && ! have python3; then
+    die "install unzip or python3 to extract $asset"
+  fi
+  mkdir -p "$dir"
+  dest="$dir/sdm"
+  # Preserve SDM's packaged layout without following arbitrary symlinks.
+  if [ -L "$dest" ] && [ "$(readlink -f "$dest")" = "$HOME/.local/lib/sdm/sdm" ]; then
+    dest="$HOME/.local/lib/sdm/sdm"
+  fi
+  tmp=$(mktemp -d "${dest%/*}/.sdm-install.XXXXXXXX")
+  trap 'rm -rf "$tmp"' EXIT
   step "Downloading $asset"
-fi
-
-if [ "$has_prebuilt" = 1 ] && fetch "$base/$asset" "$tmp/$asset" 1; then
   fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" || die "the release has no SHA256SUMS"
-  line=$(grep " $asset\$" "$tmp/SHA256SUMS" || true)
-  [ -n "$line" ] || die "SHA256SUMS has no entry for $asset"
-  (cd "$tmp" && printf '%s\n' "$line" | check) >/dev/null 2>&1 \
+  hash=$(awk -v name="$asset" '$2 == name || $2 == "*" name { print $1; exit }' "$tmp/SHA256SUMS")
+  [ -n "$hash" ] || die "SHA256SUMS has no entry for $asset"
+  fetch "$base/$asset" "$tmp/$asset" 1 || die "could not download $asset"
+  (cd "$tmp" && printf '%s  %s\n' "$hash" "$asset" | check) >/dev/null 2>&1 \
     || die "checksum mismatch, refusing to install a corrupted download"
 
-  mkdir -p "$dir"
-  chmod 755 "$tmp/$asset"
-  mv -f "$tmp/$asset" "$dir/sdm"
-elif have cargo; then
-  if [ "$has_prebuilt" = 1 ]; then
-    warn "could not fetch prebuilt $asset; building from source"
+  # Stream only the executable into the private staging directory.
+  if have unzip; then
+    [ "$(unzip -Z1 "$tmp/$asset")" = sdm ] || die "expected one sdm executable in the archive"
+    unzip -p "$tmp/$asset" sdm > "$tmp/sdm" || die "could not extract sdm"
   else
-    step "Building sdm from source ($os-$arch)"
+    python3 -I -c 'import shutil, sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as z, z.open("sdm") as src:
+    if z.namelist() != ["sdm"]: sys.exit("invalid SDM archive")
+    shutil.copyfileobj(src, sys.stdout.buffer)' "$tmp/$asset" > "$tmp/sdm" || die "could not extract sdm"
   fi
+  [ -s "$tmp/sdm" ] || die "empty sdm executable"
+  chmod 755 "$tmp/sdm"
+  mv -f "$tmp/sdm" "$dest"
+elif have cargo; then
+  step "Building sdm from source ($os-$arch)"
   cargo install --locked --git "https://github.com/$repo" --root "$HOME/.local" sdm-app
 else
   die "no prebuilt $asset and cargo is not installed"
