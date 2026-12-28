@@ -11,13 +11,13 @@ use crate::format::*;
 use crate::store::{self, Saved, Settings};
 use crate::{
     DownloadItem, ExtState, FileKind, GroupedSection, MainWindow, PlaylistVideoItem, ResizeDir, Status, Theme, ToolItem, ToolState,
-    UpdateState, VideoAudioItem, VideoDialogWindow, VideoQualityOption, VideoSubtitleItem, install, ipc, sys, tools, update, ytdlp,
+    UpdateState, VideoAudioItem, VideoDialogWindow, VideoQualityOption, VideoSubtitleItem, install, ipc, preview, sys, tools, update, ytdlp,
 };
 use engine::{CancellationToken, Outcome, RateLimiter, Stats, Target};
 use slint::winit_030::{WinitWindowAccessor, winit};
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::cell::{Cell, RefCell};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
@@ -60,6 +60,9 @@ struct Job {
     /// ...and the user wants it back as soon as it has stopped.
     resume: bool,
     started_at: Instant,
+    /// Historical `done` value pre-seeded into `stats` at launch so `on_end()` can
+    /// distinguish stale seeded history from authoritative engine progress.
+    seeded_done: u64,
 }
 
 enum State {
@@ -165,6 +168,36 @@ impl EtaClock {
     }
 }
 
+#[derive(Default)]
+struct RowCache {
+    name_key: String,
+    path_ext_key: String,
+    video_quality_key: Option<i32>,
+    kind: FileKind,
+    name: SharedString,
+    display_name: SharedString,
+    ext: SharedString,
+    total_key: (u64, bool),
+    total_str: SharedString,
+    done_key: (u64, bool),
+    done_str: SharedString,
+    pct_bp: i32,
+    pct_str: SharedString,
+    dur_src: String,
+    dur_str: SharedString,
+    qual_src: String,
+    qual_str: SharedString,
+    initialized: bool,
+}
+
+#[derive(Default, Clone, Copy)]
+struct SidebarCounters {
+    total: i32,
+    active: i32,
+    done: i32,
+    counts: [i32; 7],
+}
+
 struct Item {
     id: i32,
     url: String,
@@ -181,6 +214,23 @@ struct Item {
     video_pre_extract: Option<Arc<ytdlp::PreExtracted>>,
     video_thumb: Option<Arc<ytdlp::ThumbData>>,
     thumb_image: Option<slint::Image>,
+    /// 0 = untried, 1 = tried >=256KiB prefix, 2 = tried >=2MiB prefix, 3 = tried with verified tail (non-faststart MP4).
+    thumb_partial_stage: u8,
+    /// True if a remote `thumbnail_url` fetch failed, allowing fallback to local frame extraction.
+    remote_thumb_failed: bool,
+    /// True once verified playable video bytes exist at byte 0 (so the hover play button only appears when playable).
+    playable_prefix: bool,
+    /// Validated destination-relative temporary track filenames owned by this item.
+    temp_tracks: Vec<String>,
+    /// True when `temp_tracks` came from an explicit stored/runtime list (even if every
+    /// persisted entry was invalid and filtered out), preventing fallback to legacy scans.
+    temp_tracks_explicit: bool,
+    /// Monotonic per-item mutation generation used to reject stale async startup reconciliation updates.
+    reconcile_gen: u64,
+    /// True once startup disk reconciliation (or live download activity) has finalized this item's state.
+    reconciled: bool,
+    /// Monotonic thumbnail ownership generation used to prevent removed/replaced items from publishing `<id>.png`.
+    thumb_gen: u64,
     duration: String,
     quality: String,
     video_fallback_tried: bool,
@@ -196,9 +246,18 @@ struct Item {
     cap_locked: bool,
     eta: EtaClock,
     samples: VecDeque<(Instant, u64)>,
+    row_cache: RowCache,
 }
 
 impl Item {
+    fn track_ownership(&self) -> ytdlp::TrackOwnership<'_> {
+        if self.temp_tracks_explicit || !self.temp_tracks.is_empty() {
+            ytdlp::TrackOwnership::Explicit(&self.temp_tracks)
+        } else {
+            ytdlp::TrackOwnership::Legacy
+        }
+    }
+
     fn job(&self) -> Option<&Job> {
         match &self.state {
             State::Running(j) => Some(j),
@@ -316,20 +375,47 @@ impl Item {
     /// Take over what the engine has learned so far.
     fn absorb(&mut self, s: &Stats) {
         let Some(info) = s.info() else { return };
-        if self.path.as_ref() != Some(&info.path) {
+        let path_changed = self.path.as_ref() != Some(&info.path);
+        if path_changed {
             self.name.clone_from(&info.filename);
             self.path = Some(info.path.clone());
+            // Destination changed (e.g. `.mp4` -> `.mkv` container switch): drop stale old-dest names.
+            self.temp_tracks.clear();
+            self.temp_tracks_explicit = false;
         }
         if let Some(t) = s.total() {
             self.total = t;
             self.approx = s.is_total_approx();
         }
         self.done = s.downloaded();
+        if let Some(ref dest) = self.path {
+            let live_tracks = s.tracks();
+            if !live_tracks.is_empty() {
+                let mut next_owned: Vec<String> = Vec::with_capacity(live_tracks.len());
+                for th in &live_tracks {
+                    if let Some(fname) = ytdlp::owned_temp_track_name(dest, &th.path)
+                        && !next_owned.contains(&fname)
+                    {
+                        next_owned.push(fname);
+                    }
+                }
+                if !next_owned.is_empty() {
+                    self.temp_tracks = next_owned;
+                    self.temp_tracks_explicit = true;
+                } else if live_tracks.len() == 1 && live_tracks[0].path == *dest {
+                    // Authoritative single-stream transition at the same destination:
+                    // clear obsolete multi-track ownership so destination-level recovery
+                    // metadata (`.part.json`/`.hls.json`) drives pause, restart, preview,
+                    // stale history reconciliation, and thumbnail regeneration.
+                    self.temp_tracks.clear();
+                    self.temp_tracks_explicit = false;
+                }
+            }
+        }
     }
 
-    fn row(&self) -> DownloadItem {
+    fn row_dynamic(&self) -> (f32, Status, String, String, u64) {
         let progress = if self.total == 0 { 0.0 } else { (self.done as f32 / self.total as f32).min(1.0) };
-        let percent = fmt_percent(progress);
         let status = self.status();
         let (speed, detail) = match (&self.state, status) {
             (State::Running(job), Status::Downloading) => {
@@ -378,6 +464,108 @@ impl Item {
             _ => (String::new(), "Paused".into()),
         };
         let displayed_done = if self.approx && self.total > 0 { self.done.min(self.total) } else { self.done };
+        (progress, status, speed, detail, displayed_done)
+    }
+
+    /// Build a `DownloadItem` reusing cached static metadata (`kind`, `name`, `display_name`,
+    /// `ext`, `duration`, `quality`) and formatted `total`/`downloaded`/`percent` `SharedString`s
+    /// so active 120 ms ticks avoid redundant string allocations and filename re-parsing.
+    fn row_mut(&mut self) -> DownloadItem {
+        let (progress, status, speed, detail, displayed_done) = self.row_dynamic();
+        let path_ext = self
+            .path
+            .as_deref()
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+            .unwrap_or("");
+        if !self.row_cache.initialized
+            || self.row_cache.name_key != self.name
+            || self.row_cache.path_ext_key != path_ext
+            || self.row_cache.video_quality_key != self.video_quality
+        {
+            let kind = self.file_kind();
+            let ext = item_ext_badge(&self.name, self.path.as_deref());
+            let display_name = if !ext.is_empty()
+                && let Some((stem, suffix)) = self.name.rsplit_once('.')
+                && !stem.is_empty()
+                && suffix.eq_ignore_ascii_case(&ext)
+            {
+                SharedString::from(stem)
+            } else {
+                SharedString::from(self.name.as_str())
+            };
+            self.row_cache.name_key.clone_from(&self.name);
+            self.row_cache.path_ext_key.clear();
+            self.row_cache.path_ext_key.push_str(path_ext);
+            self.row_cache.video_quality_key = self.video_quality;
+            self.row_cache.kind = kind;
+            self.row_cache.name = SharedString::from(self.name.as_str());
+            self.row_cache.display_name = display_name;
+            self.row_cache.ext = SharedString::from(ext);
+        }
+        let total_key = (self.total, self.approx);
+        if !self.row_cache.initialized || self.row_cache.total_key != total_key {
+            self.row_cache.total_key = total_key;
+            self.row_cache.total_str = if self.total > 0 {
+                if self.approx {
+                    SharedString::from(format!("~{}", fmt_size(self.total)))
+                } else {
+                    SharedString::from(fmt_size(self.total))
+                }
+            } else {
+                SharedString::new()
+            };
+        }
+        let done_key = (displayed_done, self.total == 0 && self.done == 0);
+        if !self.row_cache.initialized || self.row_cache.done_key != done_key {
+            self.row_cache.done_key = done_key;
+            self.row_cache.done_str = if done_key.1 {
+                SharedString::from("Unknown size")
+            } else {
+                SharedString::from(fmt_size(displayed_done))
+            };
+        }
+        let pct_bp = (progress * 10_000.0).round() as i32;
+        if !self.row_cache.initialized || self.row_cache.pct_bp != pct_bp {
+            self.row_cache.pct_bp = pct_bp;
+            self.row_cache.pct_str = SharedString::from(fmt_percent(progress));
+        }
+        if !self.row_cache.initialized || self.row_cache.dur_src != self.duration {
+            self.row_cache.dur_src.clone_from(&self.duration);
+            self.row_cache.dur_str = SharedString::from(self.duration.as_str());
+        }
+        if !self.row_cache.initialized || self.row_cache.qual_src != self.quality {
+            self.row_cache.qual_src.clone_from(&self.quality);
+            self.row_cache.qual_str = SharedString::from(self.quality.as_str());
+        }
+        self.row_cache.initialized = true;
+
+        let kind = self.row_cache.kind;
+        let can_preview = kind == FileKind::Video
+            && matches!(status, Status::Downloading | Status::Paused)
+            && self.playable_prefix;
+        DownloadItem {
+            id: self.id,
+            name: self.row_cache.name.clone(),
+            display_name: self.row_cache.display_name.clone(),
+            kind,
+            status,
+            progress,
+            percent: self.row_cache.pct_str.clone(),
+            downloaded: self.row_cache.done_str.clone(),
+            total: self.row_cache.total_str.clone(),
+            speed: speed.into(),
+            detail: detail.into(),
+            thumbnail: self.thumb_image.clone().unwrap_or_default(),
+            duration: self.row_cache.dur_str.clone(),
+            ext: self.row_cache.ext.clone(),
+            quality: self.row_cache.qual_str.clone(),
+            can_preview,
+        }
+    }
+
+    fn row(&self) -> DownloadItem {
+        let (progress, status, speed, detail, displayed_done) = self.row_dynamic();
         let kind = self.file_kind();
         let ext = item_ext_badge(&self.name, self.path.as_deref());
         let display_name = if !ext.is_empty()
@@ -389,6 +577,9 @@ impl Item {
         } else {
             self.name.clone()
         };
+        let can_preview = kind == FileKind::Video
+            && matches!(status, Status::Downloading | Status::Paused)
+            && self.playable_prefix;
         DownloadItem {
             id: self.id,
             name: self.name.as_str().into(),
@@ -396,7 +587,7 @@ impl Item {
             kind,
             status,
             progress,
-            percent: percent.into(),
+            percent: fmt_percent(progress).into(),
             downloaded: if self.total == 0 && self.done == 0 { "Unknown size".into() } else { fmt_size(displayed_done).into() },
             total: if self.total > 0 {
                 if self.approx { format!("~{}", fmt_size(self.total)).into() } else { fmt_size(self.total).into() }
@@ -409,6 +600,7 @@ impl Item {
             duration: self.duration.as_str().into(),
             ext: ext.into(),
             quality: self.quality.as_str().into(),
+            can_preview,
         }
     }
 
@@ -433,28 +625,48 @@ impl Item {
             video_prefs: self.video_prefs.clone(),
             duration: (!self.duration.is_empty()).then(|| self.duration.clone()),
             quality: (!self.quality.is_empty()).then(|| self.quality.clone()),
+            temp_tracks: if matches!(self.state, State::Done { .. }) {
+                None
+            } else if self.temp_tracks_explicit || !self.temp_tracks.is_empty() {
+                Some(self.temp_tracks.clone())
+            } else {
+                None
+            },
         }
     }
 
     fn from_saved(s: Saved) -> Self {
         let path = s.path.map(PathBuf::from);
-        let (mut done, mut total) = (s.done, s.total);
-        if !s.complete {
-            let saved = path
-                .as_deref()
-                .and_then(|p| engine::saved_progress(p).or_else(|| ytdlp::saved_progress(p)));
-            if let Some((d, t)) = saved {
-                (done, total) = (d, t);
-            }
-        }
+        let temp_tracks_explicit = !s.complete && s.temp_tracks.is_some();
+        let temp_tracks = if s.complete {
+            Vec::new()
+        } else if let Some(raw_tracks) = s.temp_tracks
+            && let Some(ref dest) = path
+            && let Some(parent) = dest.parent()
+        {
+            raw_tracks
+                .into_iter()
+                .filter_map(|raw| {
+                    let p = PathBuf::from(&raw);
+                    if p.is_absolute() {
+                        ytdlp::owned_temp_track_name(dest, &p)
+                    } else {
+                        ytdlp::owned_temp_track_name(dest, &parent.join(&raw))
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let reconciled = s.complete || path.is_none();
         Item {
             id: s.id,
             name: s.name,
             dir: PathBuf::from(s.dir),
             path,
-            total,
+            total: s.total,
             approx: false,
-            done,
+            done: s.done,
             conns: s.connections,
             video_quality: s.video_quality,
             video_format: s.video_format,
@@ -462,6 +674,14 @@ impl Item {
             video_pre_extract: None,
             video_thumb: None,
             thumb_image: None,
+            thumb_partial_stage: 0,
+            remote_thumb_failed: false,
+            playable_prefix: false,
+            temp_tracks,
+            temp_tracks_explicit,
+            reconcile_gen: 0,
+            reconciled,
+            thumb_gen: 0,
             duration: s.duration.unwrap_or_default(),
             quality: s.quality.unwrap_or_default(),
             state: if s.complete { State::Done { at: s.finished.unwrap_or_else(now_secs) } } else { State::Paused },
@@ -477,22 +697,214 @@ impl Item {
             eta: EtaClock::default(),
             samples: VecDeque::new(),
             video_fallback_tried: false,
+            row_cache: RowCache::default(),
         }
     }
 }
 
-/// When a global speed cap is active and saturated, lock displayed speeds cleanly onto
-/// the exact cap (or proportional shares of it) so chunk quantization doesn't bounce
-/// the speed readout by +/- 1-2 KB/s.
-fn stabilize_capped_speeds(items: &mut [Item], now: Instant, cap_bps: u64) {
+fn filter_new_playlist_entries(
+    existing_items: &[Item],
+    selected: Vec<ytdlp::PlaylistEntry>,
+) -> Vec<ytdlp::PlaylistEntry> {
+    let mut existing_urls: HashSet<&str> = HashSet::new();
+    let mut existing_keys: HashSet<String> = HashSet::new();
+    for it in existing_items {
+        if matches!(it.state, State::Done { .. }) {
+            continue;
+        }
+        existing_urls.insert(it.url.as_str());
+        if ytdlp::is_video_url(&it.url) {
+            existing_keys.insert(ytdlp::dedupe_key(&it.url));
+        }
+    }
+    let mut batch_urls: HashSet<String> = HashSet::with_capacity(selected.len());
+    let mut to_add = Vec::with_capacity(selected.len());
+    for entry in selected {
+        let key = ytdlp::dedupe_key(&entry.url);
+        let is_video = ytdlp::is_video_url(&entry.url);
+        if existing_urls.contains(entry.url.as_str())
+            || batch_urls.contains(&entry.url)
+            || existing_keys.contains(&key)
+        {
+            continue;
+        }
+        batch_urls.insert(entry.url.clone());
+        if is_video {
+            existing_keys.insert(key);
+        }
+        to_add.push(entry);
+    }
+    to_add
+}
+
+struct StartupReconcileTarget {
+    id: i32,
+    expected_gen: u64,
+    path: PathBuf,
+    url: String,
+    temp_tracks: Vec<String>,
+    temp_tracks_explicit: bool,
+    is_video: bool,
+    is_media_download: bool,
+}
+
+impl StartupReconcileTarget {
+    fn ownership(&self) -> ytdlp::TrackOwnership<'_> {
+        if self.temp_tracks_explicit || !self.temp_tracks.is_empty() {
+            ytdlp::TrackOwnership::Explicit(&self.temp_tracks)
+        } else {
+            ytdlp::TrackOwnership::Legacy
+        }
+    }
+}
+
+struct StartupReconcileUpdate {
+    id: i32,
+    expected_gen: u64,
+    expected_path: PathBuf,
+    progress: Option<(u64, Option<u64>)>,
+    playable_prefix: bool,
+}
+
+fn collect_startup_reconcile_targets(items: &[Item]) -> Vec<StartupReconcileTarget> {
+    items
+        .iter()
+        .filter(|it| matches!(it.state, State::Paused))
+        .filter_map(|it| {
+            let path = it.path.clone()?;
+            Some(StartupReconcileTarget {
+                id: it.id,
+                expected_gen: it.reconcile_gen,
+                path,
+                url: it.url.clone(),
+                temp_tracks: it.temp_tracks.clone(),
+                temp_tracks_explicit: it.temp_tracks_explicit,
+                is_video: it.file_kind() == FileKind::Video,
+                is_media_download: it.video_quality.is_some() || it.temp_tracks_explicit || !it.temp_tracks.is_empty(),
+            })
+        })
+        .collect()
+}
+
+fn collect_startup_reconcile_targets_for_ids(items: &[Item], ids: &[i32]) -> Vec<StartupReconcileTarget> {
+    let want: HashSet<i32> = ids.iter().copied().collect();
+    items
+        .iter()
+        .filter(|it| want.contains(&it.id) && matches!(it.state, State::Paused))
+        .filter_map(|it| {
+            let path = it.path.clone()?;
+            Some(StartupReconcileTarget {
+                id: it.id,
+                expected_gen: it.reconcile_gen,
+                path,
+                url: it.url.clone(),
+                temp_tracks: it.temp_tracks.clone(),
+                temp_tracks_explicit: it.temp_tracks_explicit,
+                is_video: it.file_kind() == FileKind::Video,
+                is_media_download: it.video_quality.is_some() || it.temp_tracks_explicit || !it.temp_tracks.is_empty(),
+            })
+        })
+        .collect()
+}
+
+fn run_startup_reconcile_with_indexes(
+    targets: Vec<StartupReconcileTarget>,
+    dir_indexes: &mut HashMap<PathBuf, Arc<ytdlp::DirTrackIndex>>,
+) -> Vec<StartupReconcileUpdate> {
+    let mut out = Vec::with_capacity(targets.len());
+    for t in targets {
+        let ownership = t.ownership();
+        let need_dir_index = matches!(ownership, ytdlp::TrackOwnership::Legacy) && (t.is_video || t.is_media_download);
+        let dir_key = if need_dir_index { t.path.parent().map(std::path::Path::to_path_buf) } else { None };
+        if let Some(ref parent) = dir_key {
+            dir_indexes
+                .entry(parent.clone())
+                .or_insert_with(|| Arc::new(ytdlp::DirTrackIndex::scan(parent)));
+        }
+        let dir_index = dir_key.as_ref().and_then(|k| dir_indexes.get(k)).map(Arc::as_ref);
+
+        let dest_progress = if !matches!(ownership, ytdlp::TrackOwnership::Legacy)
+            || ytdlp::dest_metadata_contradicts(&t.path, Some(&t.url))
+        {
+            None
+        } else {
+            engine::saved_progress(&t.path)
+                .map(|(d, tot)| (d, (tot > 0).then_some(tot)))
+                .or_else(|| ytdlp::saved_hls_progress_opt(&t.path))
+        };
+        let progress = dest_progress.or_else(|| {
+            if t.is_video || t.is_media_download {
+                ytdlp::saved_multi_track_progress_indexed(&t.path, ownership, Some(&t.url), dir_index)
+            } else {
+                None
+            }
+        });
+
+        let playable_prefix = if t.is_video {
+            preview::has_playable_paused_video_owned(&t.path, ownership, Some(&t.url), dir_index)
+        } else {
+            false
+        };
+        out.push(StartupReconcileUpdate {
+            id: t.id,
+            expected_gen: t.expected_gen,
+            expected_path: t.path,
+            progress,
+            playable_prefix,
+        });
+    }
+    out
+}
+
+fn run_startup_reconcile(targets: Vec<StartupReconcileTarget>) -> Vec<StartupReconcileUpdate> {
+    let mut dir_indexes: HashMap<PathBuf, Arc<ytdlp::DirTrackIndex>> = HashMap::new();
+    run_startup_reconcile_with_indexes(targets, &mut dir_indexes)
+}
+
+fn apply_startup_reconcile_to_item(it: &mut Item, upd: &StartupReconcileUpdate) -> (bool, bool) {
+    if it.id != upd.id
+        || it.reconcile_gen != upd.expected_gen
+        || !matches!(it.state, State::Paused)
+        || it.path.as_deref() != Some(upd.expected_path.as_path())
+    {
+        return (false, false);
+    }
+    it.reconciled = true;
+    let mut row_changed = false;
+    let mut progress_changed = false;
+    if let Some((done, maybe_total)) = upd.progress {
+        let next_total = match maybe_total {
+            Some(t) if t > 0 => t.max(done),
+            _ if it.total > 0 => it.total.max(done),
+            _ => 0,
+        };
+        if it.done != done || it.total != next_total {
+            it.done = done;
+            it.total = next_total;
+            row_changed = true;
+            progress_changed = true;
+        }
+    }
+    let playable = it.file_kind() == FileKind::Video && upd.playable_prefix;
+    if it.playable_prefix != playable {
+        it.playable_prefix = playable;
+        row_changed = true;
+    }
+    (row_changed, progress_changed)
+}
+
+/// O(K) variant of [`stabilize_capped_speeds`] that inspects only `running_indices`
+/// instead of scanning the entire download history on every 120 ms tick.
+fn stabilize_capped_speeds_indexed(items: &mut [Item], running_indices: &[usize], now: Instant, cap_bps: u64) {
     if cap_bps == 0 {
-        for it in items.iter_mut() {
-            it.cap_locked = false;
+        for &idx in running_indices {
+            items[idx].cap_locked = false;
         }
         return;
     }
-    let mut active = Vec::new();
-    for (idx, it) in items.iter_mut().enumerate() {
+    let mut active = Vec::with_capacity(running_indices.len());
+    for &idx in running_indices {
+        let it = &mut items[idx];
         let transferring = match &it.state {
             State::Running(j) if !j.pausing => !matches!(
                 j.phase.as_ref().map(|p| p.stage()),
@@ -542,6 +954,15 @@ fn stabilize_capped_speeds(items: &mut [Item], now: Instant, cap_bps: u64) {
             items[i].speed = items[i].raw_speed * (cap / sum_raw);
         }
     }
+}
+
+/// When a global speed cap is active and saturated, lock displayed speeds cleanly onto
+/// the exact cap (or proportional shares of it) so chunk quantization doesn't bounce
+/// the speed readout by +/- 1-2 KB/s.
+#[cfg(test)]
+fn stabilize_capped_speeds(items: &mut [Item], now: Instant, cap_bps: u64) {
+    let all_indices: Vec<usize> = (0..items.len()).collect();
+    stabilize_capped_speeds_indexed(items, &all_indices, now, cap_bps);
 }
 
 #[derive(PartialEq, Clone, Copy, Debug)]
@@ -621,27 +1042,41 @@ impl ToolEntry {
 struct PersistState {
     history: Option<Vec<Saved>>,
     settings: Option<Settings>,
+    invalidate_cache: bool,
     in_flight: bool,
     closed: bool,
 }
 
 /// Serialized background writer for `downloads.json` and `settings.json`.
-/// Uses latest-wins coalescing on a single worker thread so JSON serialization
-/// and `fsync` stay off the UI thread, an older snapshot can never overwrite a
-/// newer one, and `flush()` / `Drop` drains pending saves cleanly on shutdown.
+/// Uses latest-wins coalescing and dirty-checking on a single worker thread so
+/// unchanged snapshots skip JSON serialization and `fsync`, an older snapshot
+/// can never overwrite a newer one, failed writes are retried rather than cached,
+/// and `flush()` / `Drop` drains pending saves cleanly on shutdown.
 struct PersistQueue {
     shared: Arc<(Mutex<PersistState>, Condvar)>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl PersistQueue {
+    #[cfg(test)]
     fn new(dir: PathBuf, on_error: impl Fn(&'static str) + Send + 'static) -> Self {
+        Self::with_initial(dir, None, None, on_error)
+    }
+
+    fn with_initial(
+        dir: PathBuf,
+        initial_settings: Option<Settings>,
+        initial_history: Option<Vec<Saved>>,
+        on_error: impl Fn(&'static str) + Send + 'static,
+    ) -> Self {
         let shared = Arc::new((Mutex::new(PersistState::default()), Condvar::new()));
         let bg = shared.clone();
         let worker = std::thread::Builder::new()
             .name("sdm-persist".into())
             .spawn(move || {
                 let (lock, cvar) = &*bg;
+                let mut last_persisted_settings = initial_settings;
+                let mut last_persisted_history = initial_history;
                 let mut last_settings_err: Option<Instant> = None;
                 let mut last_history_err: Option<Instant> = None;
                 let report = |last: &mut Option<Instant>, msg: &'static str, err: std::io::Error| {
@@ -652,28 +1087,39 @@ impl PersistQueue {
                     }
                 };
                 loop {
-                    let (settings, history) = {
+                    let (settings, history, invalidate) = {
                         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        while st.history.is_none() && st.settings.is_none() && !st.closed {
+                        while st.history.is_none() && st.settings.is_none() && !st.invalidate_cache && !st.closed {
                             st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
                         }
+                        let invalidate = std::mem::take(&mut st.invalidate_cache);
                         let settings = st.settings.take();
                         let history = st.history.take();
-                        if settings.is_none() && history.is_none() && st.closed {
+                        if !invalidate && settings.is_none() && history.is_none() && st.closed {
                             break;
                         }
                         st.in_flight = true;
-                        (settings, history)
+                        (settings, history, invalidate)
                     };
+                    if invalidate {
+                        last_persisted_settings = None;
+                        last_persisted_history = None;
+                    }
                     if let Some(s) = settings
-                        && let Err(e) = store::save_settings(&dir, &s)
+                        && last_persisted_settings.as_ref() != Some(&s)
                     {
-                        report(&mut last_settings_err, "Couldn't save settings", e);
+                        match store::save_settings(&dir, &s) {
+                            Ok(()) => last_persisted_settings = Some(s),
+                            Err(e) => report(&mut last_settings_err, "Couldn't save settings", e),
+                        }
                     }
                     if let Some(h) = history
-                        && let Err(e) = store::save_history(&dir, &h)
+                        && last_persisted_history.as_ref() != Some(&h)
                     {
-                        report(&mut last_history_err, "Couldn't save download history", e);
+                        match store::save_history(&dir, &h) {
+                            Ok(()) => last_persisted_history = Some(h),
+                            Err(e) => report(&mut last_history_err, "Couldn't save download history", e),
+                        }
                     }
                     let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                     st.in_flight = false;
@@ -706,7 +1152,7 @@ impl PersistQueue {
     fn flush(&self) {
         let (lock, cvar) = &*self.shared;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while st.history.is_some() || st.settings.is_some() || st.in_flight {
+        while st.history.is_some() || st.settings.is_some() || st.invalidate_cache || st.in_flight {
             st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
         }
     }
@@ -717,6 +1163,8 @@ impl PersistQueue {
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         st.history = None;
         st.settings = None;
+        st.invalidate_cache = true;
+        cvar.notify_all();
         while st.in_flight {
             st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
         }
@@ -743,11 +1191,32 @@ struct Ctl {
     client: engine::Client,
     limiter: Arc<RateLimiter>,
     items: Vec<Item>,
+    /// O(1) lookup from download `id` to index in `self.items` / `self.model`.
+    id_to_idx: HashMap<i32, usize>,
+    /// IDs of items currently in `State::Running(_)` (iterated on each 120 ms tick in O(K)).
+    running_ids: Vec<i32>,
     model: Rc<VecModel<DownloadItem>>,
     grouped_model: Rc<VecModel<GroupedSection>>,
+    /// O(1) lookup from download `id` to `(section_idx, row_idx)` inside `grouped_section_models`.
+    grouped_index: HashMap<i32, (usize, usize)>,
+    /// Direct handles to each section's `VecModel<DownloadItem>` (avoids `downcast_ref` and scans).
+    grouped_section_models: Vec<Rc<VecModel<DownloadItem>>>,
+    /// Lightweight item IDs belonging to each grouped section (preserved when collapsed rows are released).
+    grouped_section_item_ids: Vec<Vec<i32>>,
+    /// O(1) lookup from section key to index inside `grouped_model`.
+    grouped_section_keys: HashMap<String, usize>,
+    /// Per-section toggle generation invalidating stale 260 ms post-collapse release timers on rapid toggle.
+    collapse_gen: HashMap<String, u64>,
     group_mode: i32,
     collapsed_groups: HashSet<String>,
     current_page: i32,
+    /// Cached sidebar counters avoiding full-history scans on every 120 ms tick.
+    stats_cache: SidebarCounters,
+    /// Rows modified while `self.background == true`, flushed incrementally on `raise()`.
+    dirty_ui_rows: HashSet<i32>,
+    all_rows_dirty: bool,
+    grouped_dirty: bool,
+    stats_dirty: bool,
     next_id: i32,
     cfg: Config,
     persist: PersistQueue,
@@ -758,6 +1227,7 @@ struct Ctl {
     update_progress_timer: Timer,
     tool_progress_timer: Timer,
     video_inspect_timer: Timer,
+    viewport_timer: Timer,
     tools: [ToolEntry; 3],
     tools_model: Rc<VecModel<ToolItem>>,
     tools_prompted: bool,
@@ -784,6 +1254,11 @@ struct Ctl {
     video_cookies: String,
     ipc: Option<ipc::Server>,
     uninstalling: bool,
+    active_previews: HashMap<i32, CancellationToken>,
+    media_sem: Arc<tokio::sync::Semaphore>,
+    media_scheduler: MediaScheduler,
+    thumbs: ThumbRegistry,
+    delete_guard: PendingFileDeletes,
 }
 
 thread_local! {
@@ -923,10 +1398,7 @@ fn x11_window_id(w: &winit::window::Window) -> Option<u32> {
     }
 }
 
-/// Show, unminimize, and immediately raise `handle` above any active browser
-/// window (using a brief `AlwaysOnTop` pulse and direct X11 activation so
-/// XWayland/Mutter places it in front immediately instead of suppressing focus
-/// behind native Wayland Chrome or leaving a stale startup-notification cursor).
+/// Present the requested window without restarting the controller or its jobs.
 fn present_slint_window<T: slint::ComponentHandle + 'static>(
     handle: &T,
     center_logical: Option<(f32, f32)>,
@@ -942,6 +1414,25 @@ fn present_slint_window_with_startup<T: slint::ComponentHandle + 'static>(
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] startup_id: Option<String>,
 ) {
     let win = handle.window();
+    #[cfg(target_os = "linux")]
+    {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let wayland_focus = win.with_winit_window(|w| {
+            matches!(w.window_handle().ok()?.as_raw(), RawWindowHandle::Wayland(_))
+                .then(|| w.has_focus())
+        }).flatten();
+        // winit cannot detect or undo minimization on Wayland. For an explicit
+        // presentation request, let the compositor place an unfocused window
+        // again. Slint keeps the component and its state across hide/show.
+        if let Some(focused) = wayland_focus {
+            if win.is_visible() && !focused {
+                let _ = handle.hide();
+            }
+            let _ = handle.show();
+            win.request_redraw();
+            return;
+        }
+    }
     if let Some(sz) = center_logical {
         center_slint_window(handle, sz, anchor);
     }
@@ -1136,8 +1627,445 @@ fn thumb_file(thumbs_dir: &std::path::Path, id: i32) -> PathBuf {
     thumbs_dir.join(format!("{id}.png"))
 }
 
-fn delete_thumb_file(data_dir: &std::path::Path, id: i32) {
-    let _ = std::fs::remove_file(data_dir.join("thumbs").join(format!("{id}.png")));
+#[derive(Default)]
+struct ThumbIoState {
+    cleaned_gen: u64,
+}
+
+struct ThumbSlot {
+    gen_id: u64,
+    cancel: CancellationToken,
+    io_lock: Arc<std::sync::Mutex<ThumbIoState>>,
+    /// `false` for newly created downloads until their own PNG is published so a reused
+    /// ID can never read a pre-existing orphaned `<id>.png` before background deletion finishes.
+    allow_existing_cache: bool,
+}
+
+/// Immutable on-disk identity of a regular file captured at the moment deletion is
+/// requested, preventing asynchronous background deletion from ever unlinking a
+/// replacement file (whether created atomically or overwritten in place).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileIdentity {
+    len: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    mtime_sec: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(not(unix))]
+    modified: Option<std::time::SystemTime>,
+}
+
+impl FileIdentity {
+    fn capture(path: &std::path::Path) -> Option<Self> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                len: meta.len(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+                mtime_sec: meta.mtime(),
+                mtime_nsec: meta.mtime_nsec(),
+                ctime_sec: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(Self { len: meta.len(), modified: meta.modified().ok() })
+        }
+    }
+}
+
+struct PendingDeleteTable {
+    gens: HashMap<PathBuf, u64>,
+    locks: HashMap<PathBuf, std::sync::Weak<std::sync::Mutex<()>>>,
+    next_prune_at: usize,
+    next_gen: u64,
+}
+
+impl Default for PendingDeleteTable {
+    fn default() -> Self {
+        Self {
+            gens: HashMap::new(),
+            locks: HashMap::new(),
+            next_prune_at: 256,
+            next_gen: 0,
+        }
+    }
+}
+
+/// Coordinates asynchronous finished-file deletions against destination reuse and
+/// external replacement. Lock order: per-path `Mutex<()>` -> `PendingDeleteTable`.
+#[derive(Clone, Default)]
+struct PendingFileDeletes {
+    inner: Arc<std::sync::Mutex<PendingDeleteTable>>,
+}
+
+impl PendingFileDeletes {
+    fn lock_for(&self, path: &std::path::Path) -> Arc<std::sync::Mutex<()>> {
+        let mut t = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = t.locks.get(path).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        if t.locks.len() >= t.next_prune_at {
+            t.locks.retain(|_, w| w.strong_count() > 0);
+            t.next_prune_at = t.locks.len().saturating_mul(2).max(256);
+        }
+        let fresh = Arc::new(std::sync::Mutex::new(()));
+        t.locks.insert(path.to_path_buf(), Arc::downgrade(&fresh));
+        fresh
+    }
+
+    /// Bind a queued background deletion for `path` to its current on-disk identity.
+    fn queue(&self, path: PathBuf) -> Option<(PathBuf, FileIdentity, u64)> {
+        let ident = FileIdentity::capture(&path)?;
+        let mut t = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        t.next_gen = t.next_gen.wrapping_add(1).max(1);
+        let del_gen = t.next_gen;
+        t.gens.insert(path.clone(), del_gen);
+        Some((path, ident, del_gen))
+    }
+
+    /// Invalidate any pending background deletion for `path` (e.g. when a new download
+    /// claims or writes to that destination).
+    fn protect(&self, path: &std::path::Path) {
+        let lock = self.lock_for(path);
+        let _io = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut t = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        t.gens.remove(path);
+    }
+
+    /// Delete `path` ONLY if this deletion token is still current, no active download
+    /// holds `.part.lock` on `path`, and the on-disk file still matches `expected`.
+    fn remove_if_unchanged(&self, path: &std::path::Path, expected: FileIdentity, del_gen: u64) -> std::io::Result<bool> {
+        let lock = self.lock_for(path);
+        let _io = lock.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let t = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if t.gens.get(path).copied() != Some(del_gen) {
+                return Ok(false);
+            }
+        }
+        if engine::is_locked(path) {
+            return Ok(false);
+        }
+        let Some(current) = FileIdentity::capture(path) else {
+            let mut t = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if t.gens.get(path).copied() == Some(del_gen) {
+                t.gens.remove(path);
+            }
+            return Ok(false);
+        };
+        if current != expected {
+            let mut t = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if t.gens.get(path).copied() == Some(del_gen) {
+                t.gens.remove(path);
+            }
+            return Ok(false);
+        }
+        let res = match std::fs::remove_file(path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        };
+        let mut t = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if t.gens.get(path).copied() == Some(del_gen) {
+            t.gens.remove(path);
+        }
+        res
+    }
+}
+
+struct IoLockTable {
+    map: HashMap<i32, std::sync::Weak<std::sync::Mutex<ThumbIoState>>>,
+    next_prune_at: usize,
+}
+
+impl Default for IoLockTable {
+    fn default() -> Self {
+        Self { map: HashMap::new(), next_prune_at: 256 }
+    }
+}
+
+/// Serializes per-ID thumbnail cancellation, off-UI `<id>.png` deletion, and lock-free-registry
+/// cache publishing so removing a download while FFmpeg/network work is in flight can never
+/// recreate `<id>.png` afterward, reusing an ID can never inherit an orphan, startup orphan
+/// sweeps never race with newly created/reused IDs, and neither the UI thread nor the global
+/// registry mutex ever blocks on disk I/O.
+#[derive(Clone, Default)]
+struct ThumbRegistry {
+    /// Held ONLY for nanosecond HashMap operations — NEVER held during filesystem I/O.
+    inner: Arc<std::sync::Mutex<HashMap<i32, ThumbSlot>>>,
+    /// Shared per-ID I/O locks (weakly held, pruned with a geometric threshold for O(1)
+    /// amortized registration) guaranteeing strict serialization across registration,
+    /// cache writes, deletion, and orphan sweeps.
+    /// Lock ordering: `io_lock` -> `inner` -> `io_locks`.
+    io_locks: Arc<std::sync::Mutex<IoLockTable>>,
+    next_gen: Arc<std::sync::atomic::AtomicU64>,
+}
+
+#[derive(Clone)]
+struct ThumbWriteGate {
+    registry: ThumbRegistry,
+    id: i32,
+    gen_id: u64,
+    cancel: CancellationToken,
+    io_lock: Arc<std::sync::Mutex<ThumbIoState>>,
+    allow_existing_cache: bool,
+}
+
+impl ThumbRegistry {
+    fn io_lock_for(&self, id: i32) -> Arc<std::sync::Mutex<ThumbIoState>> {
+        let mut table = self.io_locks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = table.map.get(&id).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        if table.map.len() >= table.next_prune_at {
+            table.map.retain(|_, w| w.strong_count() > 0);
+            table.next_prune_at = table.map.len().saturating_mul(2).max(256);
+        }
+        let fresh = Arc::new(std::sync::Mutex::new(ThumbIoState::default()));
+        table.map.insert(id, Arc::downgrade(&fresh));
+        fresh
+    }
+
+    fn register_existing(&self, id: i32) -> u64 {
+        let io_lock = self.io_lock_for(id);
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let gen_id = self.next_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let io_lock = map.get(&id).map(|s| Arc::clone(&s.io_lock)).unwrap_or(io_lock);
+        if let Some(old) = map.insert(
+            id,
+            ThumbSlot {
+                gen_id,
+                cancel: CancellationToken::new(),
+                io_lock,
+                allow_existing_cache: true,
+            },
+        ) {
+            old.cancel.cancel();
+        }
+        gen_id
+    }
+
+    fn register_fresh(&self, id: i32, data_dir: &std::path::Path, rt: Option<&tokio::runtime::Handle>) -> u64 {
+        let shared_io = self.io_lock_for(id);
+        let (gen_id, io_lock) = {
+            let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let gen_id = self.next_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let io_lock = map.get(&id).map(|s| Arc::clone(&s.io_lock)).unwrap_or(shared_io);
+            if let Some(old) = map.insert(
+                id,
+                ThumbSlot {
+                    gen_id,
+                    cancel: CancellationToken::new(),
+                    io_lock: Arc::clone(&io_lock),
+                    allow_existing_cache: false,
+                },
+            ) {
+                old.cancel.cancel();
+            }
+            (gen_id, io_lock)
+        };
+        // Delete any pre-existing orphaned `<id>.png` off the UI thread and outside the global lock.
+        let path = thumb_file(&data_dir.join("thumbs"), id);
+        let do_delete = move || {
+            let mut io = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if io.cleaned_gen < gen_id {
+                let _ = std::fs::remove_file(&path);
+                io.cleaned_gen = gen_id;
+            }
+        };
+        if let Some(rt) = rt {
+            rt.spawn_blocking(do_delete);
+        } else {
+            do_delete();
+        }
+        gen_id
+    }
+
+    fn gate_for(&self, id: i32, expected_gen: u64) -> Option<ThumbWriteGate> {
+        let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = map.get(&id)?;
+        if slot.gen_id != expected_gen || slot.cancel.is_cancelled() {
+            return None;
+        }
+        Some(ThumbWriteGate {
+            registry: self.clone(),
+            id,
+            gen_id: expected_gen,
+            cancel: slot.cancel.clone(),
+            io_lock: Arc::clone(&slot.io_lock),
+            allow_existing_cache: slot.allow_existing_cache,
+        })
+    }
+
+    fn invalidate_and_delete(&self, id: i32, data_dir: &std::path::Path, rt: Option<&tokio::runtime::Handle>) {
+        self.invalidate_and_delete_batch(vec![id], data_dir, rt);
+    }
+
+    fn invalidate_and_delete_batch(&self, ids: Vec<i32>, data_dir: &std::path::Path, rt: Option<&tokio::runtime::Handle>) {
+        if ids.is_empty() {
+            return;
+        }
+        let raw_entries: Vec<(i32, u64, Option<Arc<std::sync::Mutex<ThumbIoState>>>)> = {
+            let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::with_capacity(ids.len());
+            for id in ids {
+                let tombstone_gen = self.next_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                let io_lock = map.remove(&id).map(|old| {
+                    old.cancel.cancel();
+                    old.io_lock
+                });
+                out.push((id, tombstone_gen, io_lock));
+            }
+            out
+        };
+        let entries: Vec<(i32, u64, Arc<std::sync::Mutex<ThumbIoState>>)> = raw_entries
+            .into_iter()
+            .map(|(id, tombstone_gen, io_lock)| (id, tombstone_gen, io_lock.unwrap_or_else(|| self.io_lock_for(id))))
+            .collect();
+        let reg = self.clone();
+        let thumbs_dir = data_dir.join("thumbs");
+        let do_delete = move || {
+            for (id, tombstone_gen, io_lock) in entries {
+                let mut io = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let superseded = {
+                    let map = reg.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    map.get(&id).is_some_and(|s| s.gen_id > tombstone_gen && !s.cancel.is_cancelled())
+                };
+                if !superseded {
+                    let _ = std::fs::remove_file(thumb_file(&thumbs_dir, id));
+                    io.cleaned_gen = io.cleaned_gen.max(tombstone_gen);
+                }
+            }
+        };
+        if let Some(rt) = rt {
+            rt.spawn_blocking(do_delete);
+        } else {
+            do_delete();
+        }
+    }
+
+    /// Delete stale orphaned `<id>.png` files in `<data_dir>/thumbs/` that do not belong
+    /// to any registered download. Acquires each candidate ID's shared `io_lock` and
+    /// re-checks the live registry before unlinking so it can never race with newly created
+    /// or reused download IDs.
+    fn cleanup_orphans_sync(&self, data_dir: &std::path::Path) -> usize {
+        let thumbs_dir = data_dir.join("thumbs");
+        let Ok(rd) = std::fs::read_dir(&thumbs_dir) else {
+            return 0;
+        };
+        let mut removed = 0usize;
+        for entry in rd.flatten() {
+            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                continue;
+            }
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(stem) = name.strip_suffix(".png") else {
+                continue;
+            };
+            if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(id) = stem.parse::<i32>() else {
+                continue;
+            };
+            {
+                let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if map.contains_key(&id) {
+                    continue;
+                }
+            }
+            let io_lock = self.io_lock_for(id);
+            let _io = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let still_orphan = {
+                let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                !map.contains_key(&id)
+            };
+            if still_orphan && std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    fn spawn_orphan_cleanup(&self, data_dir: &std::path::Path, rt: &tokio::runtime::Handle) {
+        let reg = self.clone();
+        let dir = data_dir.to_path_buf();
+        rt.spawn_blocking(move || {
+            let _ = reg.cleanup_orphans_sync(&dir);
+        });
+    }
+
+    fn cancel_all(&self) {
+        let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in map.values() {
+            slot.cancel.cancel();
+        }
+    }
+}
+
+impl ThumbWriteGate {
+    fn is_live(&self) -> bool {
+        !self.cancel.is_cancelled()
+    }
+
+    fn allow_existing_cache(&self) -> bool {
+        self.allow_existing_cache
+    }
+
+    fn is_live_in_registry(&self) -> bool {
+        let map = self.registry.inner.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&self.id)
+            .is_some_and(|s| s.gen_id == self.gen_id && !s.cancel.is_cancelled())
+    }
+
+    fn write_png(&self, cache_path: &std::path::Path, png: &[u8]) -> bool {
+        let mut io = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.is_live_in_registry() {
+            return false;
+        }
+        // Global `ThumbRegistry::inner` lock is NOT held during filesystem writes.
+        if let Some(parent) = cache_path.parent() {
+            let _ = store::create_private_dir(parent);
+        }
+        let _ = std::fs::write(cache_path, png);
+        io.cleaned_gen = io.cleaned_gen.max(self.gen_id);
+        let still_live = {
+            let mut map = self.registry.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = map.get_mut(&self.id)
+                && slot.gen_id == self.gen_id
+                && !slot.cancel.is_cancelled()
+            {
+                slot.allow_existing_cache = true;
+                true
+            } else {
+                false
+            }
+        };
+        if !still_live {
+            let _ = std::fs::remove_file(cache_path);
+            return false;
+        }
+        true
+    }
 }
 
 fn thumb_target_size(kind: FileKind) -> (u32, u32) {
@@ -1148,15 +2076,62 @@ fn thumb_target_size(kind: FileKind) -> (u32, u32) {
     }
 }
 
-fn encode_and_cache_thumb(img: image::DynamicImage, kind: FileKind, cache_path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
-    let (tw, th) = thumb_target_size(kind);
-    let resized = img.resize_to_fill(tw, th, image::imageops::FilterType::Triangle);
+fn write_thumb_png(cache_path: &std::path::Path, png: &[u8], gate: Option<&ThumbWriteGate>) -> bool {
+    if let Some(g) = gate {
+        return g.write_png(cache_path, png);
+    }
     if let Some(parent) = cache_path.parent() {
         let _ = store::create_private_dir(parent);
     }
-    let _ = resized.save_with_format(cache_path, image::ImageFormat::Png);
+    let _ = std::fs::write(cache_path, png);
+    true
+}
+
+fn encode_and_cache_thumb(
+    img: image::DynamicImage,
+    kind: FileKind,
+    cache_path: &std::path::Path,
+    gate: Option<&ThumbWriteGate>,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if gate.is_some_and(|g| !g.is_live()) {
+        return None;
+    }
+    let (tw, th) = thumb_target_size(kind);
+    let resized = img.resize_to_fill(tw, th, image::imageops::FilterType::Triangle);
+    let mut png = Vec::new();
+    if resized.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).is_ok() {
+        if !write_thumb_png(cache_path, &png, gate) {
+            return None;
+        }
+    } else if gate.is_some_and(|g| !g.is_live()) {
+        return None;
+    }
     let rgba = resized.to_rgba8();
     Some((rgba.width(), rgba.height(), rgba.into_raw()))
+}
+
+/// Cache a PNG that FFmpeg has already scaled to `thumb_target_size(kind)`, avoiding a
+/// redundant resize and second PNG re-encode in Rust while validating decodability.
+fn cache_prescaled_png(
+    png: &[u8],
+    kind: FileKind,
+    cache_path: &std::path::Path,
+    gate: Option<&ThumbWriteGate>,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if gate.is_some_and(|g| !g.is_live()) {
+        return None;
+    }
+    let img = image::load_from_memory(png).ok()?;
+    let (tw, th) = thumb_target_size(kind);
+    if img.width() == tw && img.height() == th {
+        if !write_thumb_png(cache_path, png, gate) {
+            return None;
+        }
+        let rgba = img.to_rgba8();
+        Some((rgba.width(), rgba.height(), rgba.into_raw()))
+    } else {
+        encode_and_cache_thumb(img, kind, cache_path, gate)
+    }
 }
 
 fn file_ext_lower(path: &std::path::Path) -> String {
@@ -1188,33 +2163,42 @@ fn supports_local_preview(kind: FileKind, name: &str) -> bool {
     }
 }
 
-fn extract_image_preview(path: &std::path::Path, cache_path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
+fn extract_image_preview(
+    path: &std::path::Path,
+    cache_path: &std::path::Path,
+    gate: Option<&ThumbWriteGate>,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if gate.is_some_and(|g| !g.is_live()) {
+        return None;
+    }
     let meta = std::fs::metadata(path).ok()?;
     if meta.len() == 0 || meta.len() > 25 * 1024 * 1024 {
         return None;
     }
     let img = image::open(path).ok()?;
-    encode_and_cache_thumb(img, FileKind::Image, cache_path)
+    encode_and_cache_thumb(img, FileKind::Image, cache_path, gate)
 }
 
-fn extract_pdf_preview(path: &std::path::Path, cache_path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
+fn extract_pdf_preview(
+    path: &std::path::Path,
+    cache_path: &std::path::Path,
+    gate: Option<&ThumbWriteGate>,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if gate.is_some_and(|g| !g.is_live()) {
+        return None;
+    }
     let pdftoppm = tools::find_tool("pdftoppm")?;
     let tmp = tempfile::TempDir::new().ok()?;
     let prefix = tmp.path().join("page");
-    let status = std::process::Command::new(pdftoppm)
-        .args(["-png", "-f", "1", "-l", "1", "-singlefile", "-scale-to", "180"])
+    let mut cmd = std::process::Command::new(pdftoppm);
+    cmd.args(["-png", "-f", "1", "-l", "1", "-singlefile", "-scale-to", "180"])
         .arg(path)
-        .arg(&prefix)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .ok()?;
-    if !status.success() {
-        return None;
-    }
+        .arg(&prefix);
+    let cancel = gate.map(|g| &g.cancel);
+    preview::run_command_with_timeout(cmd, None, Duration::from_secs(5), 64 * 1024, cancel)?;
     let out_png = prefix.with_extension("png");
     let img = image::open(&out_png).ok()?;
-    encode_and_cache_thumb(img, FileKind::Doc, cache_path)
+    encode_and_cache_thumb(img, FileKind::Doc, cache_path, gate)
 }
 
 fn extract_zip_image_entry<R: std::io::Read + std::io::Seek>(
@@ -1231,7 +2215,14 @@ fn extract_zip_image_entry<R: std::io::Read + std::io::Seek>(
     image::load_from_memory(&bytes).ok()
 }
 
-fn extract_epub_cover(path: &std::path::Path, cache_path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
+fn extract_epub_cover(
+    path: &std::path::Path,
+    cache_path: &std::path::Path,
+    gate: Option<&ThumbWriteGate>,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if gate.is_some_and(|g| !g.is_live()) {
+        return None;
+    }
     let file = std::fs::File::open(path).ok()?;
     let mut archive = zip::ZipArchive::new(file).ok()?;
     let mut best_cover: Option<(u8, u64, String)> = None;
@@ -1251,10 +2242,17 @@ fn extract_epub_cover(path: &std::path::Path, cache_path: &std::path::Path) -> O
     }
     let (_, _, cover_name) = best_cover?;
     let img = extract_zip_image_entry(&mut archive, &cover_name)?;
-    encode_and_cache_thumb(img, FileKind::Doc, cache_path)
+    encode_and_cache_thumb(img, FileKind::Doc, cache_path, gate)
 }
 
-fn extract_apk_icon(path: &std::path::Path, cache_path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
+fn extract_apk_icon(
+    path: &std::path::Path,
+    cache_path: &std::path::Path,
+    gate: Option<&ThumbWriteGate>,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if gate.is_some_and(|g| !g.is_live()) {
+        return None;
+    }
     let file = std::fs::File::open(path).ok()?;
     let mut archive = zip::ZipArchive::new(file).ok()?;
     let mut best: Option<(u8, u64, String)> = None;
@@ -1290,32 +2288,49 @@ fn extract_apk_icon(path: &std::path::Path, cache_path: &std::path::Path) -> Opt
     }
     let (_, _, icon_name) = best?;
     let img = extract_zip_image_entry(&mut archive, &icon_name)?;
-    encode_and_cache_thumb(img, FileKind::App, cache_path)
+    encode_and_cache_thumb(img, FileKind::App, cache_path, gate)
 }
 
-fn extract_local_preview(path: &std::path::Path, kind: FileKind, cache_path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
+fn extract_local_preview(
+    path: &std::path::Path,
+    kind: FileKind,
+    cache_path: &std::path::Path,
+    gate: Option<&ThumbWriteGate>,
+) -> Option<(u32, u32, Vec<u8>)> {
     let ext = file_ext_lower(path);
     match kind {
-        FileKind::Video | FileKind::Audio => extract_thumb_with_ffmpeg(path, kind, cache_path),
-        FileKind::Image => extract_image_preview(path, cache_path),
-        FileKind::Doc if ext == "pdf" => extract_pdf_preview(path, cache_path),
-        FileKind::Doc if ext == "epub" => extract_epub_cover(path, cache_path),
-        FileKind::App if ext == "apk" => extract_apk_icon(path, cache_path),
+        FileKind::Video | FileKind::Audio => extract_thumb_with_ffmpeg(path, kind, cache_path, gate),
+        FileKind::Image => extract_image_preview(path, cache_path, gate),
+        FileKind::Doc if ext == "pdf" => extract_pdf_preview(path, cache_path, gate),
+        FileKind::Doc if ext == "epub" => extract_epub_cover(path, cache_path, gate),
+        FileKind::App if ext == "apk" => extract_apk_icon(path, cache_path, gate),
         _ => None,
     }
 }
 
-fn extract_thumb_with_ffmpeg(path: &std::path::Path, kind: FileKind, cache_path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
-    let ffmpeg = tools::find_tool("ffmpeg")?;
-    let mut cmd = std::process::Command::new(ffmpeg);
-    cmd.args(["-v", "error", "-nostdin"]);
-    cmd.arg("-i").arg(path).args(["-map", "0:v:0", "-frames:v", "1", "-an", "-f", "image2pipe", "-vcodec", "png", "-"]);
-    let out = cmd.output().ok()?;
-    if !out.status.success() || out.stdout.is_empty() {
+fn extract_thumb_with_ffmpeg(
+    path: &std::path::Path,
+    kind: FileKind,
+    cache_path: &std::path::Path,
+    gate: Option<&ThumbWriteGate>,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if gate.is_some_and(|g| !g.is_live()) {
         return None;
     }
-    let img = image::load_from_memory(&out.stdout).ok()?;
-    encode_and_cache_thumb(img, kind, cache_path)
+    let ffmpeg = tools::find_tool("ffmpeg").or_else(|| preview::find_in_path("ffmpeg"))?;
+    let (tw, th) = thumb_target_size(kind);
+    let vf = format!("scale={tw}:{th}:force_original_aspect_ratio=increase,crop={tw}:{th}");
+    let mut cmd = std::process::Command::new(ffmpeg);
+    cmd.args(["-v", "error", "-nostdin"])
+        .arg("-i")
+        .arg(path)
+        .args(["-map", "0:v:0", "-frames:v", "1", "-an", "-vf", &vf, "-f", "image2pipe", "-vcodec", "png", "-"]);
+    let cancel = gate.map(|g| &g.cancel);
+    let png = preview::run_command_with_timeout(cmd, None, Duration::from_secs(5), 4 * 1024 * 1024, cancel)?;
+    if png.is_empty() {
+        return None;
+    }
+    cache_prescaled_png(&png, kind, cache_path, gate)
 }
 
 fn quality_label_from_dims(w: u32, h: u32) -> Option<String> {
@@ -1356,19 +2371,20 @@ fn normalize_quality_hint(label: &str) -> String {
     String::new()
 }
 
-fn probe_video_meta_with_ffprobe(path: &std::path::Path) -> (Option<String>, Option<String>) {
-    let Some(ffprobe) = tools::find_tool("ffprobe") else { return (None, None) };
-    let Ok(out) = std::process::Command::new(ffprobe)
-        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-show_entries", "format=duration", "-of", "json"])
-        .arg(path)
-        .output()
-    else {
+fn probe_video_meta_with_ffprobe(
+    path: &std::path::Path,
+    cancel: Option<&CancellationToken>,
+) -> (Option<String>, Option<String>) {
+    let Some(ffprobe) = tools::find_tool("ffprobe").or_else(|| preview::find_in_path("ffprobe")) else {
         return (None, None);
     };
-    if !out.status.success() {
+    let mut cmd = std::process::Command::new(ffprobe);
+    cmd.args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-show_entries", "format=duration", "-of", "json"])
+        .arg(path);
+    let Some(stdout) = preview::run_command_with_timeout(cmd, None, Duration::from_secs(5), 512 * 1024, cancel) else {
         return (None, None);
-    }
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+    };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&stdout) else {
         return (None, None);
     };
     let duration = v
@@ -1385,24 +2401,71 @@ fn probe_video_meta_with_ffprobe(path: &std::path::Path) -> (Option<String>, Opt
     (duration, quality)
 }
 
-async fn load_or_fetch_row_media(
-    client: engine::Client,
-    thumbs_dir: PathBuf,
+const MAX_REMOTE_THUMB_BYTES: usize = 6 * 1024 * 1024;
+
+struct MediaJob {
     id: i32,
+    thumb_gen: u64,
+    gate: ThumbWriteGate,
+    is_done: bool,
     kind: FileKind,
-    local_path: Option<PathBuf>,
+    dest: Option<PathBuf>,
+    url: String,
+    temp_tracks: Vec<String>,
+    temp_tracks_explicit: bool,
     thumb_url: Option<String>,
+    allow_partial_video: bool,
     need_thumb: bool,
     need_meta: bool,
-) -> (Option<(u32, u32, Vec<u8>)>, Option<String>, Option<String>) {
+    /// 0 = currently visible in viewport (expanded), 1 = expanded off-screen, 2 = collapsed or off-page.
+    priority_tier: u8,
+    /// Vertical distance in logical px from the visible viewport (tie-breaker within a tier).
+    viewport_distance: u32,
+}
+
+struct RowMediaUpdate {
+    id: i32,
+    thumb_gen: u64,
+    thumb: Option<(u32, u32, Vec<u8>)>,
+    duration: Option<String>,
+    quality: Option<String>,
+    remote_failed: bool,
+}
+
+async fn load_or_fetch_row_media_uncached(
+    client: engine::Client,
+    thumbs_dir: PathBuf,
+    job: MediaJob,
+    completed_file: bool,
+    dir_index: Option<Arc<ytdlp::DirTrackIndex>>,
+) -> RowMediaUpdate {
+    let id = job.id;
+    let thumb_gen = job.thumb_gen;
+    let gate = job.gate;
+    if !gate.is_live() {
+        return RowMediaUpdate { id, thumb_gen, thumb: None, duration: None, quality: None, remote_failed: false };
+    }
+    let kind = job.kind;
     let cache_path = thumb_file(&thumbs_dir, id);
-    let thumb = if need_thumb {
-        let cached = if cache_path.is_file() {
+    let had_remote_url = job.thumb_url.as_deref().is_some_and(|u| !u.trim().is_empty());
+
+    let thumb = if job.need_thumb {
+        let fetched = if let Some(ref url) = job.thumb_url
+            && !url.trim().is_empty()
+            && let Some(bytes) = ytdlp::fetch_bounded_bytes_cancellable(
+                &client,
+                url,
+                MAX_REMOTE_THUMB_BYTES,
+                Duration::from_secs(8),
+                Some(&gate.cancel),
+            )
+            .await
+        {
             let cp = cache_path.clone();
+            let g = gate.clone();
             tokio::task::spawn_blocking(move || {
-                let img = image::open(&cp).ok()?;
-                let rgba = img.to_rgba8();
-                Some((rgba.width(), rgba.height(), rgba.into_raw()))
+                let img = image::load_from_memory(&bytes).ok()?;
+                encode_and_cache_thumb(img, kind, &cp, Some(&g))
             })
             .await
             .ok()
@@ -1410,61 +2473,720 @@ async fn load_or_fetch_row_media(
         } else {
             None
         };
-        if cached.is_some() {
-            cached
-        } else {
-            let fetched = if let Some(ref url) = thumb_url
-                && !url.trim().is_empty()
+        if fetched.is_some() {
+            fetched
+        } else if completed_file
+            && let Some(ref lp) = job.dest
+        {
+            // Only completed downloads may use unrestricted local-file extraction.
+            let lp = lp.clone();
+            let cp = cache_path.clone();
+            let g = gate.clone();
+            tokio::task::spawn_blocking(move || extract_local_preview(&lp, kind, &cp, Some(&g)))
+                .await
+                .ok()
+                .flatten()
+        } else if kind == FileKind::Video
+            && !job.is_done
+            && job.allow_partial_video
+            && let Some(ref pp) = job.dest
+        {
+            // Incomplete / paused videos always go through ownership-validated resolution,
+            // even if another download later created a file at `job.dest`.
+            let pp = pp.clone();
+            let cp = cache_path.clone();
+            let g = gate.clone();
+            if let Some(png) = preview::extract_partial_video_png_owned_cancellable(
+                pp,
+                job.temp_tracks,
+                job.temp_tracks_explicit,
+                Some(job.url),
+                dir_index,
+                None,
+                Some(g.cancel.clone()),
+            )
+            .await
             {
-                let resp = tokio::time::timeout(Duration::from_secs(8), client.get(url.trim()).send()).await.ok().and_then(|r| r.ok());
-                if let Some(resp) = resp
-                    && resp.status().is_success()
-                    && let Some(bytes) = tokio::time::timeout(Duration::from_secs(8), resp.bytes()).await.ok().and_then(|r| r.ok())
-                    && bytes.len() <= 6 * 1024 * 1024
-                {
-                    let cp = cache_path.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let img = image::load_from_memory(&bytes).ok()?;
-                        encode_and_cache_thumb(img, kind, &cp)
-                    })
-                    .await
-                    .ok()
-                    .flatten()
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            if fetched.is_some() {
-                fetched
-            } else if let Some(ref lp) = local_path
-                && lp.is_file()
-            {
-                let lp = lp.clone();
-                let cp = cache_path.clone();
-                tokio::task::spawn_blocking(move || extract_local_preview(&lp, kind, &cp))
+                tokio::task::spawn_blocking(move || cache_prescaled_png(&png, FileKind::Video, &cp, Some(&g)))
                     .await
                     .ok()
                     .flatten()
             } else {
                 None
             }
+        } else {
+            None
         }
     } else {
         None
     };
 
-    let (duration, quality) = if need_meta && kind == FileKind::Video
-        && let Some(lp) = local_path
-        && lp.is_file()
+    let (duration, quality) = if gate.is_live()
+        && job.need_meta
+        && kind == FileKind::Video
+        && completed_file
+        && let Some(lp) = job.dest
     {
-        tokio::task::spawn_blocking(move || probe_video_meta_with_ffprobe(&lp)).await.ok().unwrap_or((None, None))
+        let cancel = gate.cancel.clone();
+        tokio::task::spawn_blocking(move || probe_video_meta_with_ffprobe(&lp, Some(&cancel)))
+            .await
+            .ok()
+            .unwrap_or((None, None))
     } else {
         (None, None)
     };
 
-    (thumb, duration, quality)
+    let remote_failed = gate.is_live() && job.need_thumb && had_remote_url && thumb.is_none();
+    RowMediaUpdate { id, thumb_gen, thumb, duration, quality, remote_failed }
+}
+
+#[cfg(test)]
+fn prioritize_media_jobs(jobs: &mut Vec<MediaJob>) {
+    // Stable sort prioritizes actual viewport-visible rows first (tier 0), then nearest
+    // expanded off-screen rows (tier 1), and finally collapsed groups / other pages (tier 2).
+    jobs.sort_by_key(|j| (j.priority_tier, j.viewport_distance));
+}
+
+struct PendingMediaEntry {
+    job: MediaJob,
+    seq: u64,
+    version: u64,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct MediaHeapItem {
+    /// Min-heap order via `Reverse`: lowest `(priority_tier, viewport_distance, seq)` pops first.
+    rank: std::cmp::Reverse<(u8, u32, u64)>,
+    key: (i32, u64),
+    version: u64,
+}
+
+impl Ord for MediaHeapItem {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.rank
+            .cmp(&other.rank)
+            .then_with(|| other.key.cmp(&self.key))
+            .then_with(|| other.version.cmp(&self.version))
+    }
+}
+
+impl PartialOrd for MediaHeapItem {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn merge_media_job(existing: &mut MediaJob, incoming: MediaJob) {
+    let old_rank = (existing.priority_tier, existing.viewport_distance);
+    let new_rank = (incoming.priority_tier, incoming.viewport_distance);
+    if new_rank < old_rank {
+        existing.priority_tier = incoming.priority_tier;
+        existing.viewport_distance = incoming.viewport_distance;
+    }
+    existing.need_thumb |= incoming.need_thumb;
+    existing.need_meta |= incoming.need_meta;
+    existing.allow_partial_video |= incoming.allow_partial_video;
+    existing.is_done |= incoming.is_done;
+    if incoming.dest.is_some() {
+        existing.dest = incoming.dest;
+    }
+    if incoming.thumb_url.is_some() {
+        existing.thumb_url = incoming.thumb_url;
+    }
+    if !incoming.temp_tracks.is_empty() || incoming.temp_tracks_explicit {
+        existing.temp_tracks = incoming.temp_tracks;
+        existing.temp_tracks_explicit = incoming.temp_tracks_explicit;
+    }
+}
+
+#[derive(Default)]
+struct MediaQueueState {
+    /// Fast local cache-check lane (independent of slow network/FFmpeg workers).
+    cache_pending: HashMap<(i32, u64), PendingMediaEntry>,
+    cache_heap: std::collections::BinaryHeap<MediaHeapItem>,
+    /// Slow network / FFmpeg / FFprobe lane (bounded by 3 workers + `media_sem`).
+    pending: HashMap<(i32, u64), PendingMediaEntry>,
+    pending_heap: std::collections::BinaryHeap<MediaHeapItem>,
+    /// Jobs currently executing in either lane (preventing duplicate concurrent work).
+    in_flight: HashSet<(i32, u64)>,
+    /// Updated requirements arriving while a job for `(id, thumb_gen)` is already in flight
+    /// (e.g. a download completes while its remote thumbnail fetch is still running).
+    deferred: HashMap<(i32, u64), MediaJob>,
+    next_seq: u64,
+    next_ver: u64,
+    /// Cached legacy folder scans shared across paused-video thumbnail jobs.
+    dir_indexes: HashMap<PathBuf, Arc<ytdlp::DirTrackIndex>>,
+    /// Latest viewport/page/collapsed priority snapshot so newly enqueued jobs inherit it.
+    latest_priorities: Option<HashMap<i32, (u8, u32)>>,
+    started: bool,
+}
+
+impl MediaQueueState {
+    fn alloc_seq(&mut self) -> u64 {
+        let s = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        s
+    }
+
+    fn alloc_ver(&mut self) -> u64 {
+        self.next_ver = self.next_ver.wrapping_add(1);
+        self.next_ver
+    }
+
+    fn push_cache_job(&mut self, mut job: MediaJob) {
+        if !job.gate.is_live() {
+            return;
+        }
+        if let Some(ref latest) = self.latest_priorities {
+            let (tier, dist) = latest.get(&job.id).copied().unwrap_or((job.priority_tier, job.viewport_distance));
+            job.priority_tier = tier;
+            job.viewport_distance = dist;
+        }
+        let key = (job.id, job.thumb_gen);
+        let ver = self.alloc_ver();
+        if let Some(existing) = self.cache_pending.get_mut(&key) {
+            merge_media_job(&mut existing.job, job);
+            existing.version = ver;
+            let rank = std::cmp::Reverse((existing.job.priority_tier, existing.job.viewport_distance, existing.seq));
+            self.cache_heap.push(MediaHeapItem { rank, key, version: ver });
+        } else {
+            let seq = self.alloc_seq();
+            let rank = std::cmp::Reverse((job.priority_tier, job.viewport_distance, seq));
+            self.cache_pending.insert(key, PendingMediaEntry { job, seq, version: ver });
+            self.cache_heap.push(MediaHeapItem { rank, key, version: ver });
+        }
+    }
+
+    fn push_slow_job(&mut self, mut job: MediaJob) {
+        if !job.gate.is_live() {
+            return;
+        }
+        if let Some(ref latest) = self.latest_priorities {
+            let (tier, dist) = latest.get(&job.id).copied().unwrap_or((job.priority_tier, job.viewport_distance));
+            job.priority_tier = tier;
+            job.viewport_distance = dist;
+        }
+        let key = (job.id, job.thumb_gen);
+        let ver = self.alloc_ver();
+        if let Some(existing) = self.pending.get_mut(&key) {
+            merge_media_job(&mut existing.job, job);
+            existing.version = ver;
+            let rank = std::cmp::Reverse((existing.job.priority_tier, existing.job.viewport_distance, existing.seq));
+            self.pending_heap.push(MediaHeapItem { rank, key, version: ver });
+        } else {
+            let seq = self.alloc_seq();
+            let rank = std::cmp::Reverse((job.priority_tier, job.viewport_distance, seq));
+            self.pending.insert(key, PendingMediaEntry { job, seq, version: ver });
+            self.pending_heap.push(MediaHeapItem { rank, key, version: ver });
+        }
+    }
+
+    fn pop_next_cache(&mut self) -> Option<((i32, u64), MediaJob)> {
+        while let Some(item) = self.cache_heap.pop() {
+            let matches = self
+                .cache_pending
+                .get(&item.key)
+                .is_some_and(|e| e.version == item.version);
+            if !matches {
+                continue;
+            }
+            let Some(entry) = self.cache_pending.remove(&item.key) else { continue };
+            if !entry.job.gate.is_live() {
+                continue;
+            }
+            self.in_flight.insert(item.key);
+            return Some((item.key, entry.job));
+        }
+        None
+    }
+
+    fn pop_next_slow(&mut self) -> Option<((i32, u64), MediaJob)> {
+        while let Some(item) = self.pending_heap.pop() {
+            let matches = self
+                .pending
+                .get(&item.key)
+                .is_some_and(|e| e.version == item.version);
+            if !matches {
+                continue;
+            }
+            let Some(entry) = self.pending.remove(&item.key) else { continue };
+            if !entry.job.gate.is_live() {
+                continue;
+            }
+            self.in_flight.insert(item.key);
+            return Some((item.key, entry.job));
+        }
+        None
+    }
+
+    /// Finish an in-flight job and schedule any deferred requirements that arrived while it
+    /// was running (subtracting work already completed so successful thumbnail fetches are
+    /// never repeated and failed remote fetches fall back to local extraction on completion).
+    fn complete_in_flight(
+        &mut self,
+        key: (i32, u64),
+        got_thumb: bool,
+        got_meta_complete: bool,
+        remote_failed: bool,
+    ) -> (bool, bool) {
+        self.in_flight.remove(&key);
+        let Some(mut follow) = self.deferred.remove(&key) else {
+            return (false, false);
+        };
+        if !follow.gate.is_live() {
+            return (false, false);
+        }
+        if got_thumb {
+            follow.need_thumb = false;
+        }
+        if got_meta_complete {
+            follow.need_meta = false;
+        }
+        if remote_failed {
+            // Remote thumbnail already failed; do not re-fetch it — allow local extraction instead.
+            follow.thumb_url = None;
+        }
+        if !follow.need_thumb && !follow.need_meta {
+            return (false, false);
+        }
+        if follow.need_thumb && follow.gate.allow_existing_cache() {
+            self.push_cache_job(follow);
+            (true, false)
+        } else {
+            self.push_slow_job(follow);
+            (false, true)
+        }
+    }
+}
+
+/// Shared, deduplicated, two-lane, dynamically reprioritizable thumbnail/media scheduler:
+/// - **Cache lane**: independent async worker that immediately decodes already-cached PNGs
+///   in viewport priority order without ever blocking behind slow network or FFmpeg work.
+/// - **Slow lane**: 3-worker pool (sharing `media_sem`) for remote fetches, FFmpeg, and FFprobe.
+/// - **O(log N) priority heaps** rebuilt in O(N) on debounced scroll / page / group changes.
+/// - **Deferred requirement coalescing** so download completions arriving while a thumbnail
+///   request is in flight never lose local thumbnail fallback or FFprobe duration/quality.
+#[derive(Clone, Default)]
+struct MediaScheduler {
+    state: Arc<std::sync::Mutex<MediaQueueState>>,
+    cache_notify: Arc<tokio::sync::Notify>,
+    slow_notify: Arc<tokio::sync::Notify>,
+    shutdown: CancellationToken,
+}
+
+struct InFlightGuard {
+    state: Arc<std::sync::Mutex<MediaQueueState>>,
+    key: (i32, u64),
+    finished: bool,
+}
+
+impl InFlightGuard {
+    fn mark_finished(&mut self) {
+        self.finished = true;
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.in_flight.remove(&self.key);
+            st.deferred.remove(&self.key);
+        }
+    }
+}
+
+impl MediaScheduler {
+    fn has_pending(&self) -> bool {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        !st.pending.is_empty() || !st.cache_pending.is_empty()
+    }
+
+    fn stop(&self) {
+        self.shutdown.cancel();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.cache_pending.clear();
+        st.cache_heap.clear();
+        st.pending.clear();
+        st.pending_heap.clear();
+        st.deferred.clear();
+        self.cache_notify.notify_waiters();
+        self.slow_notify.notify_waiters();
+    }
+
+    fn reprioritize(&self, priorities: HashMap<i32, (u8, u32)>) {
+        let (wake_cache, wake_slow) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.cache_pending.retain(|_, entry| entry.job.gate.is_live());
+            st.pending.retain(|_, entry| entry.job.gate.is_live());
+            st.deferred.retain(|_, job| job.gate.is_live());
+
+            let next_ver = st.alloc_ver();
+            let mut cache_items = Vec::with_capacity(st.cache_pending.len());
+            for (&key, entry) in st.cache_pending.iter_mut() {
+                let (tier, dist) = priorities.get(&entry.job.id).copied().unwrap_or((2, u32::MAX));
+                entry.job.priority_tier = tier;
+                entry.job.viewport_distance = dist;
+                entry.version = next_ver;
+                cache_items.push(MediaHeapItem {
+                    rank: std::cmp::Reverse((tier, dist, entry.seq)),
+                    key,
+                    version: next_ver,
+                });
+            }
+            st.cache_heap = std::collections::BinaryHeap::from(cache_items);
+
+            let mut slow_items = Vec::with_capacity(st.pending.len());
+            for (&key, entry) in st.pending.iter_mut() {
+                let (tier, dist) = priorities.get(&entry.job.id).copied().unwrap_or((2, u32::MAX));
+                entry.job.priority_tier = tier;
+                entry.job.viewport_distance = dist;
+                entry.version = next_ver;
+                slow_items.push(MediaHeapItem {
+                    rank: std::cmp::Reverse((tier, dist, entry.seq)),
+                    key,
+                    version: next_ver,
+                });
+            }
+            st.pending_heap = std::collections::BinaryHeap::from(slow_items);
+
+            for job in st.deferred.values_mut() {
+                let (tier, dist) = priorities.get(&job.id).copied().unwrap_or((2, u32::MAX));
+                job.priority_tier = tier;
+                job.viewport_distance = dist;
+            }
+            st.latest_priorities = Some(priorities);
+            (!st.cache_pending.is_empty(), !st.pending.is_empty())
+        };
+        if wake_cache {
+            self.cache_notify.notify_waiters();
+        }
+        if wake_slow {
+            self.slow_notify.notify_waiters();
+        }
+    }
+
+    fn enqueue(
+        &self,
+        rt: &tokio::runtime::Handle,
+        client: engine::Client,
+        sem: Arc<tokio::sync::Semaphore>,
+        thumbs_dir: PathBuf,
+        jobs: Vec<MediaJob>,
+        pre_indexes: Option<Arc<HashMap<PathBuf, Arc<ytdlp::DirTrackIndex>>>>,
+    ) {
+        if jobs.is_empty() && pre_indexes.is_none() {
+            return;
+        }
+        let (start_workers, wake_cache, wake_slow) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref pre) = pre_indexes {
+                for (dir, idx) in pre.iter() {
+                    st.dir_indexes.entry(dir.clone()).or_insert_with(|| Arc::clone(idx));
+                }
+            }
+            for mut job in jobs {
+                if !job.gate.is_live() {
+                    continue;
+                }
+                if let Some(ref latest) = st.latest_priorities {
+                    let (tier, dist) = latest.get(&job.id).copied().unwrap_or((job.priority_tier, job.viewport_distance));
+                    job.priority_tier = tier;
+                    job.viewport_distance = dist;
+                }
+                let key = (job.id, job.thumb_gen);
+                if st.in_flight.contains(&key) {
+                    // Coalesce updated requirements (e.g. download completion + need_meta)
+                    // so they run right after the current in-flight job finishes.
+                    if let Some(existing) = st.deferred.get_mut(&key) {
+                        merge_media_job(existing, job);
+                    } else {
+                        st.deferred.insert(key, job);
+                    }
+                    continue;
+                }
+                if st.cache_pending.contains_key(&key) {
+                    st.push_cache_job(job);
+                } else if st.pending.contains_key(&key) {
+                    st.push_slow_job(job);
+                } else if job.need_thumb && job.gate.allow_existing_cache() {
+                    st.push_cache_job(job);
+                } else {
+                    st.push_slow_job(job);
+                }
+            }
+            let any_queued = !st.cache_pending.is_empty() || !st.pending.is_empty();
+            let start = if !st.started && any_queued && !self.shutdown.is_cancelled() {
+                st.started = true;
+                true
+            } else {
+                false
+            };
+            (start, !st.cache_pending.is_empty(), !st.pending.is_empty())
+        };
+
+        if start_workers {
+            self.spawn_worker_pool(rt, client, sem, thumbs_dir);
+        }
+        if wake_cache {
+            self.cache_notify.notify_waiters();
+        }
+        if wake_slow {
+            self.slow_notify.notify_waiters();
+        }
+    }
+
+    fn spawn_worker_pool(
+        &self,
+        rt: &tokio::runtime::Handle,
+        client: engine::Client,
+        sem: Arc<tokio::sync::Semaphore>,
+        thumbs_dir: PathBuf,
+    ) {
+        const SLOW_WORKERS: usize = 3;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RowMediaUpdate>();
+        // Coalesce completed media updates in small batches (<= 8 items or 30ms window)
+        // so visible thumbnails paint promptly without flooding the UI event loop.
+        rt.spawn(async move {
+            const MAX_BATCH: usize = 8;
+            const FLUSH_WINDOW: Duration = Duration::from_millis(30);
+            while let Some(first) = rx.recv().await {
+                let mut batch = Vec::with_capacity(MAX_BATCH);
+                batch.push(first);
+                let deadline = tokio::time::Instant::now() + FLUSH_WINDOW;
+                while batch.len() < MAX_BATCH {
+                    match tokio::time::timeout_at(deadline, rx.recv()).await {
+                        Ok(Some(upd)) => batch.push(upd),
+                        _ => break,
+                    }
+                }
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_ctl(move |ctl| ctl.on_row_media_batch(batch));
+                });
+            }
+        });
+
+        // 1. Dedicated fast local cache-loading lane (never blocked by slow network or FFmpeg).
+        {
+            let state = Arc::clone(&self.state);
+            let cache_notify = Arc::clone(&self.cache_notify);
+            let slow_notify = Arc::clone(&self.slow_notify);
+            let shutdown = self.shutdown.clone();
+            let thumbs_dir = thumbs_dir.clone();
+            let tx = tx.clone();
+            rt.spawn(async move {
+                loop {
+                    let popped = loop {
+                        if shutdown.is_cancelled() {
+                            return;
+                        }
+                        let notified = cache_notify.notified();
+                        let next_job = {
+                            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                            st.pop_next_cache()
+                        };
+                        if let Some(pair) = next_job {
+                            break pair;
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = shutdown.cancelled() => return,
+                            _ = notified => {}
+                        }
+                    };
+
+                    let (key, mut job) = popped;
+                    let mut guard = InFlightGuard { state: Arc::clone(&state), key, finished: false };
+                    let td = thumbs_dir.clone();
+                    let Ok((job_out, cached_thumb)) = tokio::task::spawn_blocking(move || {
+                        let mut cached: Option<(u32, u32, Vec<u8>)> = None;
+                        if job.need_thumb && job.gate.allow_existing_cache() && job.gate.is_live() {
+                            let cp = thumb_file(&td, job.id);
+                            if cp.is_file()
+                                && let Ok(img) = image::open(&cp)
+                                && job.gate.is_live()
+                            {
+                                let rgba = img.to_rgba8();
+                                cached = Some((rgba.width(), rgba.height(), rgba.into_raw()));
+                                job.need_thumb = false;
+                            }
+                        }
+                        (job, cached)
+                    })
+                    .await
+                    else {
+                        continue;
+                    };
+
+                    let got_thumb = cached_thumb.is_some();
+                    if let Some(thumb) = cached_thumb {
+                        let _ = tx.send(RowMediaUpdate {
+                            id: job_out.id,
+                            thumb_gen: job_out.thumb_gen,
+                            thumb: Some(thumb),
+                            duration: None,
+                            quality: None,
+                            remote_failed: false,
+                        });
+                    }
+
+                    let (wake_cache, wake_slow) = {
+                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.mark_finished();
+                        if (job_out.need_thumb || job_out.need_meta) && job_out.gate.is_live() {
+                            // Cache miss (or still needs ffprobe metadata): merge any deferred
+                            // updates that arrived during the cache probe and forward to slow lane.
+                            let mut next = job_out;
+                            if let Some(mut def) = st.deferred.remove(&key) {
+                                if got_thumb {
+                                    def.need_thumb = false;
+                                }
+                                merge_media_job(&mut next, def);
+                            }
+                            st.in_flight.remove(&key);
+                            if next.need_thumb || next.need_meta {
+                                st.push_slow_job(next);
+                                (false, true)
+                            } else {
+                                (false, false)
+                            }
+                        } else {
+                            st.complete_in_flight(key, got_thumb, false, false)
+                        }
+                    };
+                    if wake_cache {
+                        cache_notify.notify_waiters();
+                    }
+                    if wake_slow {
+                        slow_notify.notify_waiters();
+                    }
+                }
+            });
+        }
+
+        // 2. Three-worker slow lane for remote thumbnail fetches, FFmpeg, and FFprobe.
+        for _ in 0..SLOW_WORKERS {
+            let state = Arc::clone(&self.state);
+            let cache_notify = Arc::clone(&self.cache_notify);
+            let slow_notify = Arc::clone(&self.slow_notify);
+            let shutdown = self.shutdown.clone();
+            let client = client.clone();
+            let sem = Arc::clone(&sem);
+            let thumbs_dir = thumbs_dir.clone();
+            let tx = tx.clone();
+            rt.spawn(async move {
+                loop {
+                    let popped = loop {
+                        if shutdown.is_cancelled() {
+                            return;
+                        }
+                        let notified = slow_notify.notified();
+                        let next_job = {
+                            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                            st.pop_next_slow()
+                        };
+                        if let Some(pair) = next_job {
+                            break pair;
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = shutdown.cancelled() => return,
+                            _ = notified => {}
+                        }
+                    };
+
+                    let (key, job) = popped;
+                    let mut guard = InFlightGuard { state: Arc::clone(&state), key, finished: false };
+                    let permit = tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => return,
+                        p = sem.clone().acquire_owned() => match p {
+                            Ok(p) => p,
+                            Err(_) => return,
+                        }
+                    };
+
+                    let mut got_thumb = false;
+                    let mut got_meta_complete = false;
+                    let mut remote_failed = false;
+
+                    if job.gate.is_live() {
+                        let state_dir = Arc::clone(&state);
+                        let prep = tokio::task::spawn_blocking(move || {
+                            let completed_file = job.is_done && job.dest.as_deref().is_some_and(|p| p.is_file());
+                            let dir_index = if job.need_thumb
+                                && job.kind == FileKind::Video
+                                && !job.is_done
+                                && job.allow_partial_video
+                                && !job.temp_tracks_explicit
+                                && job.temp_tracks.is_empty()
+                                && let Some(parent) = job.dest.as_deref().and_then(std::path::Path::parent)
+                            {
+                                let existing = {
+                                    let st = state_dir.lock().unwrap_or_else(|e| e.into_inner());
+                                    st.dir_indexes.get(parent).cloned()
+                                };
+                                Some(existing.unwrap_or_else(|| {
+                                    let scanned = Arc::new(ytdlp::DirTrackIndex::scan(parent));
+                                    let mut st = state_dir.lock().unwrap_or_else(|e| e.into_inner());
+                                    st.dir_indexes
+                                        .entry(parent.to_path_buf())
+                                        .or_insert_with(|| Arc::clone(&scanned))
+                                        .clone()
+                                }))
+                            } else {
+                                None
+                            };
+                            (job, completed_file, dir_index)
+                        })
+                        .await;
+
+                        if let Ok((job, completed_file, dir_index)) = prep {
+                            let has_source = job.thumb_url.as_deref().is_some_and(|u| !u.trim().is_empty())
+                                || completed_file
+                                || (job.kind == FileKind::Video
+                                    && !job.is_done
+                                    && job.allow_partial_video
+                                    && job.dest.is_some());
+                            if has_source && job.gate.is_live() {
+                                let upd = load_or_fetch_row_media_uncached(
+                                    client.clone(),
+                                    thumbs_dir.clone(),
+                                    job,
+                                    completed_file,
+                                    dir_index,
+                                )
+                                .await;
+                                got_thumb = upd.thumb.is_some();
+                                got_meta_complete = upd.duration.is_some() && upd.quality.is_some();
+                                remote_failed = upd.remote_failed;
+                                if upd.thumb.is_some()
+                                    || upd.duration.is_some()
+                                    || upd.quality.is_some()
+                                    || upd.remote_failed
+                                {
+                                    let _ = tx.send(upd);
+                                }
+                            }
+                        }
+                    }
+
+                    drop(permit);
+                    let (wake_cache, wake_slow) = {
+                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.mark_finished();
+                        st.complete_in_flight(key, got_thumb, got_meta_complete, remote_failed)
+                    };
+                    if wake_cache {
+                        cache_notify.notify_waiters();
+                    }
+                    if wake_slow {
+                        slow_notify.notify_waiters();
+                    }
+                }
+            });
+        }
+    }
 }
 
 fn should_suppress_complete_notification(background: bool, visible: bool, focused: bool, minimized: bool, page: i32) -> bool {
@@ -1567,6 +3289,29 @@ fn dispatch_ipc(msg: ipc::Message, rt: &tokio::runtime::Handle, client: &engine:
 }
 
 
+fn download_row_eq(a: &DownloadItem, b: &DownloadItem) -> bool {
+    // Work around Slint 1.18 `ImageInner::None != ImageInner::None` so unchanged rows
+    // without a thumbnail don't needlessly mutate Slint models on every tick/sync_all.
+    let thumb_eq = (a.thumbnail.size().width == 0 && b.thumbnail.size().width == 0)
+        || a.thumbnail == b.thumbnail;
+    thumb_eq
+        && a.id == b.id
+        && a.status == b.status
+        && a.kind == b.kind
+        && a.progress == b.progress
+        && a.can_preview == b.can_preview
+        && a.percent == b.percent
+        && a.downloaded == b.downloaded
+        && a.total == b.total
+        && a.speed == b.speed
+        && a.detail == b.detail
+        && a.name == b.name
+        && a.display_name == b.display_name
+        && a.ext == b.ext
+        && a.duration == b.duration
+        && a.quality == b.quality
+}
+
 impl Ctl {
     fn toast(&self, msg: &str) {
         if let Some(ui) = self.ui.upgrade() {
@@ -1589,37 +3334,112 @@ impl Ctl {
     }
 
     fn idx(&self, id: i32) -> Option<usize> {
-        self.items.iter().position(|i| i.id == id)
+        self.id_to_idx.get(&id).copied()
     }
 
-    fn sync_row(&self, i: usize) {
-        let row = self.items[i].row();
+    fn rebuild_item_index(&mut self) {
+        self.id_to_idx.clear();
+        self.id_to_idx.reserve(self.items.len());
+        self.running_ids.clear();
+        let mut stats = SidebarCounters::default();
+        stats.total = self.items.len() as i32;
+        for (idx, it) in self.items.iter().enumerate() {
+            self.id_to_idx.insert(it.id, idx);
+            if it.job().is_some() {
+                self.running_ids.push(it.id);
+            }
+            stats.counts[category_idx(it.file_kind())] += 1;
+            match it.status() {
+                Status::Downloading => stats.active += 1,
+                Status::Done => stats.done += 1,
+                _ => {}
+            }
+        }
+        self.stats_cache = stats;
+    }
+
+    fn mark_running(&mut self, id: i32) {
+        if !self.running_ids.contains(&id) {
+            self.running_ids.push(id);
+        }
+    }
+
+    fn unmark_running(&mut self, id: i32) {
+        if let Some(pos) = self.running_ids.iter().position(|&x| x == id) {
+            self.running_ids.swap_remove(pos);
+        }
+    }
+
+    fn recompute_stats_cache(&mut self) -> f64 {
+        let mut stats = SidebarCounters { total: self.items.len() as i32, ..Default::default() };
+        let mut speed = 0.0;
+        for it in &self.items {
+            stats.counts[category_idx(it.file_kind())] += 1;
+            match it.status() {
+                Status::Downloading => {
+                    speed += it.speed;
+                    stats.active += 1;
+                }
+                Status::Done => stats.done += 1,
+                _ => {}
+            }
+        }
+        self.stats_cache = stats;
+        speed
+    }
+
+    fn push_stats_to_ui(&mut self, speed: f64) {
+        if self.background {
+            self.stats_dirty = true;
+            return;
+        }
+        self.stats_dirty = false;
+        if let Some(ui) = self.ui.upgrade() {
+            let s = self.stats_cache;
+            ui.set_total_speed(fmt_speed(speed).into());
+            ui.set_active_count(s.active);
+            ui.set_done_count(s.done);
+            ui.set_count_all(s.total);
+            ui.set_count_video(s.counts[0]);
+            ui.set_count_audio(s.counts[1]);
+            ui.set_count_archive(s.counts[2]);
+            ui.set_count_doc(s.counts[3]);
+            ui.set_count_image(s.counts[4]);
+            ui.set_count_app(s.counts[5]);
+            ui.set_count_other(s.counts[6]);
+        }
+    }
+
+    fn sync_row(&mut self, i: usize) {
+        if i >= self.items.len() {
+            return;
+        }
+        if self.background {
+            self.dirty_ui_rows.insert(self.items[i].id);
+            return;
+        }
+        let row = self.items[i].row_mut();
         let prev = self.model.row_data(i);
-        if prev.as_ref() != Some(&row) {
+        if prev.as_ref().is_none_or(|p| !download_row_eq(p, &row)) {
             let kind_changed = prev.as_ref().is_some_and(|p| p.kind != row.kind);
             let done_changed = prev.as_ref().is_some_and(|p| (p.status == Status::Done) != (row.status == Status::Done));
             self.model.set_row_data(i, row.clone());
+            if kind_changed {
+                let speed = self.recompute_stats_cache();
+                self.push_stats_to_ui(speed);
+            }
             if self.group_mode != 0 {
-                if done_changed || (self.group_mode == 1 && kind_changed) {
+                // Invalidate grouped membership whenever completion changes OR when file kind
+                // changes under category grouping or a category-filtered date-grouped page.
+                let grouped_membership_changed = done_changed
+                    || (kind_changed && (self.group_mode == 1 || (self.group_mode == 2 && self.current_page != 0)));
+                if grouped_membership_changed {
                     self.rebuild_grouped();
-                } else {
-                    for s_idx in 0..self.grouped_model.row_count() {
-                        let Some(sec) = self.grouped_model.row_data(s_idx) else { continue };
-                        if self.group_mode == 1 && sec.key != "type:active" && sec.kind != row.kind {
-                            continue;
-                        }
-                        if let Some(vm) = sec.items.as_any().downcast_ref::<VecModel<DownloadItem>>() {
-                            for j in 0..vm.row_count() {
-                                if vm.row_data(j).is_some_and(|it| it.id == row.id) {
-                                    vm.set_row_data(j, row);
-                                    return;
-                                }
-                            }
-                        }
-                        if self.group_mode == 1 && sec.key != "type:active" {
-                            return;
-                        }
-                    }
+                } else if let Some(&(s_idx, r_idx)) = self.grouped_index.get(&row.id)
+                    && let Some(vm) = self.grouped_section_models.get(s_idx)
+                    && r_idx < vm.row_count()
+                {
+                    vm.set_row_data(r_idx, row);
                 }
             }
         }
@@ -1639,7 +3459,49 @@ impl Ctl {
         }
     }
 
-    fn rebuild_grouped(&self) {
+    fn item_section_key(&self, it: &Item, now: u64) -> Option<String> {
+        if self.group_mode == 0 || (self.group_mode == 1 && self.current_page != 0) {
+            return None;
+        }
+        if self.group_mode == 2 {
+            if !self.item_matches_page(it) {
+                return None;
+            }
+            let key = match it.state {
+                State::Done { at } if at > 0 => match now.saturating_sub(at) / 86_400 {
+                    0 => "date:today",
+                    1 => "date:yesterday",
+                    2..=6 => "date:week",
+                    7..=29 => "date:month",
+                    _ => "date:older",
+                },
+                State::Done { .. } => "date:older",
+                _ => "date:active",
+            };
+            return Some(key.into());
+        }
+        if !matches!(it.state, State::Done { .. }) {
+            Some("type:active".into())
+        } else {
+            Some(format!("type:{}", category_label(it.file_kind()).to_lowercase()))
+        }
+    }
+
+    fn row_from_model_or_item(&self, i: usize) -> DownloadItem {
+        self.model.row_data(i).unwrap_or_else(|| self.items[i].row())
+    }
+
+    fn rebuild_grouped(&mut self) {
+        if self.background {
+            self.grouped_dirty = true;
+            return;
+        }
+        self.grouped_dirty = false;
+        self.grouped_index.clear();
+        self.grouped_section_models.clear();
+        self.grouped_section_item_ids.clear();
+        self.grouped_section_keys.clear();
+
         if self.group_mode == 0 || (self.group_mode == 1 && self.current_page != 0) {
             if self.grouped_model.row_count() > 0 {
                 self.grouped_model.set_vec(Vec::new());
@@ -1656,8 +3518,9 @@ impl Ctl {
                 ("date:older", "Older"),
             ];
             let now = now_secs();
+            let mut bucket_ids: [Vec<i32>; 6] = Default::default();
             let mut buckets: [Vec<DownloadItem>; 6] = Default::default();
-            for it in &self.items {
+            for (idx, it) in self.items.iter().enumerate() {
                 if !self.item_matches_page(it) {
                     continue;
                 }
@@ -1672,67 +3535,117 @@ impl Ctl {
                     State::Done { .. } => 5,
                     _ => 0,
                 };
-                buckets[b_idx].push(it.row());
+                bucket_ids[b_idx].push(it.id);
+                if !self.collapsed_groups.contains(DATE_BUCKETS[b_idx].0) {
+                    buckets[b_idx].push(self.row_from_model_or_item(idx));
+                }
             }
             let mut sections = Vec::with_capacity(6);
-            for (idx, group_items) in buckets.into_iter().enumerate() {
-                if group_items.is_empty() {
+            for (b_idx, (ids, group_items)) in bucket_ids.into_iter().zip(buckets.into_iter()).enumerate() {
+                let count = ids.len();
+                if count == 0 {
                     continue;
                 }
-                let (key, label) = DATE_BUCKETS[idx];
+                let (key, label) = DATE_BUCKETS[b_idx];
+                let collapsed = self.collapsed_groups.contains(key);
+                let s_idx = sections.len();
+                if !collapsed {
+                    for (r_idx, row) in group_items.iter().enumerate() {
+                        self.grouped_index.insert(row.id, (s_idx, r_idx));
+                    }
+                }
+                let vm = Rc::new(if collapsed { VecModel::default() } else { VecModel::from(group_items) });
+                self.grouped_section_models.push(vm.clone());
+                self.grouped_section_item_ids.push(ids);
+                self.grouped_section_keys.insert(key.to_string(), s_idx);
                 sections.push(GroupedSection {
                     key: key.into(),
                     is_date: true,
                     kind: FileKind::Other,
                     label: label.into(),
-                    count: group_items.len() as i32,
-                    collapsed: self.collapsed_groups.contains(key),
-                    items: ModelRc::new(VecModel::from(group_items)),
+                    count: count as i32,
+                    collapsed,
+                    items: ModelRc::from(vm),
                 });
             }
             self.grouped_model.set_vec(sections);
             return;
         }
+
+        // Single-pass category bucketing (group_mode == 1) reusing cached `self.model` rows
+        // and keeping collapsed sections empty while preserving lightweight item IDs & counts.
+        let mut active_ids = Vec::new();
+        let mut active_rows = Vec::new();
+        let active_collapsed = self.collapsed_groups.contains("type:active");
+        let mut cat_ids: [Vec<i32>; 7] = Default::default();
+        let mut cat_rows: [Vec<DownloadItem>; 7] = Default::default();
+        let cat_keys: [String; 7] = std::array::from_fn(|k| format!("type:{}", category_label(CATEGORY_ORDER[k]).to_lowercase()));
+        let cat_collapsed: [bool; 7] = std::array::from_fn(|k| self.collapsed_groups.contains(&cat_keys[k]));
+
+        for (idx, it) in self.items.iter().enumerate() {
+            if !matches!(it.state, State::Done { .. }) {
+                active_ids.push(it.id);
+                if !active_collapsed {
+                    active_rows.push(self.row_from_model_or_item(idx));
+                }
+            } else {
+                let k = category_idx(it.file_kind());
+                cat_ids[k].push(it.id);
+                if !cat_collapsed[k] {
+                    cat_rows[k].push(self.row_from_model_or_item(idx));
+                }
+            }
+        }
+
         let mut sections = Vec::with_capacity(8);
-        let active_items: Vec<DownloadItem> = self
-            .items
-            .iter()
-            .filter(|it| !matches!(it.state, State::Done { .. }))
-            .map(Item::row)
-            .collect();
-        if !active_items.is_empty() {
-            let count = active_items.len() as i32;
+        if !active_ids.is_empty() {
+            let active_count = active_ids.len();
+            let s_idx = sections.len();
+            if !active_collapsed {
+                for (r_idx, row) in active_rows.iter().enumerate() {
+                    self.grouped_index.insert(row.id, (s_idx, r_idx));
+                }
+            }
+            let vm = Rc::new(if active_collapsed { VecModel::default() } else { VecModel::from(active_rows) });
+            self.grouped_section_models.push(vm.clone());
+            self.grouped_section_item_ids.push(active_ids);
+            self.grouped_section_keys.insert("type:active".to_string(), s_idx);
             sections.push(GroupedSection {
                 key: "type:active".into(),
                 is_date: true,
                 kind: FileKind::Other,
                 label: "Active".into(),
-                count,
-                collapsed: self.collapsed_groups.contains("type:active"),
-                items: ModelRc::new(VecModel::from(active_items)),
+                count: active_count as i32,
+                collapsed: active_collapsed,
+                items: ModelRc::from(vm),
             });
         }
-        for kind in CATEGORY_ORDER {
-            let group_items: Vec<DownloadItem> = self
-                .items
-                .iter()
-                .filter(|it| matches!(it.state, State::Done { .. }) && it.file_kind() == kind)
-                .map(Item::row)
-                .collect();
-            if group_items.is_empty() {
+        for (k, (ids, group_items)) in cat_ids.into_iter().zip(cat_rows.into_iter()).enumerate() {
+            let count = ids.len();
+            if count == 0 {
                 continue;
             }
-            let count = group_items.len() as i32;
-            let key = format!("type:{}", category_label(kind).to_lowercase());
-            let collapsed = self.collapsed_groups.contains(&key);
+            let kind = CATEGORY_ORDER[k];
+            let key = &cat_keys[k];
+            let collapsed = cat_collapsed[k];
+            let s_idx = sections.len();
+            if !collapsed {
+                for (r_idx, row) in group_items.iter().enumerate() {
+                    self.grouped_index.insert(row.id, (s_idx, r_idx));
+                }
+            }
+            let vm = Rc::new(if collapsed { VecModel::default() } else { VecModel::from(group_items) });
+            self.grouped_section_models.push(vm.clone());
+            self.grouped_section_item_ids.push(ids);
+            self.grouped_section_keys.insert(key.clone(), s_idx);
             sections.push(GroupedSection {
-                key: key.into(),
+                key: key.as_str().into(),
                 is_date: false,
                 kind,
                 label: category_label(kind).into(),
-                count,
+                count: count as i32,
                 collapsed,
-                items: ModelRc::new(VecModel::from(group_items)),
+                items: ModelRc::from(vm),
             });
         }
         self.grouped_model.set_vec(sections);
@@ -1744,8 +3657,45 @@ impl Ctl {
             return;
         }
         self.group_mode = mode;
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_list_scroll_y(0.0);
+        }
         self.rebuild_grouped();
+        self.reprioritize_media_queue();
         self.save_settings();
+    }
+
+    fn schedule_viewport_reprioritize(&mut self) {
+        if !self.media_scheduler.has_pending() {
+            return;
+        }
+        self.viewport_timer
+            .start(TimerMode::SingleShot, Duration::from_millis(50), || {
+                with_ctl(|c| c.reprioritize_media_queue());
+            });
+    }
+
+    fn reprioritize_media_queue(&mut self) {
+        self.viewport_timer.stop();
+        let priorities = self.compute_viewport_priorities();
+        self.media_scheduler.reprioritize(priorities);
+    }
+
+    fn release_collapsed_section(&mut self, key: &str, expected_gen: u64) {
+        if !self.collapsed_groups.contains(key) || self.collapse_gen.get(key) != Some(&expected_gen) {
+            return;
+        }
+        let Some(&s_idx) = self.grouped_section_keys.get(key) else { return };
+        let Some(vm) = self.grouped_section_models.get(s_idx) else { return };
+        if vm.row_count() == 0 {
+            return;
+        }
+        for r_idx in 0..vm.row_count() {
+            if let Some(row) = vm.row_data(r_idx) {
+                self.grouped_index.remove(&row.id);
+            }
+        }
+        vm.set_vec(Vec::new());
     }
 
     fn toggle_group_section(&mut self, key: String) {
@@ -1753,154 +3703,417 @@ impl Ctl {
         if !collapsed {
             self.collapsed_groups.remove(&key);
         }
-        // Update only the toggled section in-place so Slint keeps the Card alive
-        // and animates its height, opacity, and chevron rotation smoothly.
-        for i in 0..self.grouped_model.row_count() {
-            if let Some(mut sec) = self.grouped_model.row_data(i)
-                && sec.key.as_str() == key
+        let next_gen = {
+            let entry = self.collapse_gen.entry(key.clone()).or_insert(0);
+            *entry = entry.wrapping_add(1);
+            *entry
+        };
+        let Some(&s_idx) = self.grouped_section_keys.get(&key) else {
+            self.rebuild_grouped();
+            self.reprioritize_media_queue();
+            return;
+        };
+        let Some(mut sec) = self.grouped_model.row_data(s_idx) else {
+            self.rebuild_grouped();
+            self.reprioritize_media_queue();
+            return;
+        };
+        if collapsed {
+            // Keep existing rows intact while the 240 ms closing animation runs,
+            // then release them once collapsed so hidden groups hold zero visual rows.
+            sec.collapsed = true;
+            self.grouped_model.set_row_data(s_idx, sec);
+            self.reprioritize_media_queue();
+            let k_bg = key;
+            Timer::single_shot(Duration::from_millis(260), move || {
+                with_ctl(move |c| c.release_collapsed_section(&k_bg, next_gen));
+            });
+        } else {
+            // In date-grouped mode, if any preserved member ID crossed a 24-hour date
+            // boundary while collapsed, reconcile all affected date sections and counts
+            // together instead of expanding an empty stale section.
+            let stored_ids = self.grouped_section_item_ids.get(s_idx).cloned().unwrap_or_default();
+            if self.group_mode == 2 {
+                let now = now_secs();
+                let boundary_crossed = stored_ids.iter().any(|&id| {
+                    self.idx(id)
+                        .and_then(|i| self.items.get(i))
+                        .is_none_or(|it| self.item_section_key(it, now).as_deref() != Some(key.as_str()))
+                });
+                if boundary_crossed {
+                    self.rebuild_grouped();
+                    self.reprioritize_media_queue();
+                    let missing: Vec<i32> = stored_ids
+                        .into_iter()
+                        .filter(|&id| {
+                            self.idx(id)
+                                .and_then(|i| self.items.get(i))
+                                .is_some_and(|it| it.thumb_image.is_none())
+                        })
+                        .collect();
+                    if !missing.is_empty() {
+                        self.spawn_media_for_ids(missing);
+                    }
+                    return;
+                }
+            }
+
+            // Restore rows from preserved lightweight section IDs BEFORE starting the
+            // 240 ms opening animation if they were released after a previous collapse.
+            let mut missing_thumbs = Vec::new();
+            if let Some(vm) = self.grouped_section_models.get(s_idx).cloned()
+                && vm.row_count() == 0
             {
-                sec.collapsed = collapsed;
-                self.grouped_model.set_row_data(i, sec);
-                return;
+                let mut rows = Vec::with_capacity(stored_ids.len());
+                for id in stored_ids {
+                    let Some(i) = self.idx(id) else { continue };
+                    let r_idx = rows.len();
+                    let row = self.row_from_model_or_item(i);
+                    self.grouped_index.insert(row.id, (s_idx, r_idx));
+                    if self.items[i].thumb_image.is_none() {
+                        missing_thumbs.push(id);
+                    }
+                    rows.push(row);
+                }
+                vm.set_vec(rows);
+            }
+            sec.collapsed = false;
+            self.grouped_model.set_row_data(s_idx, sec);
+            self.reprioritize_media_queue();
+            if !missing_thumbs.is_empty() {
+                self.spawn_media_for_ids(missing_thumbs);
             }
         }
-        self.rebuild_grouped();
+    }
+
+    /// Compute `(priority_tier, viewport_distance_px)` for items based on actual viewport
+    /// scroll position, window height, active sidebar page, and collapsed sections:
+    /// - Tier 0: expanded row currently intersecting the visible viewport (+ small lookahead)
+    /// - Tier 1: expanded row on the active page currently scrolled off-screen
+    /// - Tier 2: row inside a collapsed section or belonging to another sidebar page
+    fn compute_viewport_priorities(&self) -> HashMap<i32, (u8, u32)> {
+        const ROW_H: f32 = 87.0;
+        const HDR_H: f32 = 38.0;
+        const SEP_H: f32 = 1.0;
+        const GAP_H: f32 = 16.0;
+
+        let (scroll_y, vp_h) = self
+            .ui
+            .upgrade()
+            .map(|u| (u.get_list_scroll_y().max(0.0), u.get_list_viewport_h().max(200.0)))
+            .unwrap_or((0.0, 600.0));
+        let vp_top = (scroll_y - ROW_H).max(0.0);
+        let vp_bot = scroll_y + vp_h + ROW_H * 2.0;
+
+        let score_y = |row_y: f32| -> (u8, u32) {
+            let row_bot = row_y + ROW_H;
+            if row_bot >= vp_top && row_y <= vp_bot {
+                (0, (row_y - scroll_y).abs().round() as u32)
+            } else {
+                let dist = if row_bot < vp_top { vp_top - row_bot } else { row_y - vp_bot };
+                (1, dist.round() as u32)
+            }
+        };
+
+        let show_grouped = !self.items.is_empty()
+            && (self.group_mode == 2 || (self.group_mode == 1 && self.current_page == 0));
+        let mut out = HashMap::with_capacity(self.items.len());
+        if !show_grouped {
+            let mut y = 0.0f32;
+            for it in &self.items {
+                if self.item_matches_page(it) {
+                    out.insert(it.id, score_y(y));
+                    y += ROW_H;
+                } else {
+                    out.insert(it.id, (2, u32::MAX));
+                }
+            }
+            return out;
+        }
+
+        // Grouped mode: walk visible sections in exact layout order.
+        let mut y = 0.0f32;
+        for s_idx in 0..self.grouped_model.row_count() {
+            let Some(sec) = self.grouped_model.row_data(s_idx) else { continue };
+            if sec.collapsed {
+                y += HDR_H + GAP_H;
+                continue;
+            }
+            y += HDR_H + SEP_H;
+            if let Some(ids) = self.grouped_section_item_ids.get(s_idx) {
+                for &id in ids {
+                    out.insert(id, score_y(y));
+                    y += ROW_H;
+                }
+            } else {
+                y += (sec.count.max(0) as f32) * ROW_H;
+            }
+            y += GAP_H;
+        }
+        out
+    }
+
+    fn collect_media_jobs_for_ids(&self, ids: &[i32]) -> Vec<MediaJob> {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let priorities = self.compute_viewport_priorities();
+        let mut seen: HashSet<i32> = HashSet::with_capacity(ids.len());
+        let mut jobs = Vec::with_capacity(ids.len());
+        for &id in ids {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(it) = self.idx(id).and_then(|i| self.items.get(i)) else { continue };
+            let kind = it.file_kind();
+            if !supports_local_preview(kind, &it.name) {
+                continue;
+            }
+            let is_done = matches!(it.state, State::Done { .. });
+            let need_thumb = it.thumb_image.is_none();
+            let need_meta = kind == FileKind::Video
+                && is_done
+                && (it.duration.is_empty() || it.quality.is_empty());
+            if !need_thumb && !need_meta {
+                continue;
+            }
+            let Some(gate) = self.thumbs.gate_for(id, it.thumb_gen) else { continue };
+            let allow_partial_video = kind == FileKind::Video
+                && !matches!(it.state, State::Running(_) | State::Done { .. })
+                && it.thumb_partial_stage < 3;
+            let thumb_url = it.video_prefs.as_ref().and_then(|p| p.thumbnail_url.clone());
+            let (priority_tier, viewport_distance) = priorities.get(&id).copied().unwrap_or((2, u32::MAX));
+            // Zero synchronous filesystem checks (`is_file()`) on the UI thread;
+            // cache and local file existence are checked inside the background task.
+            jobs.push(MediaJob {
+                id,
+                thumb_gen: it.thumb_gen,
+                gate,
+                is_done,
+                kind,
+                dest: it.path.clone(),
+                url: it.url.clone(),
+                temp_tracks: it.temp_tracks.clone(),
+                temp_tracks_explicit: it.temp_tracks_explicit,
+                thumb_url,
+                allow_partial_video,
+                need_thumb,
+                need_meta,
+                priority_tier,
+                viewport_distance,
+            });
+        }
+        jobs
     }
 
     fn spawn_media_for_ids(&self, ids: Vec<i32>) {
-        if ids.is_empty() {
-            return;
-        }
-        let thumbs_dir = self.cfg.data_dir.join("thumbs");
-        let jobs: Vec<(i32, FileKind, Option<PathBuf>, Option<String>, bool, bool)> = ids
-            .into_iter()
-            .filter_map(|id| {
-                let it = self.items.iter().find(|it| it.id == id)?;
-                let kind = it.file_kind();
-                if !supports_local_preview(kind, &it.name) {
-                    return None;
-                }
-                let need_thumb = it.thumb_image.is_none();
-                let need_meta = kind == FileKind::Video
-                    && matches!(it.state, State::Done { .. })
-                    && (it.duration.is_empty() || it.quality.is_empty());
-                if !need_thumb && !need_meta {
-                    return None;
-                }
-                let local_path = it.path.clone().filter(|p| p.is_file());
-                let thumb_url = it.video_prefs.as_ref().and_then(|p| p.thumbnail_url.clone());
-                if thumb_url.is_none() && local_path.is_none() && !thumb_file(&thumbs_dir, id).is_file() {
-                    return None;
-                }
-                Some((id, kind, local_path, thumb_url, need_thumb, need_meta))
-            })
-            .collect();
-        if jobs.is_empty() {
-            return;
-        }
-        let client = self.client.clone();
-        let sem = Arc::new(tokio::sync::Semaphore::new(3));
+        let jobs = self.collect_media_jobs_for_ids(&ids);
+        self.media_scheduler.enqueue(
+            &self.rt,
+            self.client.clone(),
+            self.media_sem.clone(),
+            self.cfg.data_dir.join("thumbs"),
+            jobs,
+            None,
+        );
+    }
+
+    fn spawn_partial_video_thumb(&self, id: i32, dest: PathBuf, stats: Arc<Stats>) {
+        let Some(i) = self.idx(id) else { return };
+        let thumb_gen = self.items[i].thumb_gen;
+        let Some(gate) = self.thumbs.gate_for(id, thumb_gen) else { return };
+        let cache_path = thumb_file(&self.cfg.data_dir.join("thumbs"), id);
+        let sem = self.media_sem.clone();
         self.rt.spawn(async move {
-            let mut set = tokio::task::JoinSet::new();
-            for (id, kind, local_path, thumb_url, need_thumb, need_meta) in jobs {
-                let Ok(permit) = sem.clone().acquire_owned().await else { break };
-                let c = client.clone();
-                let td = thumbs_dir.clone();
-                set.spawn(async move {
-                    let _permit = permit;
-                    let (thumb, duration, quality) =
-                        load_or_fetch_row_media(c, td, id, kind, local_path, thumb_url, need_thumb, need_meta).await;
-                    if thumb.is_some() || duration.is_some() || quality.is_some() {
-                        let _ = slint::invoke_from_event_loop(move || {
-                            with_ctl(move |ctl| ctl.on_row_media_loaded(id, thumb, duration, quality));
-                        });
-                    }
+            let Ok(_permit) = sem.acquire_owned().await else { return };
+            if !gate.is_live() {
+                return;
+            }
+            let thumb = if let Some(png) = preview::extract_partial_video_png_cancellable(
+                dest,
+                Some(stats),
+                Some(gate.cancel.clone()),
+            )
+            .await
+            {
+                let g = gate.clone();
+                tokio::task::spawn_blocking(move || cache_prescaled_png(&png, FileKind::Video, &cache_path, Some(&g)))
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            if thumb.is_some() && gate.is_live() {
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_ctl(move |ctl| {
+                        ctl.on_row_media_batch(vec![RowMediaUpdate {
+                            id,
+                            thumb_gen,
+                            thumb,
+                            duration: None,
+                            quality: None,
+                            remote_failed: false,
+                        }])
+                    });
                 });
             }
-            while set.join_next().await.is_some() {}
         });
     }
 
-    fn spawn_missing_media(&self) {
+    /// Combined startup reconciliation + media loading: scans each unique legacy folder
+    /// at most ONCE and shares the resulting [`ytdlp::DirTrackIndex`] across both
+    /// progress/preview reconciliation and startup paused-video thumbnail extraction.
+    fn spawn_startup_reconcile_and_media(&self) {
+        let targets = collect_startup_reconcile_targets(&self.items);
         let ids: Vec<i32> = self.items.iter().map(|it| it.id).collect();
-        self.spawn_media_for_ids(ids);
+        let media_jobs = self.collect_media_jobs_for_ids(&ids);
+        if targets.is_empty() {
+            self.media_scheduler.enqueue(
+                &self.rt,
+                self.client.clone(),
+                self.media_sem.clone(),
+                self.cfg.data_dir.join("thumbs"),
+                media_jobs,
+                None,
+            );
+            return;
+        }
+        let rt = self.rt.clone();
+        let client = self.client.clone();
+        let sem = self.media_sem.clone();
+        let scheduler = self.media_scheduler.clone();
+        let thumbs_dir = self.cfg.data_dir.join("thumbs");
+        self.rt.spawn(async move {
+            let (updates, shared_indexes) = tokio::task::spawn_blocking(move || {
+                let mut indexes: HashMap<PathBuf, Arc<ytdlp::DirTrackIndex>> = HashMap::new();
+                let updates = run_startup_reconcile_with_indexes(targets, &mut indexes);
+                (updates, Arc::new(indexes))
+            })
+            .await
+            .unwrap_or_else(|_| (Vec::new(), Arc::new(HashMap::new())));
+
+            if !updates.is_empty() {
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_ctl(move |ctl| ctl.apply_startup_reconcile(updates));
+                });
+            }
+            if !media_jobs.is_empty() {
+                scheduler.enqueue(&rt, client, sem, thumbs_dir, media_jobs, Some(shared_indexes));
+            }
+        });
     }
 
-    fn on_row_media_loaded(&mut self, id: i32, thumb: Option<(u32, u32, Vec<u8>)>, duration: Option<String>, quality: Option<String>) {
-        let Some(i) = self.idx(id) else { return };
+    fn spawn_startup_reconcile_for_ids(&self, ids: &[i32]) {
+        self.spawn_startup_reconcile_targets(collect_startup_reconcile_targets_for_ids(&self.items, ids));
+    }
+
+    fn spawn_startup_reconcile_targets(&self, targets: Vec<StartupReconcileTarget>) {
+        if targets.is_empty() {
+            return;
+        }
+        self.rt.spawn_blocking(move || {
+            let updates = run_startup_reconcile(targets);
+            if !updates.is_empty() {
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_ctl(move |ctl| ctl.apply_startup_reconcile(updates));
+                });
+            }
+        });
+    }
+
+    fn apply_startup_reconcile(&mut self, updates: Vec<StartupReconcileUpdate>) {
+        let mut any_changed = false;
+        let mut any_progress = false;
+        for upd in updates {
+            let Some(i) = self.idx(upd.id) else { continue };
+            let (row_changed, progress_changed) = apply_startup_reconcile_to_item(&mut self.items[i], &upd);
+            if row_changed {
+                self.sync_row(i);
+                any_changed = true;
+            }
+            if progress_changed {
+                any_progress = true;
+            }
+        }
+        if any_changed {
+            self.refresh_stats();
+        }
+        if any_progress {
+            self.save_soon();
+        }
+    }
+
+    fn on_row_media_batch(&mut self, updates: Vec<RowMediaUpdate>) {
+        if updates.is_empty() {
+            return;
+        }
         let mut save = false;
-        let mut changed = false;
-        if let Some((w, h, rgba)) = thumb
-            && self.items[i].thumb_image.is_none()
-        {
-            let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&rgba, w, h);
-            self.items[i].thumb_image = Some(slint::Image::from_rgba8(buf));
-            changed = true;
-        }
-        if let Some(dur) = duration
-            && self.items[i].duration.is_empty()
-        {
-            self.items[i].duration = dur;
-            changed = true;
-            save = true;
-        }
-        if let Some(q) = quality
-            && self.items[i].quality.is_empty()
-        {
-            self.items[i].quality = q;
-            changed = true;
-            save = true;
-        }
-        if changed {
-            self.sync_row(i);
+        for upd in updates {
+            let Some(i) = self.idx(upd.id) else { continue };
+            if self.items[i].thumb_gen != upd.thumb_gen {
+                continue;
+            }
+            let mut changed = false;
+            if upd.remote_failed {
+                self.items[i].remote_thumb_failed = true;
+            }
+            if let Some((w, h, rgba)) = upd.thumb
+                && self.items[i].thumb_image.is_none()
+            {
+                let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&rgba, w, h);
+                self.items[i].thumb_image = Some(slint::Image::from_rgba8(buf));
+                changed = true;
+            }
+            if let Some(dur) = upd.duration
+                && self.items[i].duration.is_empty()
+            {
+                self.items[i].duration = dur;
+                changed = true;
+                save = true;
+            }
+            if let Some(q) = upd.quality
+                && self.items[i].quality.is_empty()
+            {
+                self.items[i].quality = q;
+                changed = true;
+                save = true;
+            }
+            if changed {
+                self.sync_row(i);
+            }
         }
         if save {
             self.save_soon();
         }
     }
 
-    fn sync_all(&self) {
-        (0..self.items.len()).for_each(|i| self.sync_row(i));
+    fn sync_all(&mut self) {
+        if self.background {
+            self.all_rows_dirty = true;
+            return;
+        }
+        self.all_rows_dirty = false;
+        self.dirty_ui_rows.clear();
+        for i in 0..self.items.len() {
+            self.sync_row(i);
+        }
     }
 
-    /// Sidebar counters and the header's total speed. Returns the total speed.
-    fn refresh_stats(&self) -> f64 {
-        let (mut speed, mut active, mut done) = (0.0, 0, 0);
-        let mut counts = [0i32; 7];
-        for it in &self.items {
-            counts[category_idx(it.file_kind())] += 1;
-            match it.status() {
-                Status::Downloading => {
-                    speed += it.speed;
-                    active += 1;
-                }
-                Status::Done => done += 1,
-                _ => {}
-            }
-        }
-        if let Some(ui) = self.ui.upgrade() {
-            // Slint ignores sets that don't change the value, so no need to compare first.
-            ui.set_total_speed(fmt_speed(speed).into());
-            ui.set_active_count(active);
-            ui.set_done_count(done);
-            ui.set_count_all(self.items.len() as i32);
-            ui.set_count_video(counts[0]);
-            ui.set_count_audio(counts[1]);
-            ui.set_count_archive(counts[2]);
-            ui.set_count_doc(counts[3]);
-            ui.set_count_image(counts[4]);
-            ui.set_count_app(counts[5]);
-            ui.set_count_other(counts[6]);
-        }
+    /// Recompute sidebar counters and header total speed (called on structural/state changes,
+    /// NOT on every 120 ms tick). Returns the total speed.
+    fn refresh_stats(&mut self) -> f64 {
+        let speed = self.recompute_stats_cache();
+        self.push_stats_to_ui(speed);
         speed
     }
 
     fn running_count(&self) -> usize {
-        self.items.iter().filter(|i| i.job().is_some()).count()
+        self.running_ids.len()
     }
 
     fn busy(&self) -> bool {
-        self.items.iter().any(|i| matches!(i.state, State::Running(_) | State::Queued))
+        !self.running_ids.is_empty() || self.items.iter().any(|i| matches!(i.state, State::Queued))
     }
 
     fn max_active(&self) -> usize {
@@ -1976,12 +4189,19 @@ impl Ctl {
     fn start_with_probe(&mut self, i: usize, probed: Option<engine::Probed>) {
         let it = &mut self.items[i];
         let target = match &it.path {
-            Some(p) => Target::File(p.clone()),
-            None => Target::Dir(it.dir.clone()),
+            Some(p) => {
+                self.delete_guard.protect(p);
+                Target::File(p.clone())
+            }
+            None => {
+                self.delete_guard.protect(&it.dir.join(&it.name));
+                Target::Dir(it.dir.clone())
+            }
         };
         let (stats, cancel) = (Arc::new(Stats::default()), CancellationToken::new());
-        if it.done > 0 {
-            stats.set_downloaded(it.done);
+        let seeded_done = it.done;
+        if seeded_done > 0 {
+            stats.set_downloaded(seeded_done);
         }
         if it.total > 0 {
             stats.set_total_approx(it.total, it.approx);
@@ -2036,8 +4256,10 @@ impl Ctl {
                 finished
             })
         };
-        it.state = State::Running(Job { stats, cancel, phase, handle, pausing: false, resume: false, started_at: Instant::now() });
+        it.reconcile_gen = it.reconcile_gen.wrapping_add(1);
+        it.state = State::Running(Job { stats, cancel, phase, handle, pausing: false, resume: false, started_at: Instant::now(), seeded_done });
         it.reset_speed();
+        self.mark_running(id);
         self.ensure_tick();
         self.sync_row(i);
         self.refresh_stats();
@@ -2057,6 +4279,7 @@ impl Ctl {
                 it.done = 0;
                 it.approx = false;
                 it.state = State::Queued;
+                self.unmark_running(id);
                 self.sync_row(i);
                 self.start(i);
                 return;
@@ -2072,6 +4295,7 @@ impl Ctl {
                 it.done = 0;
                 it.approx = false;
                 it.state = State::Queued;
+                self.unmark_running(id);
                 self.sync_row(i);
                 self.refresh_stats();
                 self.start(i);
@@ -2079,11 +4303,19 @@ impl Ctl {
             }
         }
         let resume = job.pausing && job.resume;
+        // Distinguish authoritative engine progress from the historical `seeded_done`
+        // pre-populated at launch; if cancelled before the engine established real
+        // progress, treat as un-reconciled and schedule fresh disk reconciliation.
+        let had_live_progress = stats.received() > 0 || (stats.info().is_some() && stats.downloaded() != job.seeded_done);
+        it.reconcile_gen = it.reconcile_gen.wrapping_add(1);
         it.absorb(stats);
         it.reset_speed();
+        let is_video_kind = it.file_kind() == FileKind::Video;
+        let mut needs_reconcile = false;
         let (mut finished, mut failed) = (None, None);
         it.state = match res {
             Ok(Outcome::Done(path)) => {
+                it.reconciled = true;
                 if let Some(fname) = path.file_name().map(|s| s.to_string_lossy().into_owned())
                     && !fname.is_empty()
                     && it.video_quality.is_some()
@@ -2095,12 +4327,37 @@ impl Ctl {
                 it.done = it.total;
                 it.approx = false;
                 it.headers.clear(); // cookies are only needed to resume
+                it.temp_tracks.clear();
+                it.temp_tracks_explicit = false;
                 finished = Some(it.name.clone());
                 State::Done { at: now_secs() }
             }
-            Ok(Outcome::Paused) if resume => State::Queued,
-            Ok(Outcome::Paused) => State::Paused,
+            Ok(Outcome::Paused) if resume => {
+                if had_live_progress {
+                    it.reconciled = true;
+                }
+                it.playable_prefix = is_video_kind
+                    && it.path.as_deref().is_some_and(|p| {
+                        preview::has_playable_paused_video_owned(p, it.track_ownership(), Some(&it.url), None)
+                    });
+                State::Queued
+            }
+            Ok(Outcome::Paused) => {
+                if had_live_progress {
+                    it.reconciled = true;
+                } else if !it.reconciled {
+                    needs_reconcile = true;
+                }
+                it.playable_prefix = is_video_kind
+                    && it.path.as_deref().is_some_and(|p| {
+                        preview::has_playable_paused_video_owned(p, it.track_ownership(), Some(&it.url), None)
+                    });
+                State::Paused
+            }
             Err(e) => {
+                if had_live_progress {
+                    it.reconciled = true;
+                }
                 // If an automatic HTML→yt-dlp fallback failed, revert so the item
                 // doesn't stay stranded inside the Videos category.
                 if it.video_fallback_tried && it.video_format.is_none() {
@@ -2111,7 +4368,11 @@ impl Ctl {
                 State::Failed(why)
             }
         };
+        self.unmark_running(id);
         self.sync_row(i);
+        if needs_reconcile {
+            self.spawn_startup_reconcile_for_ids(&[id]);
+        }
         if let Some(name) = finished {
             self.spawn_media_for_ids(vec![id]);
             self.toast(&format!("Finished {name}"));
@@ -2128,18 +4389,35 @@ impl Ctl {
         }
         self.pump_queue();
         self.refresh_stats();
-        self.save_soon();
+        if !needs_reconcile {
+            self.save_soon();
+        }
         // Window already closed and nothing left to do: finish quietly.
         if self.background && !self.busy() {
             self.quit();
         }
     }
 
-    /// Runs on the UI thread while at least one download is active.
+    /// Runs on the UI thread while at least one download is active — O(K) in the number
+    /// of active downloads rather than scanning the entire history on every 120 ms tick.
     fn tick(&mut self) {
         let now = Instant::now();
         let mut resolved = false;
-        for i in 0..self.items.len() {
+        let mut need_url_thumbs: Vec<i32> = Vec::new();
+        let mut need_partial_thumbs: Vec<(i32, PathBuf, Arc<Stats>)> = Vec::new();
+        let mut running_indices: Vec<usize> = Vec::with_capacity(self.running_ids.len());
+        self.running_ids.retain(|&id| {
+            if let Some(idx) = self.id_to_idx.get(&id).copied()
+                && self.items.get(idx).is_some_and(|it| it.job().is_some())
+            {
+                running_indices.push(idx);
+                true
+            } else {
+                false
+            }
+        });
+
+        for &i in &running_indices {
             let it = &mut self.items[i];
             let Some(job) = it.job() else { continue };
             let (stats, pausing) = (job.stats.clone(), job.pausing);
@@ -2147,21 +4425,99 @@ impl Ctl {
             it.absorb(&stats);
             resolved |= unnamed && it.path.is_some();
             it.update_speed(now, stats.received(), pausing);
-        }
-        stabilize_capped_speeds(&mut self.items, now, self.limiter.rate());
-        for i in 0..self.items.len() {
-            if self.items[i].job().is_some() {
-                self.items[i].update_eta(now);
-                self.sync_row(i);
+            if it.file_kind() == FileKind::Video {
+                let (prefix, has_tail) = preview::active_video_playability(&stats);
+                it.playable_prefix = prefix >= 64 * 1024;
+                if it.thumb_image.is_none() {
+                    if !it.remote_thumb_failed
+                        && let Some(u) = stats.thumb_url()
+                    {
+                        let has_url = it.video_prefs.as_ref().and_then(|p| p.thumbnail_url.as_ref()).is_some();
+                        if !has_url {
+                            let prefs = it.video_prefs.get_or_insert_with(|| ytdlp::VideoPrefs {
+                                subtitles: Vec::new(),
+                                embed_subtitles: false,
+                                embed_thumbnail: true,
+                                thumbnail_url: None,
+                                embed_chapters: false,
+                                chapters: Vec::new(),
+                                embed_metadata: None,
+                                cookies: None,
+                                filename_stem: None,
+                                audio_langs: Vec::new(),
+                            });
+                            prefs.thumbnail_url = Some(u);
+                            need_url_thumbs.push(it.id);
+                        }
+                    } else if let Some(ref dest) = it.path {
+                        // Bounded staged retries (at most 3 attempts total):
+                        // stage 1: >= 256 KiB prefix (faststart MP4/MKV/WebM/HLS)
+                        // stage 2: >= 2 MiB prefix (higher-bitrate streams needing more header/GOP)
+                        // stage 3: >= 256 KiB prefix + verified tail (non-faststart MP4 with trailing `moov`)
+                        let next_stage = if it.thumb_partial_stage < 3 && prefix >= 256 * 1024 && has_tail {
+                            Some(3)
+                        } else if it.thumb_partial_stage < 2 && prefix >= 2 * 1024 * 1024 {
+                            Some(2)
+                        } else if it.thumb_partial_stage == 0 && prefix >= 256 * 1024 {
+                            Some(1)
+                        } else {
+                            None
+                        };
+                        if let Some(st_num) = next_stage {
+                            it.thumb_partial_stage = st_num;
+                            need_partial_thumbs.push((it.id, dest.clone(), stats));
+                        }
+                    }
+                }
+            } else if it.thumb_image.is_none()
+                && let Some(u) = stats.thumb_url()
+            {
+                let has_url = it.video_prefs.as_ref().and_then(|p| p.thumbnail_url.as_ref()).is_some();
+                if !has_url {
+                    let prefs = it.video_prefs.get_or_insert_with(|| ytdlp::VideoPrefs {
+                        subtitles: Vec::new(),
+                        embed_subtitles: false,
+                        embed_thumbnail: true,
+                        thumbnail_url: None,
+                        embed_chapters: false,
+                        chapters: Vec::new(),
+                        embed_metadata: None,
+                        cookies: None,
+                        filename_stem: None,
+                        audio_langs: Vec::new(),
+                    });
+                    prefs.thumbnail_url = Some(u);
+                    need_url_thumbs.push(it.id);
+                }
             }
+        }
+        stabilize_capped_speeds_indexed(&mut self.items, &running_indices, now, self.limiter.rate());
+        let mut speed = 0.0f64;
+        for &i in &running_indices {
+            self.items[i].update_eta(now);
+            if self.items[i].status() == Status::Downloading {
+                speed += self.items[i].speed;
+            }
+            self.sync_row(i);
+        }
+        if !need_url_thumbs.is_empty() {
+            self.spawn_media_for_ids(need_url_thumbs);
+        }
+        for (id, dest, st) in need_partial_thumbs {
+            self.spawn_partial_video_thumb(id, dest, st);
         }
         // Remember the file path right away, so a crash can't orphan the partial.
         if resolved {
             self.save_soon();
+            self.recompute_stats_cache();
+            self.push_stats_to_ui(speed);
+        } else if self.background {
+            self.stats_dirty = true;
+        } else if let Some(ui) = self.ui.upgrade() {
+            ui.set_total_speed(fmt_speed(speed).into());
         }
-        let speed = self.refresh_stats();
         self.sample_speed(speed);
-        if self.running_count() == 0 {
+        if self.running_ids.is_empty() {
             self.tick.stop();
             self.speeds.clear();
             self.refresh_spark();
@@ -2269,8 +4625,9 @@ impl Ctl {
             .unwrap_or_else(|| if video_quality.is_some() { "Fetching video info…".into() } else { engine::name_from_url(url) });
         let needs_quick_title = video_quality.is_some() && initial_name == "Fetching video info…";
         let item_id = self.next_id;
+        let thumb_gen = self.thumbs.register_fresh(item_id, &self.cfg.data_dir, Some(&self.rt));
         let item_dir = resolve_download_dir(&ui, &initial_name, video_quality, dir);
-        let item = Item {
+        let mut item = Item {
             id: item_id,
             url: url.to_string(),
             name: initial_name,
@@ -2286,6 +4643,14 @@ impl Ctl {
             video_pre_extract: None,
             video_thumb: None,
             thumb_image: None,
+            thumb_partial_stage: 0,
+            remote_thumb_failed: false,
+            playable_prefix: false,
+            temp_tracks: Vec::new(),
+            temp_tracks_explicit: false,
+            reconcile_gen: 0,
+            reconciled: true,
+            thumb_gen,
             duration: String::new(),
             quality: String::new(),
             video_fallback_tried: false,
@@ -2300,10 +4665,12 @@ impl Ctl {
             cap_locked: false,
             eta: EtaClock::default(),
             samples: VecDeque::new(),
+            row_cache: RowCache::default(),
         };
         self.next_id += 1;
-        self.model.insert(0, item.row());
+        self.model.insert(0, item.row_mut());
         self.items.insert(0, item);
+        self.rebuild_item_index();
         self.rebuild_grouped();
         if needs_quick_title {
             let client = self.client.clone();
@@ -3152,71 +5519,85 @@ impl Ctl {
                 .resolved_cookies
                 .or_else(|| ytdlp::cached_cookie_for_url(&pl.url))
                 .or_else(|| self.video_cookies.trim().starts_with("file:").then(|| self.video_cookies.trim().to_string()));
-            let mut added = 0usize;
-            let mut to_add = Vec::new();
-            for entry in selected {
-                let want_key = ytdlp::dedupe_key(&entry.url);
-                if self.items.iter().any(|it| !matches!(it.state, State::Done { .. }) && Self::same_target(it, &entry.url, Some(&want_key))) {
-                    continue;
+            let to_add = filter_new_playlist_entries(&self.items, selected);
+            let added = to_add.len();
+            if added > 0 {
+                let base_id = self.next_id;
+                self.next_id += added as i32;
+                let mut new_items: Vec<Item> = Vec::with_capacity(added);
+                // Preserve newest-first ID order so `entry 1` sits at index 0 with the
+                // highest ID in the batch (`1, 2, 3, ..., N`) while avoiding O(N^2) shifts.
+                for (offset, entry) in to_add.into_iter().enumerate() {
+                    let stem = if numbered {
+                        ytdlp::playlist_item_stem(entry.index, &entry.title)
+                    } else {
+                        ytdlp::playlist_plain_stem(&entry.title)
+                    };
+                    let prefs = ytdlp::VideoPrefs {
+                        subtitles: Vec::new(),
+                        embed_subtitles: true,
+                        embed_thumbnail: true,
+                        thumbnail_url: entry.thumbnail_url,
+                        embed_chapters: true,
+                        chapters: Vec::new(),
+                        embed_metadata: None,
+                        cookies: cookies.clone(),
+                        filename_stem: Some(stem.clone()),
+                        audio_langs: Vec::new(),
+                    };
+                    let item_id = base_id + (added - 1 - offset) as i32;
+                    let thumb_gen = self.thumbs.register_fresh(item_id, &self.cfg.data_dir, Some(&self.rt));
+                    let entry_dur = entry.duration;
+                    new_items.push(Item {
+                        id: item_id,
+                        url: entry.url,
+                        name: stem,
+                        dir: dir.clone(),
+                        path: None,
+                        total: 0,
+                        approx: false,
+                        done: 0,
+                        conns,
+                        video_quality: Some(quality_i32),
+                        video_format: Some(format_expr.to_string()),
+                        video_prefs: Some(prefs),
+                        video_pre_extract: None,
+                        video_thumb: None,
+                        thumb_image: None,
+                        thumb_partial_stage: 0,
+                        remote_thumb_failed: false,
+                        playable_prefix: false,
+                        temp_tracks: Vec::new(),
+                        temp_tracks_explicit: false,
+                        reconcile_gen: 0,
+                        reconciled: true,
+                        thumb_gen,
+                        duration: entry_dur,
+                        quality: String::new(),
+                        video_fallback_tried: false,
+                        headers: state.headers.clone(),
+                        state: State::Queued,
+                        speed: 0.0,
+                        raw_speed: 0.0,
+                        window_rate: 0.0,
+                        window_span: 0.0,
+                        last_received: 0,
+                        last_progress_at: None,
+                        cap_locked: false,
+                        eta: EtaClock::default(),
+                        samples: VecDeque::new(),
+                        row_cache: RowCache::default(),
+                    });
                 }
-                to_add.push(entry);
-            }
-            // Insert in reverse so `1.` sits at the very top of the list (`1, 2, 3, ..., N`)
-            // and start the first `max_active` items from the front so `1, 2, 3, 4` run first.
-            for entry in to_add.into_iter().rev() {
-                let stem = if numbered {
-                    ytdlp::playlist_item_stem(entry.index, &entry.title)
-                } else {
-                    ytdlp::playlist_plain_stem(&entry.title)
-                };
-                let prefs = ytdlp::VideoPrefs {
-                    subtitles: Vec::new(),
-                    embed_subtitles: true,
-                    embed_thumbnail: true,
-                    thumbnail_url: entry.thumbnail_url,
-                    embed_chapters: true,
-                    chapters: Vec::new(),
-                    embed_metadata: None,
-                    cookies: cookies.clone(),
-                    filename_stem: Some(stem.clone()),
-                };
-                let item_id = self.next_id;
-                let entry_dur = entry.duration;
-                let item = Item {
-                    id: item_id,
-                    url: entry.url,
-                    name: stem,
-                    dir: dir.clone(),
-                    path: None,
-                    total: 0,
-                    approx: false,
-                    done: 0,
-                    conns,
-                    video_quality: Some(quality_i32),
-                    video_format: Some(format_expr.to_string()),
-                    video_prefs: Some(prefs),
-                    video_pre_extract: None,
-                    video_thumb: None,
-                    thumb_image: None,
-                    duration: entry_dur,
-                    quality: String::new(),
-                    video_fallback_tried: false,
-                    headers: state.headers.clone(),
-                    state: State::Queued,
-                    speed: 0.0,
-                    raw_speed: 0.0,
-                    window_rate: 0.0,
-                    window_span: 0.0,
-                    last_received: 0,
-                    last_progress_at: None,
-                    cap_locked: false,
-                    eta: EtaClock::default(),
-                    samples: VecDeque::new(),
-                };
-                self.next_id += 1;
-                self.model.insert(0, item.row());
-                self.items.insert(0, item);
-                added += 1;
+                let new_rows: Vec<DownloadItem> = new_items.iter_mut().map(Item::row_mut).collect();
+                let old_items = std::mem::replace(&mut self.items, new_items);
+                self.items.extend(old_items);
+                self.rebuild_item_index();
+
+                let mut all_rows: Vec<DownloadItem> = Vec::with_capacity(self.items.len());
+                all_rows.extend(new_rows);
+                all_rows.extend(self.model.iter());
+                self.model.set_vec(all_rows);
             }
             // Start playlist items from the front (`1, 2, 3, 4`) before general queue pump.
             for idx in 0..added {
@@ -3287,11 +5668,13 @@ impl Ctl {
         let conns = ui.get_default_conns().clamp(1, 32);
         let embed_thumb = true;
         let embed_chapters = !info.chapters_raw.is_empty();
-        // Prefer fetching full-resolution `thumbnail_url` during download over the 480x360 preview thumbnail.
+        // Reuse the already-decoded dialog thumbnail immediately in the row, and cache it on disk
+        // so restarts never need to re-fetch it; still fetch full-res `thumbnail_url` for embedding.
         let seeded_thumb = state.thumb.as_ref().map(|t| {
             let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&t.rgba, t.width, t.height);
             slint::Image::from_rgba8(buf)
         });
+        let cache_dialog_thumb = state.thumb.clone();
         let thumb = if info.thumbnail_url.is_some() { None } else { state.thumb };
         let prefs = ytdlp::VideoPrefs {
             subtitles: selected_subs,
@@ -3306,6 +5689,7 @@ impl Ctl {
                 .or_else(|| ytdlp::cached_cookie_for_url(&info.url))
                 .or_else(|| self.video_cookies.trim().starts_with("file:").then(|| self.video_cookies.trim().to_string())),
             filename_stem: None,
+            audio_langs: ytdlp::pre_extract_audio_langs(pre_extract.as_deref()),
         };
         let from_standalone = self.video_win_open;
         if from_standalone {
@@ -3328,15 +5712,28 @@ impl Ctl {
             }
             if self.items[i].video_format.as_deref() != Some(format_expr.as_str()) {
                 if let Some(old_path) = self.items[i].path.take() {
-                    ytdlp::cleanup(&old_path);
+                    let owned = std::mem::take(&mut self.items[i].temp_tracks);
+                    let was_explicit = std::mem::replace(&mut self.items[i].temp_tracks_explicit, false);
+                    let ownership = if was_explicit || !owned.is_empty() {
+                        ytdlp::TrackOwnership::Explicit(&owned)
+                    } else {
+                        ytdlp::TrackOwnership::Legacy
+                    };
+                    ytdlp::cleanup_with_ownership(&old_path, ownership, Some(&self.items[i].url));
                 }
                 self.items[i].done = 0;
                 self.items[i].total = 0;
+                self.items[i].playable_prefix = false;
+                self.items[i].reconcile_gen = self.items[i].reconcile_gen.wrapping_add(1);
+                self.items[i].reconciled = true;
             }
             self.items[i].video_format = Some(format_expr);
             self.items[i].video_prefs = Some(prefs);
             self.items[i].video_pre_extract = pre_extract;
             self.items[i].video_thumb = thumb;
+            if self.items[i].thumb_image.is_none() && seeded_thumb.is_some() {
+                self.items[i].thumb_image = seeded_thumb;
+            }
             if !state.headers.is_empty() {
                 self.items[i].headers = state.headers;
             }
@@ -3353,7 +5750,8 @@ impl Ctl {
         }
 
         let item_id = self.next_id;
-        let item = Item {
+        let thumb_gen = self.thumbs.register_fresh(item_id, &self.cfg.data_dir, Some(&self.rt));
+        let mut item = Item {
             id: item_id,
             url: info.url,
             name: info.title,
@@ -3369,6 +5767,14 @@ impl Ctl {
             video_pre_extract: pre_extract,
             video_thumb: thumb,
             thumb_image: seeded_thumb,
+            thumb_partial_stage: 0,
+            remote_thumb_failed: false,
+            playable_prefix: false,
+            temp_tracks: Vec::new(),
+            temp_tracks_explicit: false,
+            reconcile_gen: 0,
+            reconciled: true,
+            thumb_gen,
             duration: info.duration,
             quality: if is_audio_pick { String::new() } else { normalize_quality_hint(&q.label) },
             video_fallback_tried: false,
@@ -3383,11 +5789,27 @@ impl Ctl {
             cap_locked: false,
             eta: EtaClock::default(),
             samples: VecDeque::new(),
+            row_cache: RowCache::default(),
         };
         self.next_id += 1;
-        self.model.insert(0, item.row());
+        self.model.insert(0, item.row_mut());
         self.items.insert(0, item);
+        self.rebuild_item_index();
         self.rebuild_grouped();
+        if let Some(dt) = cache_dialog_thumb
+            && let Some(gate) = self.thumbs.gate_for(item_id, thumb_gen)
+        {
+            let cp = thumb_file(&self.cfg.data_dir.join("thumbs"), item_id);
+            let kind = if is_audio_pick { FileKind::Audio } else { FileKind::Video };
+            self.rt.spawn_blocking(move || {
+                if gate.is_live()
+                    && !cp.is_file()
+                    && let Some(buf) = image::RgbaImage::from_raw(dt.width, dt.height, dt.rgba.clone())
+                {
+                    let _ = encode_and_cache_thumb(image::DynamicImage::ImageRgba8(buf), kind, &cp, Some(&gate));
+                }
+            });
+        }
         self.spawn_media_for_ids(vec![item_id]);
         if self.running_count() < self.max_active() {
             self.start(0);
@@ -3408,6 +5830,7 @@ impl Ctl {
 
     fn pause(&mut self, i: usize) {
         let it = &mut self.items[i];
+        it.reconcile_gen = it.reconcile_gen.wrapping_add(1);
         if let State::Running(job) = &mut it.state {
             job.cancel.cancel();
             job.pausing = true;
@@ -3435,16 +5858,24 @@ impl Ctl {
     }
 
     fn pause_all(&mut self) {
+        let mut re_reconcile = Vec::new();
         for i in 0..self.items.len() {
             match self.items[i].state {
                 // Also covers "pausing, resume afterwards": pause() drops that wish.
                 State::Running(_) => self.pause(i),
                 State::Queued => {
+                    self.items[i].reconcile_gen = self.items[i].reconcile_gen.wrapping_add(1);
                     self.items[i].state = State::Paused;
+                    if !self.items[i].reconciled {
+                        re_reconcile.push(self.items[i].id);
+                    }
                     self.sync_row(i);
                 }
                 _ => {}
             }
+        }
+        if !re_reconcile.is_empty() {
+            self.spawn_startup_reconcile_for_ids(&re_reconcile);
         }
         self.refresh_stats();
         self.save_soon();
@@ -3459,6 +5890,7 @@ impl Ctl {
                 s @ State::Paused => *s = State::Queued,
                 _ => continue,
             }
+            self.items[i].reconcile_gen = self.items[i].reconcile_gen.wrapping_add(1);
             n += 1;
             self.sync_row(i);
         }
@@ -3520,7 +5952,8 @@ impl Ctl {
             3 => self.items.sort_by(|a, b| natural_cmp(&b.name, &a.name)),
             _ => self.items.sort_by_key(|it| std::cmp::Reverse(it.id)),
         }
-        self.model.set_vec(self.items.iter().map(Item::row).collect::<Vec<_>>());
+        self.rebuild_item_index();
+        self.model.set_vec(self.items.iter_mut().map(Item::row_mut).collect::<Vec<_>>());
         self.rebuild_grouped();
         self.save_soon();
         let label = match mode {
@@ -3559,8 +5992,13 @@ impl Ctl {
 
     fn remove_with_options(&mut self, id: i32, delete_file: bool) {
         let Some(i) = self.idx(id) else { return };
+        if let Some(tok) = self.active_previews.remove(&id) {
+            tok.cancel();
+        }
         let it = self.items.remove(i);
-        delete_thumb_file(&self.cfg.data_dir, it.id);
+        self.rebuild_item_index();
+        self.dirty_ui_rows.remove(&it.id);
+        self.thumbs.invalidate_and_delete(it.id, &self.cfg.data_dir, Some(&self.rt));
         self.model.remove(i);
         self.rebuild_grouped();
         if self.pending_remove == Some(id) {
@@ -3571,24 +6009,89 @@ impl Ctl {
         match it.state {
             State::Running(job) => {
                 job.cancel.cancel();
+                let mut owned = it.temp_tracks;
+                let was_explicit = it.temp_tracks_explicit;
+                let url = it.url;
+                let old_path = it.path;
                 self.rt.spawn(async move {
                     let _ = job.handle.await;
-                    if let Some(p) = it.path.or_else(|| job.stats.info().map(|i| i.path.clone())) {
-                        if is_video { ytdlp::cleanup(&p); } else { engine::discard(&p); }
+                    // Prefer the latest engine destination after job exit (e.g. if a container
+                    // switch `.mp4` -> `.mkv` happened right before removal), falling back to UI path.
+                    let latest = job.stats.info().map(|i| i.path);
+                    let target = latest.clone().or_else(|| old_path.clone());
+                    if let Some(ref p) = target {
+                        for th in job.stats.tracks() {
+                            if let Some(fname) = ytdlp::owned_temp_track_name(p, &th.path)
+                                && !owned.contains(&fname)
+                            {
+                                owned.push(fname);
+                            }
+                        }
+                        let ownership = if was_explicit || !owned.is_empty() {
+                            ytdlp::TrackOwnership::Explicit(&owned)
+                        } else {
+                            ytdlp::TrackOwnership::Legacy
+                        };
+                        if is_video {
+                            ytdlp::cleanup_with_ownership(p, ownership, Some(&url));
+                        } else {
+                            engine::discard_for_url(p, &url);
+                        }
+                    }
+                    if let (Some(old_p), Some(new_p)) = (&old_path, &latest)
+                        && old_p != new_p
+                    {
+                        let ownership = if was_explicit || !owned.is_empty() {
+                            ytdlp::TrackOwnership::Explicit(&owned)
+                        } else {
+                            ytdlp::TrackOwnership::Legacy
+                        };
+                        if is_video {
+                            ytdlp::cleanup_with_ownership(old_p, ownership, Some(&url));
+                        } else {
+                            engine::discard_for_url(old_p, &url);
+                        }
                     }
                 });
             }
             State::Done { .. } => {
                 if delete_file
-                    && let Some(p) = it.path.as_ref().filter(|p| p.exists())
+                    && let Some(p) = it.path
+                    && let Some((path, ident, del_gen)) = self.delete_guard.queue(p)
                 {
-                    match std::fs::remove_file(p) {
-                        Ok(()) => self.toast("Deleted file"),
-                        Err(_) => self.toast("Couldn't delete file"),
-                    }
+                    let guard = self.delete_guard.clone();
+                    self.rt.spawn_blocking(move || {
+                        match guard.remove_if_unchanged(&path, ident, del_gen) {
+                            Ok(true) => {
+                                let _ = slint::invoke_from_event_loop(|| with_ctl(|c| c.toast("Deleted file")));
+                            }
+                            Ok(false) => {}
+                            Err(_) => {
+                                let _ = slint::invoke_from_event_loop(|| with_ctl(|c| c.toast("Couldn't delete file")));
+                            }
+                        }
+                    });
                 }
             }
-            _ => it.path.iter().for_each(|p| if is_video { ytdlp::cleanup(p); } else { engine::discard(p); }),
+            _ => {
+                if let Some(p) = it.path {
+                    let temp_tracks = it.temp_tracks;
+                    let temp_tracks_explicit = it.temp_tracks_explicit;
+                    let url = it.url;
+                    self.rt.spawn_blocking(move || {
+                        let ownership = if temp_tracks_explicit || !temp_tracks.is_empty() {
+                            ytdlp::TrackOwnership::Explicit(&temp_tracks)
+                        } else {
+                            ytdlp::TrackOwnership::Legacy
+                        };
+                        if is_video {
+                            ytdlp::cleanup_with_ownership(&p, ownership, Some(&url));
+                        } else {
+                            engine::discard_for_url(&p, &url);
+                        }
+                    });
+                }
+            }
         }
         self.pump_queue();
         self.refresh_stats();
@@ -3598,17 +6101,19 @@ impl Ctl {
     /// Remove finished downloads from the list (the files stay on disk).
     fn clear_done(&mut self) {
         let before = self.items.len();
-        let data_dir = self.cfg.data_dir.clone();
+        let mut removed_ids = Vec::new();
         self.items.retain(|it| {
             let done = matches!(it.state, State::Done { .. });
             if done {
-                delete_thumb_file(&data_dir, it.id);
+                removed_ids.push(it.id);
             }
             !done
         });
         let n = before - self.items.len();
         if n > 0 {
-            self.model.set_vec(self.items.iter().map(Item::row).collect::<Vec<_>>());
+            self.thumbs.invalidate_and_delete_batch(removed_ids, &self.cfg.data_dir, Some(&self.rt));
+            self.rebuild_item_index();
+            self.model.set_vec(self.items.iter_mut().map(Item::row_mut).collect::<Vec<_>>());
             self.rebuild_grouped();
             self.refresh_stats();
             self.save_soon();
@@ -3643,17 +6148,18 @@ impl Ctl {
         }
         if !include_incomplete {
             let mut n = 0usize;
-            let mut deleted = 0usize;
+            let mut removed_ids = Vec::new();
+            let mut files_to_delete = Vec::new();
             let mut kept = Vec::with_capacity(self.items.len());
             for it in std::mem::take(&mut self.items) {
                 if matches!(it.state, State::Done { .. }) {
                     n += 1;
-                    delete_thumb_file(&self.cfg.data_dir, it.id);
+                    removed_ids.push(it.id);
                     if delete_files
-                        && let Some(p) = it.path.as_ref().filter(|p| p.exists())
-                        && std::fs::remove_file(p).is_ok()
+                        && let Some(p) = it.path
+                        && let Some(entry) = self.delete_guard.queue(p)
                     {
-                        deleted += 1;
+                        files_to_delete.push(entry);
                     }
                 } else {
                     kept.push(it);
@@ -3661,59 +6167,166 @@ impl Ctl {
             }
             self.items = kept;
             if n > 0 {
-                self.model.set_vec(self.items.iter().map(Item::row).collect::<Vec<_>>());
+                self.thumbs.invalidate_and_delete_batch(removed_ids, &self.cfg.data_dir, Some(&self.rt));
+                self.rebuild_item_index();
+                self.model.set_vec(self.items.iter_mut().map(Item::row_mut).collect::<Vec<_>>());
                 self.rebuild_grouped();
                 self.refresh_stats();
                 self.save_soon();
             }
-            self.toast(&if n == 0 {
-                "Nothing to clear".to_string()
-            } else if deleted > 0 {
-                format!("Cleared {n} completed · deleted {deleted} file{}", if deleted == 1 { "" } else { "s" })
+            if n == 0 {
+                self.toast("Nothing to clear");
+            } else if files_to_delete.is_empty() {
+                self.toast(&format!("Cleared {n} completed"));
             } else {
-                format!("Cleared {n} completed")
-            });
+                let guard = self.delete_guard.clone();
+                self.rt.spawn_blocking(move || {
+                    let mut deleted = 0usize;
+                    for (p, ident, del_gen) in files_to_delete {
+                        if matches!(guard.remove_if_unchanged(&p, ident, del_gen), Ok(true)) {
+                            deleted += 1;
+                        }
+                    }
+                    let msg = if deleted > 0 {
+                        format!(
+                            "Cleared {n} completed · deleted {deleted} file{}",
+                            if deleted == 1 { "" } else { "s" }
+                        )
+                    } else {
+                        format!("Cleared {n} completed")
+                    };
+                    let _ = slint::invoke_from_event_loop(move || with_ctl(move |c| c.toast(&msg)));
+                });
+            }
             return;
         }
         let removed: Vec<Item> = std::mem::take(&mut self.items);
+        self.rebuild_item_index();
+        self.dirty_ui_rows.clear();
+        self.all_rows_dirty = false;
+        self.grouped_index.clear();
+        self.grouped_section_models.clear();
+        self.grouped_section_item_ids.clear();
+        self.grouped_section_keys.clear();
+        for (_, tok) in self.active_previews.drain() {
+            tok.cancel();
+        }
         let n = removed.len();
-        let mut deleted = 0usize;
         self.model.set_vec(Vec::new());
         self.grouped_model.set_vec(Vec::new());
         self.pending_remove = None;
+        let removed_ids: Vec<i32> = removed.iter().map(|it| it.id).collect();
+        self.thumbs.invalidate_and_delete_batch(removed_ids, &self.cfg.data_dir, Some(&self.rt));
+        let mut files_to_delete = Vec::new();
+        let mut inactive_cleanups = Vec::new();
         for it in removed {
-            delete_thumb_file(&self.cfg.data_dir, it.id);
             let is_video = it.video_quality.is_some();
             match it.state {
                 State::Running(job) => {
                     job.cancel.cancel();
+                    let mut owned = it.temp_tracks;
+                    let was_explicit = it.temp_tracks_explicit;
+                    let url = it.url;
+                    let old_path = it.path;
                     self.rt.spawn(async move {
                         let _ = job.handle.await;
-                        if let Some(p) = it.path.or_else(|| job.stats.info().map(|i| i.path.clone())) {
-                            if is_video { ytdlp::cleanup(&p); } else { engine::discard(&p); }
+                        let latest = job.stats.info().map(|i| i.path);
+                        let target = latest.clone().or_else(|| old_path.clone());
+                        if let Some(ref p) = target {
+                            for th in job.stats.tracks() {
+                                if let Some(fname) = ytdlp::owned_temp_track_name(p, &th.path)
+                                    && !owned.contains(&fname)
+                                {
+                                    owned.push(fname);
+                                }
+                            }
+                            let ownership = if was_explicit || !owned.is_empty() {
+                                ytdlp::TrackOwnership::Explicit(&owned)
+                            } else {
+                                ytdlp::TrackOwnership::Legacy
+                            };
+                            if is_video {
+                                ytdlp::cleanup_with_ownership(p, ownership, Some(&url));
+                            } else {
+                                engine::discard_for_url(p, &url);
+                            }
+                        }
+                        if let (Some(old_p), Some(new_p)) = (&old_path, &latest)
+                            && old_p != new_p
+                        {
+                            let ownership = if was_explicit || !owned.is_empty() {
+                                ytdlp::TrackOwnership::Explicit(&owned)
+                            } else {
+                                ytdlp::TrackOwnership::Legacy
+                            };
+                            if is_video {
+                                ytdlp::cleanup_with_ownership(old_p, ownership, Some(&url));
+                            } else {
+                                engine::discard_for_url(old_p, &url);
+                            }
                         }
                     });
                 }
                 State::Done { .. } => {
                     if delete_files
-                        && let Some(p) = it.path.as_ref().filter(|p| p.exists())
-                        && std::fs::remove_file(p).is_ok()
+                        && let Some(p) = it.path
+                        && let Some(entry) = self.delete_guard.queue(p)
                     {
-                        deleted += 1;
+                        files_to_delete.push(entry);
                     }
                 }
-                _ => it.path.iter().for_each(|p| if is_video { ytdlp::cleanup(p); } else { engine::discard(p); }),
+                _ => {
+                    if let Some(p) = it.path {
+                        inactive_cleanups.push((p, is_video, it.temp_tracks, it.temp_tracks_explicit, it.url));
+                    }
+                }
             }
         }
         self.refresh_stats();
         self.save_soon();
-        self.toast(&if n == 0 {
-            "Nothing to clear".to_string()
-        } else if deleted > 0 {
-            format!("Cleared {n} download{} · deleted {deleted} file{}", if n == 1 { "" } else { "s" }, if deleted == 1 { "" } else { "s" })
-        } else {
-            format!("Cleared {n} download{}", if n == 1 { "" } else { "s" })
-        });
+        let report_deleted = !files_to_delete.is_empty();
+        if !files_to_delete.is_empty() || !inactive_cleanups.is_empty() {
+            let guard = self.delete_guard.clone();
+            self.rt.spawn_blocking(move || {
+                let mut deleted = 0usize;
+                for (p, ident, del_gen) in files_to_delete {
+                    if matches!(guard.remove_if_unchanged(&p, ident, del_gen), Ok(true)) {
+                        deleted += 1;
+                    }
+                }
+                for (p, is_video, temp_tracks, temp_tracks_explicit, url) in inactive_cleanups {
+                    let ownership = if temp_tracks_explicit || !temp_tracks.is_empty() {
+                        ytdlp::TrackOwnership::Explicit(&temp_tracks)
+                    } else {
+                        ytdlp::TrackOwnership::Legacy
+                    };
+                    if is_video {
+                        ytdlp::cleanup_with_ownership(&p, ownership, Some(&url));
+                    } else {
+                        engine::discard_for_url(&p, &url);
+                    }
+                }
+                if report_deleted {
+                    let msg = if deleted > 0 {
+                        format!(
+                            "Cleared {n} download{} · deleted {deleted} file{}",
+                            if n == 1 { "" } else { "s" },
+                            if deleted == 1 { "" } else { "s" }
+                        )
+                    } else {
+                        format!("Cleared {n} download{}", if n == 1 { "" } else { "s" })
+                    };
+                    let _ = slint::invoke_from_event_loop(move || with_ctl(move |c| c.toast(&msg)));
+                }
+            });
+        }
+        if !report_deleted {
+            self.toast(&if n == 0 {
+                "Nothing to clear".to_string()
+            } else {
+                format!("Cleared {n} download{}", if n == 1 { "" } else { "s" })
+            });
+        }
     }
 
     fn apply_limits(&mut self) {
@@ -3755,6 +6368,108 @@ impl Ctl {
             }
             _ => self.toast("File doesn't exist"),
         }
+    }
+
+    fn preview_file(&mut self, id: i32) {
+        let Some(i) = self.idx(id) else { return };
+        let it = &self.items[i];
+        if matches!(it.state, State::Done { .. }) {
+            self.open_file(id);
+            return;
+        }
+        if it.file_kind() != FileKind::Video {
+            return;
+        }
+        let Some(dest) = it.path.clone() else {
+            self.toast("Preparing preview…");
+            return;
+        };
+        let Some((player_name, player_bin)) = preview::find_player() else {
+            self.toast("Install mpv to preview incomplete videos");
+            return;
+        };
+
+        let (live_stats, dl_cancel) = match &it.state {
+            State::Running(job) => (Some(job.stats.clone()), Some(job.cancel.clone())),
+            _ => (None, None),
+        };
+        let tracks = preview::resolve_preview_tracks_owned(
+            &dest,
+            it.track_ownership(),
+            Some(&it.url),
+            live_stats.as_ref(),
+            dl_cancel.as_ref(),
+        );
+        let Some(video_track) = tracks.first().filter(|t| t.is_video) else {
+            self.toast(if live_stats.is_some() { "Preparing preview…" } else { "Download a little more to preview" });
+            return;
+        };
+
+        // For paused downloads, require verified video bytes starting at byte 0 before launching MPV.
+        if live_stats.is_none() {
+            let prefix = video_track.paused_ranges.contiguous_prefix();
+            if prefix < 64 * 1024 && !video_track.paused_ranges.complete {
+                self.toast("Download a little more to preview");
+                return;
+            }
+        }
+
+        if let Some(prev) = self.active_previews.remove(&id) {
+            prev.cancel();
+        }
+        let srv_cancel = CancellationToken::new();
+        self.active_previews.insert(id, srv_cancel.clone());
+        let title = it.name.clone();
+        let active_wait = live_stats.is_some() && {
+            let p = video_track
+                .live_stats
+                .as_ref()
+                .map(|s| s.ranges_snapshot().contiguous_prefix())
+                .unwrap_or(0);
+            p < 64 * 1024
+        };
+        self.toast(if active_wait { "Preparing preview…" } else { "Opening preview…" });
+
+        let cancel_for_task = srv_cancel.clone();
+        self.rt.spawn(async move {
+            let Ok(srv) = preview::start_server(tracks, cancel_for_task.clone()).await else {
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_ctl(move |ctl| {
+                        ctl.active_previews.remove(&id);
+                        ctl.toast("Couldn't start preview");
+                    });
+                });
+                return;
+            };
+            match preview::spawn_player(&player_name, &player_bin, &title, &srv.video_url, &srv.audio_urls) {
+                Ok(mut child) => {
+                    tokio::select! {
+                        _ = child.wait() => {}
+                        _ = cancel_for_task.cancelled() => {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                        }
+                    }
+                    srv.cancel.cancel();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        with_ctl(move |ctl| {
+                            if ctl.active_previews.get(&id).is_some_and(|c| c.is_cancelled()) {
+                                ctl.active_previews.remove(&id);
+                            }
+                        });
+                    });
+                }
+                Err(_) => {
+                    srv.cancel.cancel();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        with_ctl(move |ctl| {
+                            ctl.active_previews.remove(&id);
+                            ctl.toast("Couldn't launch video player");
+                        });
+                    });
+                }
+            }
+        });
     }
 
     fn copy_link(&self, id: i32) {
@@ -3932,8 +6647,24 @@ impl Ctl {
     fn raise_with_startup(&mut self, startup_id: Option<String>) {
         let was_background = self.background;
         self.background = false;
-        self.sync_all();
-        self.refresh_stats();
+        // Incrementally refresh ONLY rows/structures that actually changed while hidden
+        // instead of reconstructing the entire history model on every window raise.
+        if self.all_rows_dirty {
+            self.sync_all();
+        } else if !self.dirty_ui_rows.is_empty() {
+            let dirty: Vec<i32> = self.dirty_ui_rows.drain().collect();
+            for id in dirty {
+                if let Some(i) = self.idx(id) {
+                    self.sync_row(i);
+                }
+            }
+        }
+        if self.grouped_dirty {
+            self.rebuild_grouped();
+        }
+        if self.stats_dirty || was_background {
+            self.refresh_stats();
+        }
         if let Some(ui) = self.ui.upgrade() {
             let center = ui.window().with_winit_window(|_| ()).is_none().then(|| {
                 let (w, h) = self.win_size;
@@ -4056,6 +6787,9 @@ impl Ctl {
 
     /// Pause running downloads and wait briefly for engines to flush state.
     fn shutdown_jobs(&mut self) {
+        for (_, tok) in self.active_previews.drain() {
+            tok.cancel();
+        }
         let mut jobs = Vec::new();
         for (i, it) in self.items.iter_mut().enumerate() {
             match std::mem::replace(&mut it.state, State::Paused) {
@@ -4082,14 +6816,22 @@ impl Ctl {
                 it.total = it.total.max(it.done);
                 it.done = it.total;
                 it.headers.clear();
+                it.temp_tracks.clear();
+                it.temp_tracks_explicit = false;
                 it.state = State::Done { at: now_secs() };
             }
         }
+        self.running_ids.clear();
     }
 
-    /// Pause everything and wait (briefly) for the engine to persist its state.
+    /// Pause everything and wait (briefly) for the engine and dedicated HLS writers
+    /// to flush and persist their state.
     fn shutdown(&mut self) {
+        self.viewport_timer.stop();
+        self.media_scheduler.stop();
+        self.thumbs.cancel_all();
         self.shutdown_jobs();
+        let _ = ytdlp::wait_for_hls_writers(Duration::from_secs(5));
         self.save_now();
         self.persist.flush();
     }
@@ -4588,7 +7330,8 @@ impl App {
         };
 
         // ---- settings -> UI ---------------------------------------------------
-        let s = store::load_settings(&cfg.data_dir);
+        let loaded_settings = store::try_load_settings(&cfg.data_dir);
+        let s = loaded_settings.clone().unwrap_or_default();
         let group_mode = s.effective_group_mode();
         ui.set_download_folder(s.download_folder.as_str().into());
         ui.set_auto_subfolders(s.auto_subfolders);
@@ -4627,8 +7370,20 @@ impl App {
         }
 
         // ---- history: one model, the sidebar pages are filtered views of it ---------
-        let items: Vec<Item> = store::load_history(&cfg.data_dir).into_iter().map(Item::from_saved).collect();
-        let model = Rc::new(VecModel::from(items.iter().map(Item::row).collect::<Vec<_>>()));
+        let history_outcome = store::load_history_outcome(&cfg.data_dir);
+        let has_bad_history = cfg.data_dir.join("downloads.json.bad").exists();
+        let (loaded_history, safe_to_sweep_orphans) = match history_outcome {
+            store::LoadOutcome::Loaded(h) => (Some(h), !has_bad_history),
+            store::LoadOutcome::Missing => (None, !has_bad_history),
+            store::LoadOutcome::Failed => (None, false),
+        };
+        let mut items: Vec<Item> = loaded_history
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .map(Item::from_saved)
+            .collect();
+        let model = Rc::new(VecModel::from(items.iter_mut().map(Item::row_mut).collect::<Vec<_>>()));
         let page = Rc::new(Cell::new(0));
         let filtered = Rc::new(slint::FilterModel::new(model.clone(), {
             let page = page.clone();
@@ -4651,7 +7406,11 @@ impl App {
             filtered.reset();
             with_ctl(move |c| {
                 c.current_page = p;
+                if let Some(u) = c.ui.upgrade() {
+                    u.set_list_scroll_y(0.0);
+                }
                 c.rebuild_grouped();
+                c.reprioritize_media_queue();
             });
         });
 
@@ -4674,9 +7433,21 @@ impl App {
         let cookie_browsers = install::cookie_browsers();
         let browser_labels: Vec<SharedString> = cookie_browsers.iter().map(|&(name, _)| SharedString::from(name)).collect();
         ui.set_cookie_browsers(ModelRc::new(VecModel::from(browser_labels)));
-        let persist = PersistQueue::new(cfg.data_dir.clone(), |msg| {
-            let _ = slint::invoke_from_event_loop(move || with_ctl(move |c| c.toast(msg)));
-        });
+        let persist = PersistQueue::with_initial(
+            cfg.data_dir.clone(),
+            loaded_settings,
+            loaded_history,
+            |msg| {
+                let _ = slint::invoke_from_event_loop(move || with_ctl(move |c| c.toast(msg)));
+            },
+        );
+        let thumbs = ThumbRegistry::default();
+        for it in &mut items {
+            it.thumb_gen = thumbs.register_existing(it.id);
+        }
+        if safe_to_sweep_orphans {
+            thumbs.spawn_orphan_cleanup(&cfg.data_dir, rt.handle());
+        }
         let ctl = Rc::new(RefCell::new(Ctl {
             ui: ui.as_weak(),
             rt: rt.handle().clone(),
@@ -4684,11 +7455,23 @@ impl App {
             limiter: RateLimiter::new(speed_limit(s.speed_limit)),
             next_id: items.iter().map(|i| i.id).max().unwrap_or(0) + 1,
             items,
+            id_to_idx: HashMap::new(),
+            running_ids: Vec::new(),
             model,
             grouped_model,
+            grouped_index: HashMap::new(),
+            grouped_section_models: Vec::new(),
+            grouped_section_item_ids: Vec::new(),
+            grouped_section_keys: HashMap::new(),
+            collapse_gen: HashMap::new(),
             group_mode,
             collapsed_groups: HashSet::new(),
             current_page: 0,
+            stats_cache: SidebarCounters::default(),
+            dirty_ui_rows: HashSet::new(),
+            all_rows_dirty: false,
+            grouped_dirty: false,
+            stats_dirty: false,
             cfg,
             persist,
             tick: Timer::default(),
@@ -4698,6 +7481,7 @@ impl App {
             update_progress_timer: Timer::default(),
             tool_progress_timer: Timer::default(),
             video_inspect_timer: Timer::default(),
+            viewport_timer: Timer::default(),
             tools: tool_entries,
             tools_model,
             tools_prompted,
@@ -4720,12 +7504,21 @@ impl App {
             video_cookies: s.video_cookies,
             ipc: ipc_server,
             uninstalling: false,
+            active_previews: HashMap::new(),
+            media_sem: Arc::new(tokio::sync::Semaphore::new(3)),
+            media_scheduler: MediaScheduler::default(),
+            thumbs,
+            delete_guard: PendingFileDeletes::default(),
         }));
         CTL.with(|c| *c.borrow_mut() = Rc::downgrade(&ctl));
-        ctl.borrow().refresh_stats();
-        ctl.borrow().rebuild_grouped();
-        ctl.borrow().spawn_missing_media();
-        ctl.borrow().sync_tools_summary();
+        {
+            let mut c = ctl.borrow_mut();
+            c.rebuild_item_index();
+            c.refresh_stats();
+            c.rebuild_grouped();
+            c.spawn_startup_reconcile_and_media();
+            c.sync_tools_summary();
+        }
         if ctl.borrow().pending_whats_new.is_some() {
             Timer::single_shot(Duration::ZERO, || with_ctl(|c| c.maybe_show_whats_new()));
         }
@@ -4772,6 +7565,7 @@ impl App {
             on_remove => |c, id| c.remove(id);
             on_open_folder => |c, id| c.open_folder(id);
             on_open_file => |c, id| c.open_file(id);
+            on_preview_file => |c, id| c.preview_file(id);
             on_copy_link => |c, id| c.copy_link(id);
             on_browse_folder => |c| c.browse_folder();
             on_setup_extension => |c| c.setup_extension();
@@ -4785,6 +7579,7 @@ impl App {
             on_set_sort => |c, mode| c.set_sort(mode);
             on_set_group_mode => |c, v| c.set_group_mode(v);
             on_toggle_group_section => |c, key| c.toggle_group_section(key.into());
+            on_viewport_changed => |c| c.schedule_viewport_reprioritize();
             on_open_download_folder => |c| c.open_download_folder();
             on_quit_requested => |c| c.quit();
             on_check_tool_update => |c, idx| c.check_tool_update(idx.max(0) as usize, false);
@@ -4976,6 +7771,14 @@ mod tests {
             video_pre_extract: None,
             video_thumb: None,
             thumb_image: None,
+            thumb_partial_stage: 0,
+            remote_thumb_failed: false,
+            playable_prefix: false,
+            temp_tracks: Vec::new(),
+            temp_tracks_explicit: false,
+            reconcile_gen: 0,
+            reconciled: true,
+            thumb_gen: 0,
             duration: String::new(),
             quality: String::new(),
             video_fallback_tried: false,
@@ -4990,6 +7793,7 @@ mod tests {
             cap_locked: false,
             eta: EtaClock::default(),
             samples: VecDeque::new(),
+            row_cache: RowCache::default(),
         }
     }
 
@@ -5006,7 +7810,7 @@ mod tests {
         // Image preview
         let img_path = tmp.path().join("photo.png");
         std::fs::write(&img_path, &png_bytes).unwrap();
-        let (w, h, _) = extract_local_preview(&img_path, FileKind::Image, &cache).unwrap();
+        let (w, h, _) = extract_local_preview(&img_path, FileKind::Image, &cache, None).unwrap();
         assert_eq!((w, h), (84, 84));
         assert!(cache.is_file());
 
@@ -5021,7 +7825,7 @@ mod tests {
             zw.finish().unwrap();
         }
         let cache_epub = tmp.path().join("epub.png");
-        let (w, h, _) = extract_local_preview(&epub_path, FileKind::Doc, &cache_epub).unwrap();
+        let (w, h, _) = extract_local_preview(&epub_path, FileKind::Doc, &cache_epub, None).unwrap();
         assert_eq!((w, h), (68, 88));
 
         // APK launcher icon preview
@@ -5035,7 +7839,7 @@ mod tests {
             zw.finish().unwrap();
         }
         let cache_apk = tmp.path().join("apk.png");
-        let (w, h, _) = extract_local_preview(&apk_path, FileKind::App, &cache_apk).unwrap();
+        let (w, h, _) = extract_local_preview(&apk_path, FileKind::App, &cache_apk, None).unwrap();
         assert_eq!((w, h), (84, 84));
 
         assert!(supports_local_preview(FileKind::Image, "search.jpg"));
@@ -5163,16 +7967,276 @@ mod tests {
             video_prefs: None,
             duration: None,
             quality: None,
+            temp_tracks: None,
         };
-        let it = Item::from_saved(saved.clone());
+        let mut it = Item::from_saved(saved.clone());
+        // Startup `from_saved` performs zero synchronous disk I/O.
+        assert_eq!((it.done, it.total), (0, 1000));
+        let updates = run_startup_reconcile(collect_startup_reconcile_targets(std::slice::from_ref(&it)));
+        assert_eq!(updates.len(), 1);
+        let (row_changed, prog_changed) = apply_startup_reconcile_to_item(&mut it, &updates[0]);
+        assert!(row_changed && prog_changed);
         assert_eq!((it.done, it.total), (800, 1000));
 
         // Corrupt/missing .part size falls back to history's saved done.
         std::fs::File::create(&part).unwrap().set_len(500).unwrap();
-        let fallback = Item::from_saved(saved);
+        let mut fallback = Item::from_saved(saved);
+        let fb_updates = run_startup_reconcile(collect_startup_reconcile_targets(std::slice::from_ref(&fallback)));
+        let (_, fb_prog) = apply_startup_reconcile_to_item(&mut fallback, &fb_updates[0]);
+        assert!(!fb_prog);
         assert_eq!((fallback.done, fallback.total), (0, 1000));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn playlist_dedupe_filters_existing_and_intra_batch_duplicates_preserving_order() {
+        let mut done_item = test_item();
+        done_item.id = 1;
+        done_item.url = "https://www.youtube.com/watch?v=doneVid0001".into();
+        done_item.video_quality = Some(0);
+        done_item.state = State::Done { at: 100 };
+
+        let mut active_item = test_item();
+        active_item.id = 2;
+        active_item.url = "https://www.youtube.com/watch?v=busyVid0002&list=PLold".into();
+        active_item.video_quality = Some(0);
+        active_item.state = State::Paused;
+
+        let mk_entry = |index: usize, url: &str, title: &str| ytdlp::PlaylistEntry {
+            index,
+            id: None,
+            url: url.into(),
+            title: title.into(),
+            duration: "3:00".into(),
+            duration_secs: Some(180.0),
+            thumbnail_url: None,
+        };
+
+        let selected = vec![
+            mk_entry(1, "https://youtu.be/doneVid0001?t=10", "Completed Can Redownload"),
+            mk_entry(2, "https://youtu.be/busyVid0002?t=5", "Duplicate Of Unfinished"),
+            mk_entry(3, "https://www.youtube.com/watch?v=freshVid003&list=PL1", "Fresh First"),
+            mk_entry(4, "https://youtu.be/freshVid003?si=dup", "Intra-batch Canonical Dup"),
+            mk_entry(5, "https://www.youtube.com/watch?v=freshVid004", "Fresh Second"),
+        ];
+
+        let kept = filter_new_playlist_entries(&[done_item, active_item], selected);
+        let kept_titles: Vec<&str> = kept.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(
+            kept_titles,
+            vec!["Completed Can Redownload", "Fresh First", "Fresh Second"],
+            "must allow completed redownload, skip unfinished canonical match, dedupe within batch, and preserve order"
+        );
+    }
+
+    #[test]
+    fn startup_reconcile_skips_non_video_preview_and_rejects_stale_updates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dl_dir = tmp.path();
+
+        // 1. Non-video `.zip` with >64 KiB downloaded: progress reconciles, playable_prefix MUST stay false.
+        let zip_dest = dl_dir.join("archive.zip");
+        let zip_part = dl_dir.join("archive.zip.part");
+        let zip_meta = dl_dir.join("archive.zip.part.json");
+        std::fs::File::create(&zip_part).unwrap().set_len(1_000_000).unwrap();
+        std::fs::write(
+            &zip_meta,
+            r#"{"url":"https://example.com/archive.zip","total":1000000,"segments":[[500000,1000000]]}"#,
+        )
+        .unwrap();
+
+        // 2. Paused video with >=64 KiB HLS track: playable_prefix MUST become true.
+        let vid_dest = dl_dir.join("clip.mp4");
+        let vid_track_part = dl_dir.join("clip.mp4.sdm-v.312.mp4.part");
+        let vid_track_hls = dl_dir.join("clip.mp4.sdm-v.312.mp4.hls.json");
+        std::fs::write(&vid_track_part, vec![0u8; 128 * 1024]).unwrap();
+        std::fs::write(
+            &vid_track_hls,
+            r#"{"key":"ytdlp:vid00000001:312:v","total_segs":10,"next_seg":1,"written":131072,"init_bytes":0,"media_done":1,"media_bytes":131072,"media_secs":5.0}"#,
+        )
+        .unwrap();
+
+        let mk_saved = |id: i32, name: &str, dest: &std::path::Path, is_vid: bool| Saved {
+            id,
+            url: format!("https://example.com/{name}"),
+            name: name.into(),
+            dir: dl_dir.to_string_lossy().into_owned(),
+            path: Some(dest.to_string_lossy().into_owned()),
+            total: 1_000_000,
+            done: 0,
+            complete: false,
+            connections: 8,
+            finished: None,
+            headers: Vec::new(),
+            video_quality: is_vid.then_some(0),
+            video_format: None,
+            video_prefs: None,
+            duration: None,
+            quality: None,
+            temp_tracks: None,
+        };
+
+        let mut items = vec![
+            Item::from_saved(mk_saved(1, "archive.zip", &zip_dest, false)),
+            Item::from_saved(mk_saved(2, "clip.mp4", &vid_dest, true)),
+        ];
+        let targets = collect_startup_reconcile_targets(&items);
+        assert!(!targets[0].is_video, "non-video archive must skip preview discovery");
+        assert!(targets[1].is_video, "video item must enable preview discovery");
+        let updates = run_startup_reconcile(targets);
+        assert_eq!(updates.len(), 2);
+
+        // Apply to untouched items.
+        let (rc0, pc0) = apply_startup_reconcile_to_item(&mut items[0], &updates[0]);
+        assert!(rc0 && pc0);
+        assert_eq!((items[0].done, items[0].total), (500_000, 1_000_000));
+        assert!(!items[0].playable_prefix, "non-video .zip must never become playable_prefix");
+
+        let (rc1, _) = apply_startup_reconcile_to_item(&mut items[1], &updates[1]);
+        assert!(rc1);
+        assert!(items[1].playable_prefix, "paused video with >=64KiB track must become playable_prefix");
+
+        // Stale case A: item was resumed and paused again (ABA back to Paused with newer progress & bumped gen).
+        let mut aba = Item::from_saved(mk_saved(1, "archive.zip", &zip_dest, false));
+        aba.done = 900_000;
+        aba.reconcile_gen = aba.reconcile_gen.wrapping_add(1);
+        let (rc_aba, pc_aba) = apply_startup_reconcile_to_item(&mut aba, &updates[0]);
+        assert!(!rc_aba && !pc_aba, "ABA generation mismatch must reject stale update");
+        assert_eq!(aba.done, 900_000);
+
+        // Stale case B: item is now Running.
+        let mut running = Item::from_saved(mk_saved(1, "archive.zip", &zip_dest, false));
+        running.done = 750_000;
+        let _rt = attach_running(&mut running);
+        let (rc_run, pc_run) = apply_startup_reconcile_to_item(&mut running, &updates[0]);
+        assert!(!rc_run && !pc_run, "Running item must reject stale update");
+        assert_eq!(running.done, 750_000);
+
+        // Stale case C: item path changed (e.g. container switch .mp4 -> .mkv).
+        let mut moved = Item::from_saved(mk_saved(2, "clip.mp4", &vid_dest, true));
+        moved.path = Some(dl_dir.join("clip.mkv"));
+        let (rc_mov, _) = apply_startup_reconcile_to_item(&mut moved, &updates[1]);
+        assert!(!rc_mov, "path change must reject stale update");
+        assert!(!moved.playable_prefix);
+
+        // Stale case D: item completed before reconcile returned.
+        let mut finished = Item::from_saved(mk_saved(1, "archive.zip", &zip_dest, false));
+        finished.done = 1_000_000;
+        finished.state = State::Done { at: 123 };
+        let (rc_done, _) = apply_startup_reconcile_to_item(&mut finished, &updates[0]);
+        assert!(!rc_done, "completed item must reject stale update");
+        assert_eq!(finished.done, 1_000_000);
+
+        // Multi-track YouTube restore: 64 KiB video + 64 KiB audio => 128 KiB / 640 KiB (20%) + playable preview.
+        let yt_dest = dl_dir.join("yt_multi.mp4");
+        let yt_v = dl_dir.join("yt_multi.mp4.sdm-v.312.mp4");
+        let yt_a = dl_dir.join("yt_multi.mp4.sdm-a.234.m4a");
+        std::fs::File::create(dl_dir.join("yt_multi.mp4.sdm-v.312.mp4.part")).unwrap().set_len(512 * 1024).unwrap();
+        std::fs::write(
+            dl_dir.join("yt_multi.mp4.sdm-v.312.mp4.part.json"),
+            r#"{"url":"ytdlp:123456789ab:312:v","total":524288,"segments":[[65536,524288]]}"#,
+        )
+        .unwrap();
+        std::fs::File::create(dl_dir.join("yt_multi.mp4.sdm-a.234.m4a.part")).unwrap().set_len(128 * 1024).unwrap();
+        std::fs::write(
+            dl_dir.join("yt_multi.mp4.sdm-a.234.m4a.part.json"),
+            r#"{"url":"ytdlp:123456789ab:234:a","total":131072,"segments":[[65536,131072]]}"#,
+        )
+        .unwrap();
+        let _ = (yt_v, yt_a);
+        let mut yt_saved = mk_saved(3, "yt_multi.mp4", &yt_dest, true);
+        yt_saved.url = "https://www.youtube.com/watch?v=123456789ab".into();
+        yt_saved.total = 0;
+        yt_saved.done = 0;
+        yt_saved.temp_tracks = Some(vec!["yt_multi.mp4.sdm-v.312.mp4".into(), "yt_multi.mp4.sdm-a.234.m4a".into()]);
+        let mut yt_item = Item::from_saved(yt_saved);
+        assert!(!yt_item.reconciled);
+        let yt_updates = run_startup_reconcile(collect_startup_reconcile_targets(std::slice::from_ref(&yt_item)));
+        let (rc_yt, pc_yt) = apply_startup_reconcile_to_item(&mut yt_item, &yt_updates[0]);
+        assert!(rc_yt && pc_yt && yt_item.reconciled);
+        assert_eq!((yt_item.done, yt_item.total), (128 * 1024, 640 * 1024));
+        assert!(yt_item.playable_prefix);
+
+        // When combined total cannot be determined, preserve existing `it.total` (and never turn 0 into 100%).
+        let mut preserve_total = Item::from_saved(mk_saved(4, "yt_multi.mp4", &yt_dest, true));
+        preserve_total.total = 900_000;
+        preserve_total.done = 0;
+        let partial_upd = StartupReconcileUpdate {
+            id: 4,
+            expected_gen: 0,
+            expected_path: yt_dest.clone(),
+            progress: Some((128 * 1024, None)),
+            playable_prefix: true,
+        };
+        apply_startup_reconcile_to_item(&mut preserve_total, &partial_upd);
+        assert_eq!((preserve_total.done, preserve_total.total), (128 * 1024, 900_000));
+
+        // Ownership consistency #1: different YouTube video ID must disable progress, `can_preview`, AND paused playback resolver.
+        let mut wrong_vid_saved = mk_saved(5, "yt_multi.mp4", &yt_dest, true);
+        wrong_vid_saved.url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into();
+        wrong_vid_saved.total = 640 * 1024;
+        wrong_vid_saved.done = 0;
+        let mut wrong_vid_item = Item::from_saved(wrong_vid_saved);
+        let wv_updates = run_startup_reconcile(collect_startup_reconcile_targets(std::slice::from_ref(&wrong_vid_item)));
+        apply_startup_reconcile_to_item(&mut wrong_vid_item, &wv_updates[0]);
+        assert_eq!(wrong_vid_item.done, 0, "foreign video ID must not restore progress");
+        assert!(!wrong_vid_item.playable_prefix, "foreign video ID must not enable preview");
+        assert!(
+            preview::resolve_preview_tracks_owned(
+                &yt_dest,
+                wrong_vid_item.track_ownership(),
+                Some(&wrong_vid_item.url),
+                None,
+                None,
+            )
+            .is_empty(),
+            "foreign video ID must not return foreign tracks to preview playback"
+        );
+
+        // Ownership consistency #2: invalid explicit `temp_tracks` filtered to empty MUST NOT fall back to legacy discovery,
+        // AND must persist that explicit empty ownership across save -> reload -> remove!
+        let mut invalid_explicit_saved = mk_saved(6, "yt_multi.mp4", &yt_dest, true);
+        invalid_explicit_saved.url = "https://www.youtube.com/watch?v=123456789ab".into();
+        invalid_explicit_saved.total = 640 * 1024;
+        invalid_explicit_saved.done = 0;
+        invalid_explicit_saved.temp_tracks = Some(vec!["../outside.mp4".into(), "yt_multi.mp4".into()]);
+        let mut invalid_explicit_item = Item::from_saved(invalid_explicit_saved);
+        assert!(invalid_explicit_item.temp_tracks_explicit);
+        assert!(invalid_explicit_item.temp_tracks.is_empty());
+        let ie_updates =
+            run_startup_reconcile(collect_startup_reconcile_targets(std::slice::from_ref(&invalid_explicit_item)));
+        apply_startup_reconcile_to_item(&mut invalid_explicit_item, &ie_updates[0]);
+        assert_eq!(invalid_explicit_item.done, 0, "invalid explicit temp_tracks must not fall back to legacy tracks");
+        assert!(!invalid_explicit_item.playable_prefix, "invalid explicit temp_tracks must not enable preview");
+        assert!(
+            preview::resolve_preview_tracks_owned(
+                &yt_dest,
+                invalid_explicit_item.track_ownership(),
+                Some(&invalid_explicit_item.url),
+                None,
+                None,
+            )
+            .is_empty(),
+            "invalid explicit temp_tracks must not resolve tracks for playback"
+        );
+
+        // Save -> JSON round-trip -> restart -> verify still Explicit([]) -> remove -> unowned tracks survive!
+        let serialized = serde_json::to_vec(&invalid_explicit_item.saved()).unwrap();
+        let reloaded_saved: Saved = serde_json::from_slice(&serialized).unwrap();
+        assert_eq!(reloaded_saved.temp_tracks, Some(Vec::new()), "explicit empty temp_tracks must persist as Some([])");
+        let mut restarted = Item::from_saved(reloaded_saved);
+        assert!(restarted.temp_tracks_explicit, "restarted item must preserve explicit ownership flag");
+        assert!(restarted.temp_tracks.is_empty());
+        let rs_updates = run_startup_reconcile(collect_startup_reconcile_targets(std::slice::from_ref(&restarted)));
+        apply_startup_reconcile_to_item(&mut restarted, &rs_updates[0]);
+        assert_eq!(restarted.done, 0, "restarted item must still not fall back to legacy tracks");
+        assert!(!restarted.playable_prefix, "restarted item must still not enable preview");
+        ytdlp::cleanup_with_ownership(&yt_dest, restarted.track_ownership(), Some(&restarted.url));
+        assert!(dl_dir.join("yt_multi.mp4.sdm-v.312.mp4.part").exists(), "unowned video .part must survive post-restart remove");
+        assert!(dl_dir.join("yt_multi.mp4.sdm-v.312.mp4.part.json").exists(), "unowned video .part.json must survive post-restart remove");
+        assert!(dl_dir.join("yt_multi.mp4.sdm-a.234.m4a.part").exists(), "unowned audio .part must survive post-restart remove");
+        assert!(dl_dir.join("yt_multi.mp4.sdm-a.234.m4a.part.json").exists(), "unowned audio .part.json must survive post-restart remove");
     }
 
     #[test]
@@ -5207,6 +8271,7 @@ mod tests {
             pausing: false,
             resume: false,
             started_at: Instant::now(),
+            seeded_done: 0,
         });
         assert_eq!(it.row().detail, "Setting up video tools…");
 
@@ -5273,6 +8338,7 @@ mod tests {
             embed_metadata: Some(("Title".into(), Some("Artist".into()))),
             cookies: Some("chrome".into()),
             filename_stem: Some("1. Intro".into()),
+            audio_langs: vec!["en".into(), "es".into()],
         };
         it.video_quality = Some(0);
         it.video_format = Some("137+140".into());
@@ -5295,6 +8361,7 @@ mod tests {
             pausing: false,
             resume: false,
             started_at: Instant::now(),
+            seeded_done: 0,
         });
         rt
     }
@@ -5549,5 +8616,1129 @@ mod tests {
         assert_eq!(normalize_quality_hint("2K"), "1440p");
         assert_eq!(normalize_quality_hint("1080p"), "1080p");
         assert_eq!(normalize_quality_hint("Best Audio"), "");
+    }
+
+    #[test]
+    #[ignore = "manual benchmark"]
+    fn bench_batch2_startup_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dl_dir = tmp.path().join("Downloads");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        // Populate 5,000 unrelated files in the shared downloads directory.
+        for i in 0..5000 {
+            let _ = std::fs::File::create(dl_dir.join(format!("unrelated_{i:04}.dat")));
+        }
+
+        // Build 1,000 history items: 900 completed, 50 unfinished non-videos, 50 unfinished videos.
+        let mut history = Vec::with_capacity(1000);
+        for i in 0..900 {
+            history.push(Saved {
+                id: i + 1,
+                url: format!("https://example.com/done_{i}.zip"),
+                name: format!("done_{i}.zip"),
+                dir: dl_dir.to_string_lossy().into_owned(),
+                path: Some(dl_dir.join(format!("done_{i}.zip")).to_string_lossy().into_owned()),
+                total: 10_000_000,
+                done: 10_000_000,
+                complete: true,
+                connections: 8,
+                finished: Some(1_700_000_000 + i as u64),
+                headers: Vec::new(),
+                video_quality: None,
+                video_format: None,
+                video_prefs: None,
+                duration: None,
+                quality: None,
+                temp_tracks: None,
+            });
+        }
+        for i in 0..50 {
+            let dest = dl_dir.join(format!("archive_{i:02}.zip"));
+            let part = dl_dir.join(format!("archive_{i:02}.zip.part"));
+            let meta = dl_dir.join(format!("archive_{i:02}.zip.part.json"));
+            std::fs::File::create(&part).unwrap().set_len(1_000_000).unwrap();
+            std::fs::write(
+                &meta,
+                format!("{{\"url\":\"https://example.com/archive_{i:02}.zip\",\"total\":1000000,\"etag\":null,\"last_modified\":null,\"segments\":[[500000,1000000]]}}"),
+            )
+            .unwrap();
+            history.push(Saved {
+                id: 901 + i,
+                url: format!("https://example.com/archive_{i:02}.zip"),
+                name: format!("archive_{i:02}.zip"),
+                dir: dl_dir.to_string_lossy().into_owned(),
+                path: Some(dest.to_string_lossy().into_owned()),
+                total: 1_000_000,
+                done: 0,
+                complete: false,
+                connections: 8,
+                finished: None,
+                headers: Vec::new(),
+                video_quality: None,
+                video_format: None,
+                video_prefs: None,
+                duration: None,
+                quality: None,
+                temp_tracks: None,
+            });
+        }
+        for i in 0..50 {
+            let dest = dl_dir.join(format!("clip_{i:02}.mp4"));
+            if i < 5 {
+                let tr_part = dl_dir.join(format!("clip_{i:02}.mp4.sdm-v.312.mp4.part"));
+                let tr_hls = dl_dir.join(format!("clip_{i:02}.mp4.sdm-v.312.mp4.hls.json"));
+                std::fs::write(&tr_part, vec![0u8; 128 * 1024]).unwrap();
+                std::fs::write(
+                    &tr_hls,
+                    format!("{{\"key\":\"ytdlp:vid{i:08}:312:v\",\"total_segs\":10,\"next_seg\":1,\"written\":131072,\"init_bytes\":0,\"media_done\":1,\"media_bytes\":131072,\"media_secs\":5.0}}"),
+                )
+                .unwrap();
+            }
+            history.push(Saved {
+                id: 951 + i,
+                url: format!("https://www.youtube.com/watch?v=vid{i:08}"),
+                name: format!("clip_{i:02}.mp4"),
+                dir: dl_dir.to_string_lossy().into_owned(),
+                path: Some(dest.to_string_lossy().into_owned()),
+                total: 10_000_000,
+                done: 131_072,
+                complete: false,
+                connections: 8,
+                finished: None,
+                headers: Vec::new(),
+                video_quality: Some(0),
+                video_format: Some("312+234".into()),
+                video_prefs: None,
+                duration: None,
+                quality: Some("1080p".into()),
+                temp_tracks: None,
+            });
+        }
+
+        let t0 = Instant::now();
+        let mut items: Vec<Item> = history.into_iter().map(Item::from_saved).collect();
+        let ui_dt = t0.elapsed();
+
+        let t1 = Instant::now();
+        let targets = collect_startup_reconcile_targets(&items);
+        let updates = run_startup_reconcile(targets);
+        let bg_dt = t1.elapsed();
+
+        let t2 = Instant::now();
+        for upd in &updates {
+            if let Some(it) = items.iter_mut().find(|x| x.id == upd.id) {
+                apply_startup_reconcile_to_item(it, upd);
+            }
+        }
+        let apply_dt = t2.elapsed();
+
+        let playable_cnt = items.iter().filter(|it| it.playable_prefix).count();
+        let reconciled_zips = items.iter().filter(|it| it.name.ends_with(".zip") && !matches!(it.state, State::Done { .. }) && it.done == 500_000).count();
+        assert_eq!(playable_cnt, 5, "only the 5 paused videos should be playable");
+        assert_eq!(reconciled_zips, 50);
+        eprintln!(
+            "[BENCH startup_history 1000items/5000files] ui_from_saved={:.3}ms bg_reconcile={:.3}ms apply={:.3}ms playable={playable_cnt} zips_reconciled={reconciled_zips}",
+            ui_dt.as_secs_f64() * 1000.0,
+            bg_dt.as_secs_f64() * 1000.0,
+            apply_dt.as_secs_f64() * 1000.0
+        );
+    }
+
+    #[test]
+    #[ignore = "manual benchmark"]
+    fn bench_batch3_playlist_dedupe_and_insert() {
+        let mut existing: Vec<Item> = (0..500)
+            .map(|i| {
+                let mut it = test_item();
+                it.id = i + 1;
+                it.url = format!("https://www.youtube.com/watch?v=ex{i:09}&list=PLexist");
+                it.name = format!("Existing {i}");
+                it.video_quality = Some(0);
+                it.state = State::Paused;
+                it
+            })
+            .collect();
+
+        let mut selected: Vec<ytdlp::PlaylistEntry> = Vec::with_capacity(200);
+        for i in 0..180 {
+            selected.push(ytdlp::PlaylistEntry {
+                index: i + 1,
+                id: Some(format!("nw{i:09}")),
+                url: format!("https://www.youtube.com/watch?v=nw{i:09}&list=PLnew"),
+                title: format!("Playlist Video {}", i + 1),
+                duration: "10:00".into(),
+                duration_secs: Some(600.0),
+                thumbnail_url: None,
+            });
+        }
+        // 10 matching existing unfinished downloads (via youtu.be canonical variant)
+        for i in 0..10 {
+            selected.push(ytdlp::PlaylistEntry {
+                index: 181 + i,
+                id: Some(format!("ex{i:09}")),
+                url: format!("https://youtu.be/ex{i:09}?t=42"),
+                title: format!("Dup Existing {i}"),
+                duration: "5:00".into(),
+                duration_secs: Some(300.0),
+                thumbnail_url: None,
+            });
+        }
+        // 10 duplicates within the incoming batch itself
+        for i in 0..10 {
+            selected.push(ytdlp::PlaylistEntry {
+                index: 191 + i,
+                id: Some(format!("nw{i:09}")),
+                url: format!("https://youtu.be/nw{i:09}?si=abc"),
+                title: format!("Dup Batch {i}"),
+                duration: "10:00".into(),
+                duration_secs: Some(600.0),
+                thumbnail_url: None,
+            });
+        }
+
+        let t0 = Instant::now();
+        let to_add = filter_new_playlist_entries(&existing, selected);
+        let dedupe_dt = t0.elapsed();
+
+        let t1 = Instant::now();
+        let added = to_add.len();
+        let base_id = 501;
+        let mut new_items: Vec<Item> = Vec::with_capacity(added);
+        for (offset, entry) in to_add.into_iter().enumerate() {
+            let mut it = test_item();
+            it.id = base_id + (added - 1 - offset) as i32;
+            it.url = entry.url;
+            it.name = entry.title;
+            it.video_quality = Some(0);
+            new_items.push(it);
+        }
+        let old = std::mem::replace(&mut existing, new_items);
+        existing.extend(old);
+        let insert_dt = t1.elapsed();
+        assert_eq!(existing.len(), 680, "must dedupe both existing matches and intra-batch duplicates");
+        eprintln!(
+            "[BENCH playlist 200vs500] dedupe={:.3}ms insert={:.3}ms total={:.3}ms final_len={}",
+            dedupe_dt.as_secs_f64() * 1000.0,
+            insert_dt.as_secs_f64() * 1000.0,
+            (dedupe_dt + insert_dt).as_secs_f64() * 1000.0,
+            existing.len()
+        );
+    }
+
+    #[test]
+    #[ignore = "manual benchmark"]
+    fn bench_batch4_ffmpeg_completed_thumb() {
+        let Some(ffmpeg) = tools::find_tool("ffmpeg").or_else(|| preview::find_in_path("ffmpeg")) else {
+            eprintln!("[BENCH ffmpeg_thumb] skipped (ffmpeg missing)");
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        for (label, size) in [("1080p", "1920x1080"), ("4k", "3840x2160")] {
+            let vid = tmp.path().join(format!("sample_{label}.mp4"));
+            let ok = std::process::Command::new(&ffmpeg)
+                .args([
+                    "-y",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("testsrc2=size={size}:rate=24:duration=1"),
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-movflags",
+                    "+faststart",
+                ])
+                .arg(&vid)
+                .status()
+                .is_ok_and(|s| s.success());
+            assert!(ok, "failed to generate {label} sample");
+
+            let cache = tmp.path().join(format!("thumb_{label}.png"));
+            let iters = 5usize;
+            let t0 = Instant::now();
+            let mut last = None;
+            for _ in 0..iters {
+                let _ = std::fs::remove_file(&cache);
+                last = extract_thumb_with_ffmpeg(&vid, FileKind::Video, &cache, None);
+            }
+            let dt = t0.elapsed();
+            let (w, h, _) = last.expect("thumb extracted");
+            let cached_bytes = std::fs::metadata(&cache).map(|m| m.len()).unwrap_or(0);
+            assert_eq!((w, h), (144, 80));
+            eprintln!(
+                "[BENCH ffmpeg_thumb {label} iters={iters}] avg={:.3}ms cached_png={cached_bytes}B dims={w}x{h}",
+                dt.as_secs_f64() * 1000.0 / iters as f64
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_timeout_kills_process_group_and_descendants_within_deadline() {
+        // 1. Direct sleeping process.
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 2"]);
+        let t0 = Instant::now();
+        let out = preview::run_command_with_timeout(cmd, None, Duration::from_millis(120), 64 * 1024, None);
+        let dt = t0.elapsed();
+        assert!(out.is_none(), "direct sleeping subprocess must return None");
+        assert!(dt < Duration::from_millis(700), "direct sleeping subprocess took too long: {dt:?}");
+
+        // 2. Child with sleeping descendant holding stdout.
+        let mut cmd2 = std::process::Command::new("sh");
+        cmd2.args(["-c", "sleep 2 & wait"]);
+        let t1 = Instant::now();
+        let out2 = preview::run_command_with_timeout(cmd2, None, Duration::from_millis(120), 64 * 1024, None);
+        let dt2 = t1.elapsed();
+        assert!(out2.is_none(), "child with sleeping descendant must return None");
+        assert!(dt2 < Duration::from_millis(700), "child with sleeping descendant stalled past deadline: {dt2:?}");
+
+        // 3. Parent exits immediately while sleeping descendant inherits stdout.
+        let mut cmd3 = std::process::Command::new("sh");
+        cmd3.args(["-c", "sleep 2 & exit 0"]);
+        let t2 = Instant::now();
+        let out3 = preview::run_command_with_timeout(cmd3, None, Duration::from_millis(120), 64 * 1024, None);
+        let dt3 = t2.elapsed();
+        assert!(out3.is_none(), "exited parent with stdout-retaining descendant must time out");
+        assert!(
+            dt3 < Duration::from_millis(700),
+            "exited parent with stdout-retaining descendant stalled past deadline: {dt3:?}"
+        );
+
+        // 4. CancellationToken aborts a running subprocess early.
+        let cancel = CancellationToken::new();
+        let cancel_bg = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            cancel_bg.cancel();
+        });
+        let mut cmd4 = std::process::Command::new("sh");
+        cmd4.args(["-c", "sleep 2 & wait"]);
+        let t3 = Instant::now();
+        let out4 = preview::run_command_with_timeout(
+            cmd4,
+            None,
+            Duration::from_secs(5),
+            64 * 1024,
+            Some(&cancel),
+        );
+        let dt4 = t3.elapsed();
+        assert!(out4.is_none(), "cancelled subprocess must return None");
+        assert!(dt4 < Duration::from_millis(700), "cancelled subprocess took too long: {dt4:?}");
+    }
+
+    #[tokio::test]
+    async fn fetch_bounded_bytes_enforces_limit_across_all_thumbnail_paths() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let bytes_sent_chunked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bytes_sent_srv = bytes_sent_chunked.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else { break };
+                let sent = bytes_sent_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req.split_whitespace().nth(1).unwrap_or("/");
+                    if path == "/too-big-cl" {
+                        let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 10485760\r\nConnection: close\r\n\r\n";
+                        let _ = s.write_all(hdr.as_bytes()).await;
+                    } else if path == "/too-big-chunked" {
+                        let hdr = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                        if s.write_all(hdr.as_bytes()).await.is_ok() {
+                            let block = vec![b'A'; 64 * 1024];
+                            // Attempt to stream 16 MiB chunked; every thumbnail path MUST abort early!
+                            for _ in 0..256 {
+                                let frame_hdr = format!("{:x}\r\n", block.len());
+                                if s.write_all(frame_hdr.as_bytes()).await.is_err()
+                                    || s.write_all(&block).await.is_err()
+                                    || s.write_all(b"\r\n").await.is_err()
+                                {
+                                    break;
+                                }
+                                sent.fetch_add(block.len(), std::sync::atomic::Ordering::Relaxed);
+                                tokio::task::yield_now().await;
+                            }
+                            let _ = s.write_all(b"0\r\n\r\n").await;
+                        }
+                    } else if let Some(sz_str) = path.strip_prefix("/exact/") {
+                        if let Ok(sz) = sz_str.parse::<usize>() {
+                            let hdr = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                            if s.write_all(hdr.as_bytes()).await.is_ok() {
+                                let block = vec![b'B'; 64 * 1024];
+                                let mut rem = sz;
+                                while rem > 0 {
+                                    let n = rem.min(block.len());
+                                    let frame_hdr = format!("{n:x}\r\n");
+                                    if s.write_all(frame_hdr.as_bytes()).await.is_err()
+                                        || s.write_all(&block[..n]).await.is_err()
+                                        || s.write_all(b"\r\n").await.is_err()
+                                    {
+                                        break;
+                                    }
+                                    rem -= n;
+                                }
+                                let _ = s.write_all(b"0\r\n\r\n").await;
+                            }
+                        }
+                    } else {
+                        let body = b"small-ok-thumb";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes()).await;
+                        let _ = s.write_all(body).await;
+                    }
+                });
+            }
+        });
+
+        let client = engine::client().unwrap();
+        let ok = ytdlp::fetch_bounded_bytes(&client, &format!("http://{addr}/ok"), MAX_REMOTE_THUMB_BYTES, Duration::from_secs(5))
+            .await;
+        assert_eq!(ok.as_deref(), Some(&b"small-ok-thumb"[..]));
+
+        // 1. Declared Content-Length > 6 MiB is rejected immediately.
+        let big_cl = ytdlp::fetch_bounded_bytes(
+            &client,
+            &format!("http://{addr}/too-big-cl"),
+            MAX_REMOTE_THUMB_BYTES,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(big_cl.is_none(), "Content-Length > 6 MiB must be rejected immediately");
+
+        // 2. Exact deterministic boundary checks (`limit` accepted vs `limit + 1` rejected)
+        //    across all three configured thumbnail byte limits (4 MiB, 6 MiB, 8 MiB).
+        for limit in [4 * 1024 * 1024usize, MAX_REMOTE_THUMB_BYTES, 8 * 1024 * 1024usize] {
+            let at_limit = ytdlp::fetch_bounded_bytes(
+                &client,
+                &format!("http://{addr}/exact/{limit}"),
+                limit,
+                Duration::from_secs(5),
+            )
+            .await;
+            assert_eq!(at_limit.as_ref().map(Vec::len), Some(limit), "exact {limit} B response must succeed");
+
+            let over_by_one = ytdlp::fetch_bounded_bytes(
+                &client,
+                &format!("http://{addr}/exact/{}", limit + 1),
+                limit,
+                Duration::from_secs(5),
+            )
+            .await;
+            assert!(over_by_one.is_none(), "limit+1 ({}) B response must be rejected", limit + 1);
+        }
+
+        // 3. Download row path (6 MiB) aborts 16 MiB chunked stream before EOF.
+        bytes_sent_chunked.store(0, std::sync::atomic::Ordering::Relaxed);
+        let big_row = ytdlp::fetch_bounded_bytes(
+            &client,
+            &format!("http://{addr}/too-big-chunked"),
+            MAX_REMOTE_THUMB_BYTES,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(big_row.is_none(), "row chunked stream > 6 MiB must abort mid-stream");
+        let sent_row = bytes_sent_chunked.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(sent_row < 16 * 1024 * 1024, "row fetch streamed entire 16 MiB body: {sent_row} B");
+
+        // 4. Playlist thumbnail path (4 MiB) aborts 16 MiB chunked stream before EOF.
+        bytes_sent_chunked.store(0, std::sync::atomic::Ordering::Relaxed);
+        let big_pl = ytdlp::fetch_thumbnail_small(&client, &format!("http://{addr}/too-big-chunked"), 144, 80).await;
+        assert!(big_pl.is_none(), "playlist thumbnail > 4 MiB must abort mid-stream");
+        let sent_pl = bytes_sent_chunked.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(sent_pl < 16 * 1024 * 1024, "playlist fetch streamed entire 16 MiB body: {sent_pl} B");
+
+        // 5. Video dialog / embedding thumbnail path (8 MiB) aborts 16 MiB chunked stream before EOF.
+        bytes_sent_chunked.store(0, std::sync::atomic::Ordering::Relaxed);
+        let big_dlg = ytdlp::fetch_thumbnail(&client, &format!("http://{addr}/too-big-chunked")).await;
+        assert!(big_dlg.is_none(), "dialog thumbnail > 8 MiB must abort mid-stream");
+        let sent_dlg = bytes_sent_chunked.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(sent_dlg < 16 * 1024 * 1024, "dialog fetch streamed entire 16 MiB body: {sent_dlg} B");
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn paused_video_thumbnail_enforces_ownership_even_when_dest_file_exists() {
+        let Some(ffmpeg) = tools::find_tool("ffmpeg").or_else(|| preview::find_in_path("ffmpeg")) else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let dl_dir = tmp.path().join("downloads");
+        let thumbs_dir = tmp.path().join("thumbs");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        std::fs::create_dir_all(&thumbs_dir).unwrap();
+
+        // Create a real playable video at `dest` (simulating another download reusing `dest`),
+        // plus contradictory recovery metadata belonging to a DIFFERENT YouTube video ID.
+        let dest = dl_dir.join("reused.mp4");
+        let ok = std::process::Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=24:duration=1",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(&dest)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "failed to create test video");
+        let len = std::fs::metadata(&dest).unwrap().len();
+        std::fs::copy(&dest, dl_dir.join("reused.mp4.part")).unwrap();
+        std::fs::write(
+            dl_dir.join("reused.mp4.part.json"),
+            format!(r#"{{"url":"ytdlp:othervid123:312:v","total":{len},"segments":[]}}"#),
+        )
+        .unwrap();
+
+        let reg = ThumbRegistry::default();
+        let gen_id = reg.register_existing(77);
+        let gate = reg.gate_for(77, gen_id).unwrap();
+        let client = engine::client().unwrap();
+
+        // Paused download (`is_done: false`) MUST NOT bypass ownership via `dest.is_file()`.
+        let job_paused = MediaJob {
+            id: 77,
+            thumb_gen: gen_id,
+            gate: gate.clone(),
+            is_done: false,
+            kind: FileKind::Video,
+            dest: Some(dest.clone()),
+            url: "https://www.youtube.com/watch?v=expected123".into(),
+            temp_tracks: Vec::new(),
+            temp_tracks_explicit: false,
+            thumb_url: None,
+            allow_partial_video: true,
+            need_thumb: true,
+            need_meta: false,
+            priority_tier: 0,
+            viewport_distance: 0,
+        };
+        let completed_file = job_paused.is_done && job_paused.dest.as_deref().is_some_and(|p| p.is_file());
+        assert!(!completed_file, "paused download must never be treated as a completed file");
+        let upd = load_or_fetch_row_media_uncached(client.clone(), thumbs_dir.clone(), job_paused, completed_file, None).await;
+        assert!(upd.thumb.is_none(), "paused download with foreign dest/metadata must not extract thumbnail");
+        assert!(
+            !thumb_file(&thumbs_dir, 77).exists(),
+            "cached PNG must not be created for rejected paused download"
+        );
+
+        // Completed download (`is_done: true`) legitimately extracts its own local thumbnail.
+        let gen_done = reg.register_existing(78);
+        let gate_done = reg.gate_for(78, gen_done).unwrap();
+        let job_done = MediaJob {
+            id: 78,
+            thumb_gen: gen_done,
+            gate: gate_done,
+            is_done: true,
+            kind: FileKind::Video,
+            dest: Some(dest),
+            url: "https://www.youtube.com/watch?v=othervid123".into(),
+            temp_tracks: Vec::new(),
+            temp_tracks_explicit: false,
+            thumb_url: None,
+            allow_partial_video: false,
+            need_thumb: true,
+            need_meta: false,
+            priority_tier: 0,
+            viewport_distance: 0,
+        };
+        let upd_done = load_or_fetch_row_media_uncached(client, thumbs_dir.clone(), job_done, true, None).await;
+        let (w, h, _) = upd_done.thumb.expect("completed video should extract local thumbnail");
+        assert_eq!((w, h), (144, 80));
+        assert!(thumb_file(&thumbs_dir, 78).is_file());
+    }
+
+    #[test]
+    fn thumb_registry_blocks_late_writes_after_removal_and_clears_orphans_on_reuse() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        let thumbs_dir = data_dir.join("thumbs");
+        let cache = thumb_file(&thumbs_dir, 51);
+
+        let reg = ThumbRegistry::default();
+        let g1 = reg.register_existing(51);
+        let gate1 = reg.gate_for(51, g1).unwrap();
+
+        // Build a valid 144x80 PNG in memory.
+        let mut png = Vec::new();
+        let img = image::RgbaImage::from_pixel(144, 80, image::Rgba([20, 120, 220, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+
+        // Remove item 51 while worker still holds `gate1`.
+        reg.invalidate_and_delete(51, data_dir, None);
+        assert!(!gate1.is_live());
+        assert!(
+            cache_prescaled_png(&png, FileKind::Video, &cache, Some(&gate1)).is_none(),
+            "late worker must not publish thumbnail after removal"
+        );
+        assert!(!cache.exists(), "removed download's 51.png must never be recreated");
+
+        // Simulate an orphaned 51.png left on disk from an earlier crash, then reuse ID 51.
+        std::fs::create_dir_all(&thumbs_dir).unwrap();
+        std::fs::write(&cache, &png).unwrap();
+        assert!(cache.is_file());
+        let g2 = reg.register_fresh(51, data_dir, None);
+        assert_ne!(g1, g2);
+        assert!(!cache.exists(), "register_fresh must delete orphaned 51.png before reusing ID");
+        assert!(
+            !reg.gate_for(51, g2).unwrap().allow_existing_cache(),
+            "freshly registered ID must not read pre-existing cached PNG before its own write"
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_track_to_single_stream_transition_preserves_pause_restart_reconcile_preview_and_thumb() {
+        let Some(ffmpeg) = tools::find_tool("ffmpeg").or_else(|| preview::find_in_path("ffmpeg")) else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let dl_dir = tmp.path().join("downloads");
+        let thumbs_dir = tmp.path().join("thumbs");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        std::fs::create_dir_all(&thumbs_dir).unwrap();
+
+        // Synthesize a valid faststart MP4 (>= 128 KiB) as the single-stream partial file.
+        let dest = dl_dir.join("fallback.mp4");
+        let dest_part = dl_dir.join("fallback.mp4.part");
+        let ok = std::process::Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=24:duration=2",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-b:v",
+                "1200k",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                "-f",
+                "mp4",
+            ])
+            .arg(&dest_part)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "ffmpeg sample generation failed");
+        let partial_len = std::fs::metadata(&dest_part).unwrap().len();
+        assert!(partial_len >= 128 * 1024);
+
+        let total_len = partial_len + 512 * 1024;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&dest_part)
+            .unwrap()
+            .set_len(total_len)
+            .unwrap();
+        let yt_url = "https://www.youtube.com/watch?v=123456789ab";
+        std::fs::write(
+            dl_dir.join("fallback.mp4.part.json"),
+            format!(
+                r#"{{"url":"ytdlp:123456789ab:single:22","total":{total_len},"segments":[[{partial_len},{total_len}]]}}"#
+            ),
+        )
+        .unwrap();
+
+        // Even leave obsolete multi-track partial files on disk from the earlier attempt.
+        let old_v = dl_dir.join("fallback.mp4.sdm-v.312.mp4.part");
+        std::fs::File::create(&old_v).unwrap().set_len(200_000).unwrap();
+        std::fs::write(
+            dl_dir.join("fallback.mp4.sdm-v.312.mp4.part.json"),
+            r#"{"url":"ytdlp:123456789ab:312:v","total":200000,"segments":[[1024,200000]]}"#,
+        )
+        .unwrap();
+
+        // Start from a paused item with explicit multi-track ownership.
+        let mut item = Item::from_saved(Saved {
+            id: 91,
+            url: yt_url.into(),
+            name: "fallback.mp4".into(),
+            dir: dl_dir.to_string_lossy().into_owned(),
+            path: Some(dest.to_string_lossy().into_owned()),
+            total: total_len,
+            done: 1024,
+            complete: false,
+            connections: 4,
+            finished: None,
+            headers: Vec::new(),
+            video_quality: Some(0),
+            video_format: Some("312+234".into()),
+            video_prefs: None,
+            duration: None,
+            quality: Some("720p".into()),
+            temp_tracks: Some(vec![
+                "fallback.mp4.sdm-v.312.mp4".into(),
+                "fallback.mp4.sdm-a.234.m4a".into(),
+            ]),
+        });
+        assert!(item.temp_tracks_explicit);
+        assert_eq!(item.temp_tracks.len(), 2);
+
+        // Engine resumes and switches to an authoritative single-stream download at the same `dest`.
+        let stats = Arc::new(Stats::default());
+        stats.set_info(engine::Info {
+            path: dest.clone(),
+            filename: "fallback.mp4".into(),
+            total: Some(total_len),
+        });
+        stats.set_downloaded(partial_len);
+        stats.set_tracks(vec![engine::TrackHandle {
+            is_video: true,
+            is_hls: false,
+            path: dest.clone(),
+            ext: "mp4".into(),
+            lang: None,
+            stats: Arc::new(Stats::default()),
+        }]);
+
+        item.absorb(&stats);
+        assert!(!item.temp_tracks_explicit, "single-stream transition must clear temp_tracks_explicit");
+        assert!(item.temp_tracks.is_empty(), "single-stream transition must clear obsolete temp_tracks");
+
+        // 1. Preview immediately after pause MUST work and resolve to `dest`.
+        assert!(
+            preview::has_playable_paused_video_owned(&dest, item.track_ownership(), Some(&item.url), None),
+            "preview must remain available after multi->single pause"
+        );
+        let paused_tracks = preview::resolve_preview_tracks_owned(&dest, item.track_ownership(), Some(&item.url), None, None);
+        assert_eq!(paused_tracks.len(), 1);
+        assert_eq!(paused_tracks[0].final_path, dest);
+
+        // 2. Persist -> simulate stale history (`done = 0`) -> restart -> reconcile.
+        let mut saved = item.saved();
+        assert_eq!(saved.temp_tracks, None, "single-stream item must not persist stale temp_tracks");
+        saved.done = 0;
+        let mut restarted = Item::from_saved(saved);
+        let updates = run_startup_reconcile(collect_startup_reconcile_targets(std::slice::from_ref(&restarted)));
+        assert_eq!(updates.len(), 1);
+        apply_startup_reconcile_to_item(&mut restarted, &updates[0]);
+        assert_eq!(restarted.done, partial_len, "stale history must reconcile back to full single-stream bytes");
+        assert!(restarted.playable_prefix, "preview must remain available after restart");
+
+        // 3. Regenerating a missing thumbnail after restart MUST succeed.
+        let reg = ThumbRegistry::default();
+        let gen_id = reg.register_existing(restarted.id);
+        let gate = reg.gate_for(restarted.id, gen_id).unwrap();
+        let job = MediaJob {
+            id: restarted.id,
+            thumb_gen: gen_id,
+            gate,
+            is_done: false,
+            kind: FileKind::Video,
+            dest: restarted.path.clone(),
+            url: restarted.url.clone(),
+            temp_tracks: restarted.temp_tracks.clone(),
+            temp_tracks_explicit: restarted.temp_tracks_explicit,
+            thumb_url: None,
+            allow_partial_video: true,
+            need_thumb: true,
+            need_meta: false,
+            priority_tier: 0,
+            viewport_distance: 0,
+        };
+        let upd = load_or_fetch_row_media_uncached(engine::client().unwrap(), thumbs_dir.clone(), job, false, None).await;
+        let (w, h, _) = upd.thumb.expect("missing thumbnail must regenerate for multi->single paused download");
+        assert_eq!((w, h), (144, 80));
+        assert!(thumb_file(&thumbs_dir, restarted.id).is_file());
+    }
+
+    #[test]
+    fn media_job_prioritization_orders_viewport_then_expanded_then_collapsed_preserving_order() {
+        let reg = ThumbRegistry::default();
+        let mk = |id: i32, tier: u8, dist: u32| {
+            let gen_id = reg.register_existing(id);
+            let gate = reg.gate_for(id, gen_id).unwrap();
+            MediaJob {
+                id,
+                thumb_gen: gen_id,
+                gate,
+                is_done: false,
+                kind: FileKind::Video,
+                dest: None,
+                url: String::new(),
+                temp_tracks: Vec::new(),
+                temp_tracks_explicit: false,
+                thumb_url: None,
+                allow_partial_video: false,
+                need_thumb: true,
+                need_meta: false,
+                priority_tier: tier,
+                viewport_distance: dist,
+            }
+        };
+        let mut jobs = vec![
+            mk(1, 2, u32::MAX), // collapsed group
+            mk(2, 1, 500),      // expanded off-screen far
+            mk(3, 0, 174),      // visible in viewport (row 2)
+            mk(4, 1, 87),       // expanded off-screen near
+            mk(5, 0, 0),        // visible in viewport (row 0)
+            mk(6, 2, u32::MAX), // another collapsed group
+        ];
+        prioritize_media_jobs(&mut jobs);
+        let ids: Vec<i32> = jobs.iter().map(|j| j.id).collect();
+        assert_eq!(ids, vec![5, 3, 4, 2, 1, 6]);
+    }
+
+    #[test]
+    fn row_cache_matches_unmodified_row_and_invalidates_on_changes() {
+        let mut it = Item::from_saved(Saved {
+            id: 1,
+            url: "https://example.com/lecture_01.mp4".into(),
+            name: "lecture_01.mp4".into(),
+            dir: "/tmp".into(),
+            path: None,
+            total: 10_485_760,
+            done: 2_621_440,
+            complete: false,
+            connections: 8,
+            finished: None,
+            headers: Vec::new(),
+            video_quality: None,
+            video_format: None,
+            video_prefs: None,
+            duration: Some("12:34".into()),
+            quality: Some("1080p".into()),
+            temp_tracks: None,
+        });
+        assert!(download_row_eq(&it.row_mut(), &it.row()));
+
+        // Changing done updates downloaded & percent while preserving static fields.
+        it.done = 5_242_880;
+        assert!(download_row_eq(&it.row_mut(), &it.row()));
+
+        // Changing name & extension invalidates static cache cleanly.
+        it.name = "archive_01.zip".into();
+        it.approx = true;
+        assert!(download_row_eq(&it.row_mut(), &it.row()));
+    }
+
+    #[test]
+    fn media_heap_item_ord_consistent_with_eq() {
+        let a = MediaHeapItem {
+            rank: std::cmp::Reverse((0, 100, 5)),
+            key: (7, 1),
+            version: 1,
+        };
+        let b = MediaHeapItem {
+            rank: std::cmp::Reverse((0, 100, 5)),
+            key: (7, 1),
+            version: 2,
+        };
+        assert_ne!(a, b);
+        assert_ne!(a.cmp(&b), std::cmp::Ordering::Equal);
+        assert_eq!(a.cmp(&a), std::cmp::Ordering::Equal);
+    }
+
+    #[test]
+    fn persist_queue_skips_unchanged_and_retries_after_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("data");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let errs = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let errs_cb = errs.clone();
+        let q = PersistQueue::new(dir.clone(), move |msg| {
+            errs_cb.lock().unwrap().push(msg);
+        });
+
+        let mut s = Settings::default();
+        s.connections = 12;
+        let mut it = test_item();
+        it.id = 7;
+        let h = vec![it.saved()];
+
+        // First save writes both files.
+        q.enqueue_settings(s.clone());
+        q.enqueue_history(h.clone());
+        q.flush();
+
+        let s_path = dir.join("settings.json");
+        let h_path = dir.join("downloads.json");
+        #[cfg(unix)]
+        let (s_ino1, h_ino1) = {
+            use std::os::unix::fs::MetadataExt;
+            (
+                std::fs::metadata(&s_path).unwrap().ino(),
+                std::fs::metadata(&h_path).unwrap().ino(),
+            )
+        };
+        let (s_mod1, h_mod1) = (
+            std::fs::metadata(&s_path).unwrap().modified().unwrap(),
+            std::fs::metadata(&h_path).unwrap().modified().unwrap(),
+        );
+
+        // Enqueue identical snapshots 10 times; write_atomic would replace inodes/mtimes if called.
+        for _ in 0..10 {
+            q.enqueue_settings(s.clone());
+            q.enqueue_history(h.clone());
+            q.flush();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(std::fs::metadata(&s_path).unwrap().ino(), s_ino1, "unchanged settings must not rewrite");
+            assert_eq!(std::fs::metadata(&h_path).unwrap().ino(), h_ino1, "unchanged history must not rewrite");
+        }
+        assert_eq!(std::fs::metadata(&s_path).unwrap().modified().unwrap(), s_mod1);
+        assert_eq!(std::fs::metadata(&h_path).unwrap().modified().unwrap(), h_mod1);
+
+        // Modified snapshot MUST persist.
+        s.connections = 16;
+        it.done = 500;
+        let h2 = vec![it.saved()];
+        q.enqueue_settings(s.clone());
+        q.enqueue_history(h2.clone());
+        q.flush();
+        assert_eq!(store::load_settings(&dir).connections, 16);
+        assert_eq!(store::load_history(&dir)[0].done, 500);
+        drop(q);
+
+        // with_initial() skips unchanged initial snapshot, and retries after write failure!
+        let fail_dir = tmp.path().join("retry-data");
+        std::fs::write(&fail_dir, b"not a dir").unwrap();
+        let retry_errs = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let retry_cb = retry_errs.clone();
+        let rq = PersistQueue::with_initial(fail_dir.clone(), None, None, move |msg| {
+            retry_cb.lock().unwrap().push(msg);
+        });
+        rq.enqueue_history(h2.clone());
+        rq.flush();
+        assert!(!retry_errs.lock().unwrap().is_empty(), "expected write error when data dir is a file");
+
+        // Now fix the directory and re-enqueue the EXACT SAME snapshot: must retry and succeed!
+        std::fs::remove_file(&fail_dir).unwrap();
+        std::fs::create_dir_all(&fail_dir).unwrap();
+        rq.enqueue_history(h2.clone());
+        rq.flush();
+        assert_eq!(store::load_history(&fail_dir), h2, "failed write must not be cached as persisted");
+
+        // cancel_and_drain() invalidates cached snapshots so subsequent writes persist cleanly.
+        rq.cancel_and_drain();
+        std::fs::remove_file(fail_dir.join("downloads.json")).unwrap();
+        rq.enqueue_history(h2.clone());
+        rq.flush();
+        assert_eq!(store::load_history(&fail_dir), h2, "cancel_and_drain must invalidate persisted cache");
+        drop(rq);
+    }
+
+    #[test]
+    fn thumb_registry_orphan_cleanup_is_race_safe() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        let thumbs_dir = data_dir.join("thumbs");
+        std::fs::create_dir_all(&thumbs_dir).unwrap();
+
+        // Setup: 1.png (registered existing), 999.png (orphan), 51.png (orphan about to be reused),
+        // notes.txt (non-thumbnail file).
+        std::fs::write(thumbs_dir.join("1.png"), b"keep-existing").unwrap();
+        std::fs::write(thumbs_dir.join("999.png"), b"stale-orphan").unwrap();
+        std::fs::write(thumbs_dir.join("51.png"), b"old-51").unwrap();
+        std::fs::write(thumbs_dir.join("notes.txt"), b"unrelated").unwrap();
+
+        let reg = ThumbRegistry::default();
+        let _g1 = reg.register_existing(1);
+
+        // Hold ID 51's per-ID io_lock while `cleanup_orphans_sync` scans `thumbs/` (so it sees 51.png
+        // while 51 is still absent from `inner` and blocks on `io51`).
+        let io51 = reg.io_lock_for(51);
+        let guard51 = io51.lock().unwrap();
+        let reg_bg = reg.clone();
+        let dir_bg = data_dir.to_path_buf();
+        let cleaner = std::thread::spawn(move || reg_bg.cleanup_orphans_sync(&dir_bg));
+
+        // While cleaner is blocked on `io51`, register fresh ID 51 (async production path) and
+        // release `guard51`: cleaner MUST re-check `inner` under `io51`, see 51 is now live, and
+        // skip deleting it; then `gate.write_png` publishes the new thumbnail cleanly.
+        std::thread::sleep(Duration::from_millis(25));
+        let g51 = reg.register_fresh(51, data_dir, Some(rt.handle()));
+        drop(guard51);
+        let removed = cleaner.join().unwrap();
+
+        let gate51 = reg.gate_for(51, g51).unwrap();
+        assert!(gate51.write_png(&thumbs_dir.join("51.png"), b"new-51-png"));
+
+        assert_eq!(removed, 1, "only orphan 999.png must be deleted");
+        assert_eq!(std::fs::read(thumbs_dir.join("1.png")).unwrap(), b"keep-existing");
+        assert!(!thumbs_dir.join("999.png").exists(), "orphan 999.png must be deleted");
+        assert_eq!(std::fs::read(thumbs_dir.join("51.png")).unwrap(), b"new-51-png");
+        assert_eq!(std::fs::read(thumbs_dir.join("notes.txt")).unwrap(), b"unrelated");
+    }
+
+    #[test]
+    fn thumb_registry_large_history_registration_is_linear_and_prunes_dead_entries() {
+        let reg = ThumbRegistry::default();
+        let t0 = Instant::now();
+        for id in 1..=10_000i32 {
+            let _ = reg.register_existing(id);
+        }
+        let dt = t0.elapsed();
+        assert!(
+            dt < Duration::from_millis(500),
+            "registering 10,000 IDs must be O(N), not O(N^2): took {dt:?}"
+        );
+        {
+            let table = reg.io_locks.lock().unwrap();
+            assert_eq!(table.map.len(), 10_000);
+            assert!(table.next_prune_at >= 10_000);
+        }
+
+        // Remove all 10,000 entries and register 16,385 more temporary lookups -> weak table prunes cleanly.
+        let tmp = tempfile::tempdir().unwrap();
+        reg.invalidate_and_delete_batch((1..=10_000i32).collect(), tmp.path(), None);
+        for id in 20_001..=36_500i32 {
+            let _ = reg.io_lock_for(id);
+        }
+        let table = reg.io_locks.lock().unwrap();
+        assert!(
+            table.map.len() < 10_000,
+            "dead weak entries must be pruned once geometric threshold is reached (len={})",
+            table.map.len()
+        );
+    }
+
+    #[test]
+    fn pending_file_deletes_protects_replaced_reused_and_locked_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let guard = PendingFileDeletes::default();
+
+        // 1) Unchanged file is deleted cleanly.
+        let f_ok = dir.join("ok.bin");
+        std::fs::write(&f_ok, b"original").unwrap();
+        let (p, id, g) = guard.queue(f_ok.clone()).unwrap();
+        assert!(guard.remove_if_unchanged(&p, id, g).unwrap());
+        assert!(!f_ok.exists());
+
+        // 2) Atomically replaced file is preserved.
+        let f_atomic = dir.join("atomic.bin");
+        std::fs::write(&f_atomic, b"old-content").unwrap();
+        let (p, id, g) = guard.queue(f_atomic.clone()).unwrap();
+        let f_tmp = dir.join("atomic.tmp");
+        std::fs::write(&f_tmp, b"replacement-atomic").unwrap();
+        std::fs::rename(&f_tmp, &f_atomic).unwrap();
+        assert!(!guard.remove_if_unchanged(&p, id, g).unwrap());
+        assert_eq!(std::fs::read(&f_atomic).unwrap(), b"replacement-atomic");
+
+        // 3) In-place overwritten file is preserved.
+        let f_inplace = dir.join("inplace.bin");
+        std::fs::write(&f_inplace, b"aaaa").unwrap();
+        let (p, id, g) = guard.queue(f_inplace.clone()).unwrap();
+        std::fs::write(&f_inplace, b"bbbb-new").unwrap();
+        assert!(!guard.remove_if_unchanged(&p, id, g).unwrap());
+        assert_eq!(std::fs::read(&f_inplace).unwrap(), b"bbbb-new");
+
+        // 4) Destination protected by `protect()` (SDM reuse) is preserved even if unchanged on disk.
+        let f_reused = dir.join("reused.bin");
+        std::fs::write(&f_reused, b"keep-me").unwrap();
+        let (p, id, g) = guard.queue(f_reused.clone()).unwrap();
+        guard.protect(&f_reused);
+        assert!(!guard.remove_if_unchanged(&p, id, g).unwrap());
+        assert_eq!(std::fs::read(&f_reused).unwrap(), b"keep-me");
+
+        // 5) Destination holding an active engine lock is preserved.
+        let f_locked = dir.join("locked.bin");
+        std::fs::write(&f_locked, b"locked-file").unwrap();
+        let (p, id, g) = guard.queue(f_locked.clone()).unwrap();
+        let lock = engine::ActiveLock::try_acquire_path(&f_locked).unwrap().unwrap();
+        assert!(!guard.remove_if_unchanged(&p, id, g).unwrap());
+        assert_eq!(std::fs::read(&f_locked).unwrap(), b"locked-file");
+        drop(lock);
+    }
+
+    #[test]
+    #[ignore = "manual benchmark"]
+    fn bench_batch6_persist_queue_unchanged_500_items() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("data");
+        let dl = tmp.path().join("dl");
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved: Vec<Saved> = (1..=500i32)
+            .map(|i| {
+                let name = format!("video_{i:04}.mp4");
+                Saved {
+                    id: i,
+                    url: format!("https://example.invalid/watch?v={i:011}"),
+                    name: name.clone(),
+                    dir: dl.to_string_lossy().into_owned(),
+                    path: Some(dl.join(&name).to_string_lossy().into_owned()),
+                    total: 100_000_000,
+                    done: 100_000_000,
+                    complete: true,
+                    connections: 8,
+                    finished: Some(1_750_000_000),
+                    headers: Vec::new(),
+                    video_quality: Some(1),
+                    video_format: Some("1080p".into()),
+                    video_prefs: None,
+                    duration: Some("10:00".into()),
+                    quality: Some("1080p".into()),
+                    temp_tracks: None,
+                }
+            })
+            .collect();
+        store::save_history(&dir, &saved).unwrap();
+        let q = PersistQueue::with_initial(dir.clone(), None, Some(saved.clone()), |_| {});
+        let t0 = Instant::now();
+        for _ in 0..20 {
+            q.enqueue_history(saved.clone());
+            q.flush();
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!("BENCH6 persist_queue_dirty_checked_500x20: {ms:.3} ms ({:.3} ms/enqueue)", ms / 20.0);
+        drop(q);
+    }
+
+    #[test]
+    #[ignore = "manual benchmark"]
+    fn bench_batch6_thumb_registry_10k() {
+        for &n in &[500i32, 1000, 2000, 5000, 10_000] {
+            let mut times = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let reg = ThumbRegistry::default();
+                let t0 = Instant::now();
+                for id in 1..=n {
+                    let _ = reg.register_existing(id);
+                }
+                times.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            times.sort_by(|a, b| a.total_cmp(b));
+            println!("BENCH6 thumb_registry_register_existing n={n}: median={:.3} ms", times[2]);
+        }
     }
 }

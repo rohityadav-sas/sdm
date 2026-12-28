@@ -3,6 +3,8 @@
 use sdm_app::ipc::{self, Message, Request, Source};
 use sdm_app::{App, Config, MainWindow, format, host, install, update};
 use slint::ComponentHandle;
+#[cfg(target_os = "linux")]
+use slint::winit_030::{CustomApplicationHandler, EventResult, winit};
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
@@ -113,18 +115,57 @@ fn forward(msg: &Message, patience: Duration) -> bool {
     }
 }
 
-/// Wayland does not let an application raise its own window: xdg-activation
-/// needs an input serial for the surface, and SDM has none when the click
-/// happened in the browser. Mutter then only marks the window as demanding
-/// attention. XWayland still honours _NET_ACTIVE_WINDOW, so use the X11
-/// backend whenever an X display is available. Set SDM_NATIVE_WAYLAND=1 to
-/// keep the native Wayland backend and accept that the window stays behind.
+/// Follow winit's Wayland-first selection. Users who need XWayland's
+/// browser-window activation can opt back in with SDM_NATIVE_WAYLAND=0.
 #[cfg(target_os = "linux")]
-fn prefer_x11(selector: slint::BackendSelector) -> slint::BackendSelector {
-    use slint::winit_030::winit::{event_loop::EventLoop, platform::x11::EventLoopBuilderExtX11};
-    if std::env::var_os("DISPLAY").is_none() || std::env::var("SDM_NATIVE_WAYLAND").is_ok_and(|v| v != "0") {
-        return selector;
+fn use_x11() -> bool {
+    let present = |key: &str| std::env::var_os(key).is_some_and(|v| !v.is_empty());
+    present("DISPLAY")
+        && (std::env::var("SDM_NATIVE_WAYLAND").as_deref() == Ok("0")
+            || !(present("WAYLAND_DISPLAY") || present("WAYLAND_SOCKET")))
+}
+
+/// Wayland takes pointer focus during interactive moves and resizes and can
+/// consume the button release. Slint's winit backend ignores CursorLeft while
+/// pressed, leaving the window grip or header in control of later mouse moves.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct WaylandPointer {
+    pressed: Option<winit::window::WindowId>,
+}
+
+#[cfg(target_os = "linux")]
+impl CustomApplicationHandler for WaylandPointer {
+    fn window_event(
+        &mut self,
+        _: &winit::event_loop::ActiveEventLoop,
+        id: winit::window::WindowId,
+        _: Option<&winit::window::Window>,
+        window: Option<&slint::Window>,
+        event: &winit::event::WindowEvent,
+    ) -> EventResult {
+        use winit::event::{ElementState, MouseButton, WindowEvent};
+        match event {
+            WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
+                self.pressed = (*state == ElementState::Pressed).then_some(id);
+            }
+            WindowEvent::CursorLeft { .. } if self.pressed == Some(id) => {
+                // Cancel the grab without synthesizing a click. Keep mirroring
+                // winit's pressed state until it receives a real release.
+                if let Some(window) = window {
+                    window.dispatch_event(slint::platform::WindowEvent::PointerExited);
+                }
+            }
+            WindowEvent::Destroyed if self.pressed == Some(id) => self.pressed = None,
+            _ => {}
+        }
+        EventResult::Propagate
     }
+}
+
+#[cfg(target_os = "linux")]
+fn configure_x11(selector: slint::BackendSelector) -> slint::BackendSelector {
+    use slint::winit_030::winit::{event_loop::EventLoop, platform::x11::EventLoopBuilderExtX11};
     // Under XWayland (e.g., GNOME Mutter), Mesa's DRI3 glXSwapBuffers with
     // swap interval 1 synchronously blocks the single-threaded Slint event loop
     // in xcb_wait_for_special_event whenever an occluded or minimized window
@@ -167,22 +208,31 @@ fn run_gui(url: Option<String>, background: bool) -> Result<(), Box<dyn std::err
 
     let selector = slint::BackendSelector::new();
     #[cfg(target_os = "linux")]
+    let x11 = use_x11();
+    #[cfg(target_os = "linux")]
     let selector = {
         let token = std::env::var("XDG_ACTIVATION_TOKEN").or_else(|_| std::env::var("DESKTOP_STARTUP_ID")).ok();
-        prefer_x11(selector.with_winit_window_attributes_hook(move |attrs| match &token {
+        let selector = selector.with_winit_window_attributes_hook(move |attrs| match &token {
             Some(t) => {
                 use slint::winit_030::winit::platform::startup_notify::WindowAttributesExtStartupNotify;
                 attrs.with_activation_token(slint::winit_030::winit::window::ActivationToken::from_raw(t.clone()))
             }
             None => attrs,
-        }))
+        });
+        if x11 {
+            configure_x11(selector)
+        } else {
+            selector.with_winit_custom_application_handler(WaylandPointer::default())
+        }
     };
     selector.select()?;
     let _ = slint::set_xdg_app_id("sdm");
 
     let ui = MainWindow::new()?;
     #[cfg(target_os = "linux")]
-    sdm_app::x11_sync::install_pre_map_sync(&ui);
+    if x11 {
+        sdm_app::x11_sync::install_pre_map_sync(&ui);
+    }
     let app = match App::install(&ui, Config::from_system()) {
         Ok(app) => app,
         // Another instance won the race to start: give it our request instead.

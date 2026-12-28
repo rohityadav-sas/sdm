@@ -70,6 +70,8 @@ export component MainWindow inherits Window {
     in property <[DownloadItem]> downloads;
     in property <[GroupedSection]> grouped-sections;
     in-out property <int> group-mode: 1;
+    in-out property <float> list-scroll-y: 0;
+    out property <float> list-viewport-h: max(200, root.height / 1px - 140);
     property <bool> show-grouped: root.downloads.length > 0 && (root.group-mode == 2 || (root.group-mode == 1 && root.page == 0));
     in property <string> total-speed: "0 B/s";
     in property <int> active-count: 0;
@@ -196,6 +198,7 @@ export component MainWindow inherits Window {
     callback remove(int);
     callback browse-folder();
     callback open-file(int);
+    callback preview-file(int);
     callback settings-changed();
     callback limits-changed();
     callback setup-extension();
@@ -208,6 +211,7 @@ export component MainWindow inherits Window {
     callback set-sort(int);
     callback set-group-mode(int);
     callback toggle-group-section(string);
+    callback viewport-changed();
     callback open-download-folder();
     callback quit-requested();
     callback page-changed(int);
@@ -501,6 +505,14 @@ export component MainWindow inherits Window {
                                         width: parent.width;
                                         height: min(parent.height, root.downloads.length * 87px);
                                         ListView {
+                                            scrolled => {
+                                                root.list-scroll-y = max(0, -self.content-y / 1px);
+                                                root.viewport-changed();
+                                            }
+                                            changed content-y => {
+                                                root.list-scroll-y = max(0, -self.content-y / 1px);
+                                                root.viewport-changed();
+                                            }
                                             for item[i] in root.downloads : DownloadRow {
                                                 item: item;
                                                 first: i == 0;
@@ -509,6 +521,7 @@ export component MainWindow inherits Window {
                                                 copy-link => { root.copy-link(item.id); }
                                                 remove => { root.request-remove(item.id); }
                                                 open-file => { root.open-file(item.id); }
+                                                preview => { root.preview-file(item.id); }
                                                 copy-error => { root.write-clipboard(item.detail); root.show-toast("Error copied"); }
                                             }
                                         }
@@ -518,6 +531,10 @@ export component MainWindow inherits Window {
                                     width: 100%;
                                     height: 100%;
                                     content-height: sections-col.preferred-height + 10px;
+                                    changed content-y => {
+                                        root.list-scroll-y = max(0, -self.content-y / 1px);
+                                        root.viewport-changed();
+                                    }
                                     sections-col := VerticalLayout {
                                         width: parent.width;
                                         spacing: 16px;
@@ -591,6 +608,7 @@ export component MainWindow inherits Window {
                                                             copy-link => { root.copy-link(item.id); }
                                                             remove => { root.request-remove(item.id); }
                                                             open-file => { root.open-file(item.id); }
+                                                            preview => { root.preview-file(item.id); }
                                                             copy-error => { root.write-clipboard(item.detail); root.show-toast("Error copied"); }
                                                         }
                                                     }

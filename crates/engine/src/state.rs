@@ -31,24 +31,47 @@ fn has_lock_magic(file: &mut File) -> std::io::Result<bool> {
 /// tasks in the same process never collide even on filesystems with per-process locks.
 static ACTIVE_LOCKS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
-/// Exclusive lock held for the lifetime of an active download.
+fn lock_registry_key_in(dir: &Path, lock_path: &Path) -> PathBuf {
+    let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    match lock_path.file_name() {
+        Some(name) => canon_dir.join(name),
+        None => lock_path.to_path_buf(),
+    }
+}
+
+struct RegistryGuard(PathBuf);
+
+impl Drop for RegistryGuard {
+    fn drop(&mut self) {
+        ACTIVE_LOCKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+    }
+}
+
+/// Exclusive lock held for the lifetime of an active download (HTTP or HLS).
 /// Combines an in-process registry with an OS advisory exclusive file lock
 /// (`File::try_lock`), so locks are released automatically on drop, cancel, or crash.
 /// Only creates new lockfiles or adopts stale files bearing [`LOCK_MAGIC`].
-struct ActiveLock {
+pub struct ActiveLock {
     key: PathBuf,
     path: PathBuf,
     file: Option<File>,
 }
 
 impl ActiveLock {
+    /// Acquire an exclusive in-process + OS `.part.lock` guard for `dest`.
+    /// Returns `Ok(None)` if another task/process already holds the lock or if a
+    /// foreign (non-SDM) `.part.lock` exists at that path.
+    pub fn try_acquire_path(dest: &Path) -> std::io::Result<Option<Self>> {
+        let dir = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        Self::try_acquire(dir, dest)
+    }
+
     fn try_acquire(dir: &Path, dest: &Path) -> std::io::Result<Option<Self>> {
         let path = with_suffix(dest, ".part.lock");
-        let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-        let key = match path.file_name() {
-            Some(name) => canon_dir.join(name),
-            None => path.clone(),
-        };
+        let key = lock_registry_key_in(dir, &path);
         {
             let mut active = ACTIVE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
             if !active.insert(key.clone()) {
@@ -437,15 +460,106 @@ pub(crate) async fn finish(paths: &Paths) -> Result<crate::Outcome, Error> {
     Ok(crate::Outcome::Done(final_dest))
 }
 
-/// Delete the leftovers (`.part`, `.part.json`, and SDM-owned `.part.lock`) of an unfinished download of `dest`.
-pub fn discard(dest: &Path) {
+/// Read verified downloaded byte ranges ONLY from partial recovery files
+/// (`.part` + `.part.json`). Never treats a bare existing `dest` file without
+/// recovery metadata as an owned paused download.
+pub fn read_partial_downloaded_ranges(dest: &Path) -> Option<crate::DownloadedRanges> {
+    let part = with_suffix(dest, ".part");
+    let part_len = std::fs::metadata(&part).ok()?.len();
+    let meta = read_meta(&with_suffix(dest, ".part.json"))?;
+    match (meta.segments.as_deref(), meta.total) {
+        (Some(rem), Some(total)) if part_len == total => {
+            let valid = validate_segments(rem, total)?;
+            Some(crate::DownloadedRanges::from_remaining(total, &valid))
+        }
+        (None, total) => {
+            let mut r = crate::DownloadedRanges::new(total);
+            r.mark(0, part_len);
+            Some(r)
+        }
+        _ => None,
+    }
+}
+
+/// Read verified downloaded byte ranges for a paused or completed `dest` path
+/// directly from disk (`.part` + `.part.json`, or completed `dest`).
+/// Never guesses ranges for sparse `.part` files lacking valid `.part.json`.
+pub fn read_downloaded_ranges(dest: &Path) -> Option<crate::DownloadedRanges> {
+    let part = with_suffix(dest, ".part");
+    if dest.is_file() && !part.exists() {
+        let len = std::fs::metadata(dest).ok()?.len();
+        let mut r = crate::DownloadedRanges::new(Some(len));
+        r.mark_complete(len);
+        return Some(r);
+    }
+    read_partial_downloaded_ranges(dest)
+}
+
+/// Returns `true` if `dest` currently has an active in-process or OS-level
+/// exclusive `.part.lock` (or an unreadable/inaccessible `.part.lock`).
+pub fn is_locked(dest: &Path) -> bool {
+    let lock_path = with_suffix(dest, ".part.lock");
+    let dir = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let key = lock_registry_key_in(dir, &lock_path);
+    if ACTIVE_LOCKS.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+        return true;
+    }
+    match OpenOptions::new().read(true).write(true).open(&lock_path) {
+        Ok(f) => f.try_lock().is_err(),
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+
+/// Delete the leftovers (`.part`, `.part.json`, and SDM-owned `.part.lock`) of an
+/// unfinished download of `dest`, verifying `should_discard` and executing `on_owned`
+/// while exclusive lock protection is held.
+///
+/// Checks exclusive ownership BEFORE invoking `should_discard` or deleting any file:
+/// - If another task or process currently holds `.part.lock`, or if a foreign
+///   (non-SDM) `.part.lock` exists, leaves all files untouched and returns `false`.
+/// - If `should_discard()` returns `false` (for example, recovery metadata belongs to
+///   a different download), leaves all files untouched and returns `false`.
+/// - Otherwise removes `.part`, `.part.json`, invokes `on_owned()`, and removes the
+///   SDM-owned `.part.lock` before releasing the lock.
+pub fn discard_if<P: FnOnce() -> bool, F: FnOnce()>(dest: &Path, should_discard: P, on_owned: F) -> bool {
+    let lock_path = with_suffix(dest, ".part.lock");
+    let dir = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let key = lock_registry_key_in(dir, &lock_path);
+    {
+        let mut active = ACTIVE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        if !active.insert(key.clone()) {
+            return false;
+        }
+    }
+    let _guard = RegistryGuard(key);
+
+    // Acquire and hold any existing `.part.lock` exclusively across check + removal so
+    // an active download's `.part` / `.part.json` / sidecars can never be deleted underneath it.
+    let held_lock: Option<File> = match OpenOptions::new().read(true).write(true).open(&lock_path) {
+        Ok(mut f) => match f.try_lock() {
+            Ok(()) => {
+                if !has_lock_magic(&mut f).unwrap_or(false) {
+                    // Foreign `.part.lock`: cannot establish SDM ownership.
+                    return false;
+                }
+                Some(f)
+            }
+            Err(_) => return false,
+        },
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(_) => return false,
+    };
+
+    if !should_discard() {
+        return false;
+    }
+
     let _ = std::fs::remove_file(with_suffix(dest, ".part"));
     let _ = std::fs::remove_file(with_suffix(dest, ".part.json"));
-    let lock_path = with_suffix(dest, ".part.lock");
-    if let Ok(mut f) = OpenOptions::new().read(true).write(true).open(&lock_path)
-        && f.try_lock().is_ok()
-        && has_lock_magic(&mut f).unwrap_or(false)
-    {
+    on_owned();
+
+    if let Some(f) = held_lock {
         #[cfg(unix)]
         {
             let _ = std::fs::remove_file(&lock_path);
@@ -457,6 +571,43 @@ pub fn discard(dest: &Path) {
             let _ = std::fs::remove_file(&lock_path);
         }
     }
+    true
+}
+
+/// Delete the leftovers (`.part`, `.part.json`, and SDM-owned `.part.lock`) of an
+/// unfinished download of `dest`, executing `on_owned` while exclusive lock protection
+/// is held.
+pub fn discard_with<F: FnOnce()>(dest: &Path, on_owned: F) -> bool {
+    discard_if(dest, || true, on_owned)
+}
+
+/// Delete the leftovers (`.part`, `.part.json`, and SDM-owned `.part.lock`) of an
+/// unfinished ordinary HTTP download ONLY when no active download holds `.part.lock`
+/// AND existing `.part.json` recovery metadata matches `expected_url` (or its refreshed
+/// signed resource). If `.part.json` is missing, unreadable, or belongs to a different
+/// download URL, leaves all files completely untouched and returns `false`.
+pub fn discard_for_url(dest: &Path, expected_url: &str) -> bool {
+    discard_if(
+        dest,
+        || {
+            let meta_path = with_suffix(dest, ".part.json");
+            match read_meta(&meta_path) {
+                Some(m) => m.url == expected_url || same_signed_resource(&m.url, expected_url),
+                None => false,
+            }
+        },
+        || {},
+    )
+}
+
+/// Delete the leftovers (`.part`, `.part.json`, and SDM-owned `.part.lock`) of an
+/// unfinished download of `dest`.
+///
+/// Checks exclusive ownership BEFORE removing any file: if another task or process
+/// currently holds `.part.lock`, leaves `.part`, `.part.json`, and `.part.lock`
+/// completely untouched and returns `false`.
+pub fn discard(dest: &Path) -> bool {
+    discard_with(dest, || {})
 }
 
 /// Downloaded bytes and total size recorded in `<dest>.part.json`, if valid
@@ -548,6 +699,92 @@ mod tests {
             b"replacement user file",
             "ActiveLock::drop must not delete a replacement file with a different inode"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discard_preserves_all_files_when_lock_is_actively_held() {
+        let dir = std::env::temp_dir().join(format!("sdm-discard-locked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let dest = dir.join("active.bin");
+        let part = with_suffix(&dest, ".part");
+        let meta = with_suffix(&dest, ".part.json");
+        let lock_path = with_suffix(&dest, ".part.lock");
+        std::fs::write(&part, b"in-flight-data").unwrap();
+        std::fs::write(&meta, b"{\"url\":\"https://example.com/a\"}").unwrap();
+
+        // Case 1: ActiveLock held in-process.
+        let lock = ActiveLock::try_acquire(&dir, &dest).unwrap().expect("acquire active lock");
+        assert!(is_locked(&dest));
+        assert!(!discard(&dest), "discard must fail when ActiveLock is held");
+        assert!(part.exists(), ".part must be preserved while locked");
+        assert!(meta.exists(), ".part.json must be preserved while locked");
+        assert!(lock_path.exists(), ".part.lock must be preserved while locked");
+        drop(lock);
+
+        // Case 2: Raw OS exclusive flock held on `.part.lock` (simulating another process).
+        let mut ext_lock = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        ext_lock.write_all(LOCK_MAGIC).unwrap();
+        ext_lock.flush().unwrap();
+        ext_lock.try_lock().unwrap();
+
+        assert!(is_locked(&dest));
+        assert!(!discard(&dest), "discard must fail when OS lock is actively held");
+        assert!(part.exists(), ".part must be preserved while OS lock is held");
+        assert!(meta.exists(), ".part.json must be preserved while OS lock is held");
+        assert!(lock_path.exists(), ".part.lock must be preserved while OS lock is held");
+
+        // Once released, discard cleans all three files.
+        drop(ext_lock);
+        assert!(!is_locked(&dest));
+        assert!(discard(&dest), "discard should succeed once lock is released");
+        assert!(!part.exists());
+        assert!(!meta.exists());
+        assert!(!lock_path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discard_for_url_only_deletes_matching_url_metadata() {
+        let dir = std::env::temp_dir().join(format!("sdm-discard-url-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("clip.bin");
+        let part = with_suffix(&dest, ".part");
+        let meta = with_suffix(&dest, ".part.json");
+
+        // 1) Mismatched URL in `.part.json`: must preserve both `.part` and `.part.json`.
+        std::fs::write(&part, b"other-download-bytes").unwrap();
+        std::fs::write(&meta, r#"{"url":"https://example.com/other.bin","total":100,"segments":[[20,100]]}"#).unwrap();
+        assert!(!discard_for_url(&dest, "https://example.com/mine.bin"));
+        assert_eq!(std::fs::read(&part).unwrap(), b"other-download-bytes");
+        assert!(meta.exists());
+
+        // 2) Missing `.part.json`: cannot establish ownership -> preserve `.part`.
+        std::fs::remove_file(&meta).unwrap();
+        assert!(!discard_for_url(&dest, "https://example.com/mine.bin"));
+        assert!(part.exists());
+
+        // 3) Matching URL but actively locked -> preserve everything.
+        std::fs::write(&meta, r#"{"url":"https://example.com/mine.bin","total":100,"segments":[[20,100]]}"#).unwrap();
+        let lock = ActiveLock::try_acquire(&dir, &dest).unwrap().unwrap();
+        assert!(!discard_for_url(&dest, "https://example.com/mine.bin"));
+        assert!(part.exists() && meta.exists());
+        drop(lock);
+
+        // 4) Matching URL and unlocked -> removes `.part` and `.part.json`.
+        assert!(discard_for_url(&dest, "https://example.com/mine.bin"));
+        assert!(!part.exists() && !meta.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

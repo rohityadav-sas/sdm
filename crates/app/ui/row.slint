@@ -1,6 +1,6 @@
 import { Theme } from "theme.slint";
 import { DownloadItem, FileKind, Status } from "types.slint";
-import { IconButton, Icons, ProgressBar, FileTile, Glyph, Thumbnail, PixelGrid } from "components.slint";
+import { IconButton, Icons, ProgressBar, FileTile, Glyph, Thumbnail, PixelGrid, VectorIcon } from "components.slint";
 
 /// One row of the downloads list (a libadwaita-style list row).
 export component DownloadRow inherits Rectangle {
@@ -12,6 +12,7 @@ export component DownloadRow inherits Rectangle {
     callback copy-link();
     callback remove();
     callback open-file();
+    callback preview();
     callback copy-error();
 
     height: root.failed ? max(84px, content-col.preferred-height + 30px) : (root.downloading || root.paused) ? 87px : 68px;
@@ -24,7 +25,8 @@ export component DownloadRow inherits Rectangle {
     property <bool> f-copy: false;
     property <bool> f-del: false;
     property <bool> f-main: false;
-    property <bool> hot: ta.has-hover || act.has-hover || b-folder.hovered || b-copy.hovered || b-del.hovered || root.f-folder || root.f-copy || root.f-del || root.f-main;
+    property <bool> f-thumb: false;
+    property <bool> hot: ta.has-hover || act.has-hover || b-folder.hovered || b-copy.hovered || b-del.hovered || root.f-folder || root.f-copy || root.f-del || root.f-main || root.f-thumb;
     property <color> hot-bg: Theme.dark ? #3a3a3a : #f5f5f6;
     property <color> tone: done ? Theme.success : paused ? Theme.warning : failed ? Theme.error : Theme.accent;
     property <string> amount: item.total == "" ? item.downloaded : item.downloaded + " of " + item.total;
@@ -50,7 +52,13 @@ export component DownloadRow inherits Rectangle {
     ta := TouchArea {
         mouse-cursor: root.failed ? pointer : default;
         clicked => { if (root.failed) { root.copy-error(); } }
-        double-clicked => { if (root.done) { root.open-file(); } }
+        double-clicked => {
+            if (root.done) {
+                root.open-file();
+            } else if (item.kind == FileKind.video && (root.downloading || root.paused)) {
+                root.preview();
+            }
+        }
     }
 
     HorizontalLayout {
@@ -69,6 +77,33 @@ export component DownloadRow inherits Rectangle {
                     height: parent.height;
                     source: item.thumbnail;
                     image-fit: cover;
+                }
+                if item.can_preview : Rectangle {
+                    width: parent.width;
+                    height: parent.height;
+                    background: root.f-thumb ? #00000066 : root.hot ? #00000044 : transparent;
+                    opacity: (root.hot || root.f-thumb) ? 1.0 : 0.0;
+                    animate opacity, background { duration: 120ms; easing: ease-out; }
+                    Rectangle {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        width: 24px;
+                        height: 24px;
+                        border-radius: 12px;
+                        background: root.f-thumb ? #000000cc : #00000099;
+                        VectorIcon {
+                            x: (parent.width - self.width) / 2 + 1px;
+                            y: (parent.height - self.height) / 2;
+                            glyph: Glyph.play;
+                            size: 11px;
+                            tint: #ffffff;
+                        }
+                    }
+                    thumb-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        changed has-hover => { root.f-thumb = self.has-hover; }
+                        clicked => { root.preview(); }
+                    }
                 }
                 if item.duration != "" : Rectangle {
                     x: parent.width - dur-lbl.preferred-width - 9px;
@@ -112,7 +147,31 @@ export component DownloadRow inherits Rectangle {
                 }
             }
             if !(item.kind == FileKind.video && item.thumbnail.width > 0)
-                && !((item.kind == FileKind.audio || item.kind == FileKind.image || item.kind == FileKind.app || item.kind == FileKind.doc) && item.thumbnail.width > 0) : FileTile { kind: item.kind; }
+                && !((item.kind == FileKind.audio || item.kind == FileKind.image || item.kind == FileKind.app || item.kind == FileKind.doc) && item.thumbnail.width > 0) : Rectangle {
+                width: 40px;
+                height: 40px;
+                FileTile { kind: item.kind; }
+                if item.can_preview : Rectangle {
+                    width: parent.width;
+                    height: parent.height;
+                    border-radius: 10px;
+                    background: root.f-thumb ? #00000099 : #00000077;
+                    opacity: (root.hot || root.f-thumb) ? 1.0 : 0.0;
+                    animate opacity, background { duration: 120ms; easing: ease-out; }
+                    VectorIcon {
+                        x: (parent.width - self.width) / 2 + 1px;
+                        y: (parent.height - self.height) / 2;
+                        glyph: Glyph.play;
+                        size: 14px;
+                        tint: #ffffff;
+                    }
+                    tile-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        changed has-hover => { root.f-thumb = self.has-hover; }
+                        clicked => { root.preview(); }
+                    }
+                }
+            }
         }
 
         content-col := VerticalLayout {

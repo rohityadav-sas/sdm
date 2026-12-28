@@ -1,5 +1,17 @@
 # Changelog
 
+## v3.0.0
+
+- **Preview incomplete videos**: Hover a downloading or paused video thumbnail and click Play to stream verified downloaded parts in MPV while SDM continues downloading (supports direct HTTP/DASH, dual-track video + audio without remuxing, and live growing HLS fMP4 via an on-demand token-authenticated localhost server with playback-aware download prioritization).
+- **Instant thumbnails & media metadata**: Show thumbnails immediately for active, paused, and completed videos, audio, and images using cached PNGs, dialog/metadata thumbnails, and in-FFmpeg scaled frame extraction with bounded streaming limits and process-group timeouts.
+- **Playlist downloads**: Paste a YouTube playlist URL to browse, select/deselect entries, choose quality, optionally create a subfolder and numbered filenames, and insert entries in one deduplicated batch.
+- **Redesigned calm-cards UI & grouping**: Group downloads by Type or Date (`Today`, `Yesterday`, etc.) with animated collapsible sections, extension and quality (`1440p` / `2160p`) pills, video duration overlays, optional category subfolders, and an inline paste button.
+- **Major speed, memory, and responsiveness optimizations**:
+  - O(1) download and grouped-row indexing, active-only UI ticks, cached row formatting, collapsed-group row release, deferred background-mode updates, and a two-lane viewport-prioritized media scheduler so cached thumbnails appear instantly without waiting behind slow network fetches.
+  - Header-only HLS pending progress restoration and streaming resume loading, async startup reconciliation with single-pass directory indexing, shared immutable metadata JSON buffers across quality options, dirty-checked background settings/history persistence, and reusable 256 KiB preview streaming buffers.
+  - Dedicated OS HLS writer threads with 32 MiB byte-bounded queues (eliminating Tokio blocking-pool starvation under many concurrent HLS downloads), cancellation-safe FIFO bandwidth limiting, immediate multi-track failure recovery preserving track and audio-language ordering, and `opt-level = 2` release builds.
+- **Hardened file safety & reliability**: Exclusive OS file locking across both HTTP and native HLS tracks, destination-relative temporary track ownership tracking, file-identity-bound asynchronous deletion, URL-verified HTTP partial cleanup, propagated HLS checkpoint errors across single- and multi-track downloads, and strict cookie isolation for unauthenticated YouTube streaming clients.
+
 ## v2.1.7
 
 - Prevent multi-connection livelocks on stalled or failing servers by pausing worker ramping during failures or 0 B/s stalls and failing fast once retries are exhausted.

@@ -65,8 +65,15 @@ pub(crate) async fn run(
                 }
                 w.write_all(part).await?;
                 let n = part.len() as u64;
-                stats.downloaded.fetch_add(n, Relaxed);
+                let prev = stats.downloaded.fetch_add(n, Relaxed);
+                let end = prev + n;
                 stats.received.fetch_add(n, Relaxed);
+                if stats.is_preview_active() || end / (256 * 1024) > prev / (256 * 1024) {
+                    w.flush().await?;
+                    // Single-stream writes strictly sequentially from byte 0, so flushing
+                    // makes the entire `[0, end)` prefix verified on disk without gaps.
+                    stats.mark_range(0, end);
+                }
                 off += step;
             }
         }
@@ -79,7 +86,10 @@ pub(crate) async fn run(
     if let Some(total) = p.total
         && got != total
     {
+        stats.notify_progress();
         return Err(Error::Incomplete { got, total });
     }
-    finish(paths).await
+    let out = finish(paths).await?;
+    stats.mark_complete(got);
+    Ok(out)
 }

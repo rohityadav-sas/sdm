@@ -9,6 +9,7 @@ mod error;
 mod limiter;
 mod multi;
 mod probe;
+mod ranges;
 mod single;
 mod state;
 
@@ -18,14 +19,18 @@ pub use probe::{
     ContentRange, UrlExpiry, canonical_signed_url, is_url_expired, name_from_url, parse_content_range, parse_url_expiry,
     same_signed_resource, sanitize,
 };
+pub use ranges::DownloadedRanges;
 pub use reqwest::header::{CONNECTION, HeaderMap, HeaderValue};
 pub use reqwest::{Client, Error as HttpError, Response as HttpResponse, StatusCode, Url};
-pub use state::{discard, saved_progress};
+pub use state::{
+    ActiveLock, discard, discard_for_url, discard_if, discard_with, is_locked, read_downloaded_ranges,
+    read_partial_downloaded_ranges, saved_progress,
+};
 pub use tokio_util::sync::CancellationToken;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -111,6 +116,17 @@ pub struct Info {
     pub total: Option<u64>,
 }
 
+/// Handle to an individual downloaded media track (used for live multi-track preview).
+#[derive(Clone, Debug)]
+pub struct TrackHandle {
+    pub is_video: bool,
+    pub is_hls: bool,
+    pub path: PathBuf,
+    pub ext: String,
+    pub lang: Option<String>,
+    pub stats: Arc<Stats>,
+}
+
 /// Live progress, shared between the download and whoever displays it.
 #[derive(Default, Debug)]
 pub struct Stats {
@@ -119,7 +135,13 @@ pub struct Stats {
     total: AtomicU64,
     total_approx: AtomicBool,
     connections: AtomicUsize,
-    info: OnceLock<Info>,
+    info: RwLock<Option<Info>>,
+    ranges: RwLock<DownloadedRanges>,
+    preview_active: AtomicBool,
+    priority_offset: AtomicU64,
+    progress_notify: tokio::sync::Notify,
+    tracks: RwLock<Vec<TrackHandle>>,
+    thumb_url: RwLock<Option<String>>,
 }
 
 impl Stats {
@@ -134,8 +156,8 @@ impl Stats {
     pub fn connections(&self) -> usize {
         self.connections.load(Relaxed)
     }
-    pub fn info(&self) -> Option<&Info> {
-        self.info.get()
+    pub fn info(&self) -> Option<Info> {
+        self.info.read().ok().and_then(|g| g.clone())
     }
     pub fn total(&self) -> Option<u64> {
         let t = self.total.load(Relaxed);
@@ -148,8 +170,13 @@ impl Stats {
         if let Some(t) = info.total {
             self.total.store(t, Relaxed);
             self.total_approx.store(false, Relaxed);
+            if let Ok(mut r) = self.ranges.write() {
+                r.total = Some(t);
+            }
         }
-        let _ = self.info.set(info);
+        if let Ok(mut guard) = self.info.write() {
+            *guard = Some(info);
+        }
     }
     pub fn set_total(&self, total: u64) {
         self.set_total_approx(total, false);
@@ -157,6 +184,11 @@ impl Stats {
     pub fn set_total_approx(&self, total: u64, approx: bool) {
         self.total.store(total, Relaxed);
         self.total_approx.store(approx, Relaxed);
+        if !approx
+            && let Ok(mut r) = self.ranges.write()
+        {
+            r.total = Some(total);
+        }
     }
     pub fn set_downloaded(&self, downloaded: u64) {
         self.downloaded.store(downloaded, Relaxed);
@@ -177,6 +209,74 @@ impl Stats {
         self.downloaded.store(downloaded, Relaxed);
         self.received.store(received, Relaxed);
         self.connections.store(connections, Relaxed);
+    }
+    /// Record verified bytes `[start, end)` written to disk.
+    pub fn mark_range(&self, start: u64, end: u64) {
+        if let Ok(mut r) = self.ranges.write() {
+            r.mark(start, end);
+        }
+        if self.preview_active.load(Relaxed) {
+            self.progress_notify.notify_waiters();
+        }
+    }
+    /// Seed verified downloaded ranges from remaining `[start, end)` segments.
+    pub fn seed_from_remaining(&self, total: u64, remaining: &[[u64; 2]]) {
+        if let Ok(mut r) = self.ranges.write() {
+            *r = DownloadedRanges::from_remaining(total, remaining);
+        }
+        if self.preview_active.load(Relaxed) {
+            self.progress_notify.notify_waiters();
+        }
+    }
+    /// Mark the entire file/track as verified complete on disk.
+    pub fn mark_complete(&self, total: u64) {
+        if let Ok(mut r) = self.ranges.write() {
+            r.mark_complete(total);
+        }
+        self.progress_notify.notify_waiters();
+    }
+    pub fn notify_progress(&self) {
+        self.progress_notify.notify_waiters();
+    }
+    pub fn wait_for_progress(&self) -> tokio::sync::futures::Notified<'_> {
+        self.progress_notify.notified()
+    }
+    pub fn ranges_snapshot(&self) -> DownloadedRanges {
+        self.ranges.read().map(|g| g.clone()).unwrap_or_default()
+    }
+    pub fn contiguous_end_at(&self, offset: u64) -> Option<u64> {
+        self.ranges.read().ok().and_then(|g| g.contiguous_end_at(offset))
+    }
+    pub fn set_preview_active(&self, active: bool) {
+        self.preview_active.store(active, Relaxed);
+        self.progress_notify.notify_waiters();
+    }
+    pub fn is_preview_active(&self) -> bool {
+        self.preview_active.load(Relaxed)
+    }
+    pub fn set_priority_offset(&self, offset: u64) {
+        self.priority_offset.store(offset, Relaxed);
+    }
+    pub fn priority_offset(&self) -> u64 {
+        self.priority_offset.load(Relaxed)
+    }
+    pub fn set_tracks(&self, tracks: Vec<TrackHandle>) {
+        if let Ok(mut g) = self.tracks.write() {
+            *g = tracks;
+        }
+    }
+    pub fn tracks(&self) -> Vec<TrackHandle> {
+        self.tracks.read().map(|g| g.clone()).unwrap_or_default()
+    }
+    pub fn set_thumb_url(&self, url: String) {
+        if let Ok(mut g) = self.thumb_url.write()
+            && g.is_none()
+        {
+            *g = Some(url);
+        }
+    }
+    pub fn thumb_url(&self) -> Option<String> {
+        self.thumb_url.read().ok().and_then(|g| g.clone())
     }
 }
 

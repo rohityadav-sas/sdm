@@ -102,7 +102,92 @@ impl Sched {
     }
 
     /// Next unit of work: an idle segment, else half of the largest active one.
-    fn next(&mut self) -> Option<(usize, u64)> {
+    /// When `priority` is `Some(cursor)` (active preview playback), biases idle
+    /// selection and active splitting toward the playback cursor / read-ahead window
+    /// without stalling parallel workers.
+    fn next_with_priority(&mut self, priority: Option<u64>) -> Option<(usize, u64)> {
+        if let Some(cursor) = priority {
+            const READAHEAD: u64 = 16 * 1024 * 1024;
+            const MIN_CURSOR_TAIL: u64 = 256 * 1024;
+            // 1. Idle segment directly covering `cursor`.
+            if let Some(i) = self.segs.iter().position(|s| {
+                !s.active
+                    && s.written < s.end
+                    && !(s.auth_failed && self.link_expiring)
+                    && s.written <= cursor
+                    && cursor < s.end
+            }) {
+                let owner = self.alloc_owner();
+                let seg = &mut self.segs[i];
+                seg.active = true;
+                seg.owner = owner;
+                seg.disconnected = false;
+                return Some((i, owner));
+            }
+            // 2. If `cursor` falls well inside an active segment (e.g. seek or MP4 trailing `moov`),
+            //    split right at `cursor` before picking a farther read-ahead segment.
+            if self.splitting_allowed()
+                && let Some(i) = self.segs.iter().position(|s| {
+                    s.active
+                        && !s.disconnected
+                        && s.pos < cursor
+                        && cursor < s.end
+                        && cursor.saturating_sub(s.pos) >= MIN_SPLIT
+                        && s.end.saturating_sub(cursor) >= MIN_CURSOR_TAIL
+                })
+            {
+                let owner = self.alloc_owner();
+                let victim = &mut self.segs[i];
+                let end = std::mem::replace(&mut victim.end, cursor);
+                self.segs.push(Seg { active: true, owner, ..Seg::new(cursor, end) });
+                return Some((self.segs.len() - 1, owner));
+            }
+            // 3. Earliest idle segment in the read-ahead window.
+            if let Some(i) = self
+                .segs
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| {
+                    !s.active
+                        && s.written < s.end
+                        && !(s.auth_failed && self.link_expiring)
+                        && s.written >= cursor
+                        && s.written < cursor.saturating_add(READAHEAD)
+                })
+                .min_by_key(|(_, s)| s.written)
+                .map(|(i, _)| i)
+            {
+                let owner = self.alloc_owner();
+                let seg = &mut self.segs[i];
+                seg.active = true;
+                seg.owner = owner;
+                seg.disconnected = false;
+                return Some((i, owner));
+            }
+            // 4. Otherwise accelerate the earliest active segment near the playback frontier.
+            if self.splitting_allowed()
+                && let Some((i, rem)) = self
+                    .segs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| {
+                        s.active
+                            && !s.disconnected
+                            && s.end > cursor
+                            && s.pos < cursor.saturating_add(READAHEAD / 2)
+                            && s.end.saturating_sub(s.pos) >= MIN_SPLIT
+                    })
+                    .min_by_key(|(_, s)| s.pos)
+                    .map(|(i, s)| (i, s.end.saturating_sub(s.pos)))
+            {
+                let owner = self.alloc_owner();
+                let victim = &mut self.segs[i];
+                let mid = victim.pos + rem / 2;
+                let end = std::mem::replace(&mut victim.end, mid);
+                self.segs.push(Seg { active: true, owner, ..Seg::new(mid, end) });
+                return Some((self.segs.len() - 1, owner));
+            }
+        }
         if let Some(i) = self
             .segs
             .iter()
@@ -480,6 +565,7 @@ async fn flush(ctx: &Ctx, i: usize, buf: &mut Vec<u8>, off: &mut u64) -> Result<
         s.last_progress = Instant::now();
     }
     ctx.stats.downloaded.fetch_add(n, Relaxed);
+    ctx.stats.mark_range(at, at + n);
     Ok(())
 }
 
@@ -710,7 +796,8 @@ async fn attempt(ctx: &Ctx, seg_idx: &mut usize, owner: &mut u64, check_trickle:
             total_taken += take as u64;
             ctx.stats.received.fetch_add(take as u64, Relaxed);
             buf.extend_from_slice(&part[..take]);
-            if seg_done || buf.len() >= BUF || last_flush.elapsed() >= FLUSH_EVERY {
+            let flush_at = if ctx.stats.is_preview_active() { 64 * 1024 } else { BUF };
+            if seg_done || buf.len() >= flush_at || last_flush.elapsed() >= FLUSH_EVERY {
                 flush(ctx, i, &mut buf, &mut off).await?;
                 last_flush = Instant::now();
             }
@@ -863,7 +950,8 @@ async fn worker(ctx: Arc<Ctx>) -> Result<()> {
     loop {
         let (mut i, mut owner) = {
             let mut s = ctx.sched();
-            match if ctx.stop.is_cancelled() { None } else { s.next() } {
+            let priority = ctx.stats.is_preview_active().then(|| ctx.stats.priority_offset());
+            match if ctx.stop.is_cancelled() { None } else { s.next_with_priority(priority) } {
                 Some(pair) => pair,
                 None => {
                     s.live -= 1;
@@ -940,6 +1028,8 @@ pub(crate) async fn run(
 
     let left: u64 = segs.iter().map(|s| s.end - s.written).sum();
     stats.downloaded.store(total - left, Relaxed);
+    let init_remaining: Vec<[u64; 2]> = segs.iter().filter(|s| s.written < s.end).map(|s| [s.written, s.end]).collect();
+    stats.seed_from_remaining(total, &init_remaining);
     // Only useful if some remaining range starts at 0; otherwise close it now.
     let first = p.body.take().filter(|_| segs.iter().any(|s| s.written == 0));
     let workers = conns.min(segs.len().max((left / MIN_INIT_SEG) as usize)).max(1);
@@ -1019,7 +1109,9 @@ pub(crate) async fn run(
             .await
             .expect("disk sync")?;
         drop(ctx); // close the file before renaming (required on Windows)
-        return finish(paths).await;
+        let out = finish(paths).await?;
+        stats.mark_complete(total);
+        return Ok(out);
     }
     // Keep partial data and state even on FileChanged; the next probe discards it
     // only if the server's validators confirm the file really changed.
@@ -1041,6 +1133,7 @@ pub(crate) async fn run(
         let s = ctx.sched();
         s.has_auth_failed() && (s.link_expiring || is_url_expired(&ctx.url))
     };
+    stats.notify_progress();
     match err {
         Some(e) => Err(e),
         None if cancel.is_cancelled() => Ok(Outcome::Paused),
@@ -1132,6 +1225,34 @@ mod tests {
         sched.last_failure = None;
         sched.last_progress = Instant::now() - RAMP_EVERY - Duration::from_secs(1);
         assert!(!sched.can_add_worker(), "must not ramp fresh workers when download made no recent progress");
+    }
+
+    #[test]
+    fn priority_scheduler_targets_cursor_and_splits_trailing_seek() {
+        let mut sched = Sched {
+            segs: vec![
+                Seg { active: true, owner: 1, pos: 0, written: 0, orig_start: 0, end: 20 * 1024 * 1024, http_end: 0, disconnected: false, auth_failed: false },
+                Seg::new(20 * 1024 * 1024, 40 * 1024 * 1024),
+                Seg::new(40 * 1024 * 1024, 60 * 1024 * 1024),
+            ],
+            next_owner: 1,
+            live: 2,
+            target: 4,
+            last_busy: None,
+            last_progress: Instant::now(),
+            last_failure: None,
+            link_expiring: false,
+            expires_at: None,
+        };
+        // Seeking into idle segment [40MB..60MB) assigns that exact segment ahead of [20MB..40MB).
+        let (idx, _) = sched.next_with_priority(Some(45 * 1024 * 1024)).unwrap();
+        assert_eq!(idx, 2);
+
+        // Seeking into active segment 0 at 15MB (e.g. trailing MP4 moov or forward seek) splits right at 15MB.
+        let (split_idx, _) = sched.next_with_priority(Some(15 * 1024 * 1024)).unwrap();
+        assert_eq!(sched.segs[split_idx].orig_start, 15 * 1024 * 1024);
+        assert_eq!(sched.segs[split_idx].end, 20 * 1024 * 1024);
+        assert_eq!(sched.segs[0].end, 15 * 1024 * 1024);
     }
 
     #[test]

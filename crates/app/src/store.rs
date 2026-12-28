@@ -76,7 +76,7 @@ impl Default for Settings {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Saved {
     pub id: i32,
     pub url: String,
@@ -100,6 +100,11 @@ pub struct Saved {
     pub duration: Option<String>,
     #[serde(default)]
     pub quality: Option<String>,
+    /// Exact temporary track paths owned by this unfinished video download
+    /// (`None` = legacy record without stored ownership; `Some(vec![])` = explicitly
+    /// empty ownership list that must never fall back to legacy directory scans).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_tracks: Option<Vec<String>>,
 }
 
 fn tmp_path(path: &Path) -> PathBuf {
@@ -144,27 +149,60 @@ pub fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> std::io::Result
     std::fs::rename(tmp, path)
 }
 
+/// Result of loading a persisted JSON file from disk, distinguishing a clean load
+/// from a missing file vs. an unreadable or corrupted file (which is renamed to `*.json.bad`).
+pub enum LoadOutcome<T> {
+    Loaded(T),
+    Missing,
+    Failed,
+}
+
+fn read_outcome<T: for<'a> Deserialize<'a>>(path: &Path) -> LoadOutcome<T> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return LoadOutcome::Missing,
+        Err(_) => return LoadOutcome::Failed,
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(v) => LoadOutcome::Loaded(v),
+        Err(_) => {
+            let _ = std::fs::rename(path, path.with_extension("json.bad"));
+            LoadOutcome::Failed
+        }
+    }
+}
+
 /// A file that no longer parses is renamed to `*.json.bad`, so the next save
 /// doesn't destroy it.
 fn read<T: for<'a> Deserialize<'a>>(path: &Path) -> Option<T> {
-    let bytes = std::fs::read(path).ok()?;
-    serde_json::from_slice(&bytes)
-        .inspect_err(|_| {
-            let _ = std::fs::rename(path, path.with_extension("json.bad"));
-        })
-        .ok()
+    match read_outcome(path) {
+        LoadOutcome::Loaded(v) => Some(v),
+        LoadOutcome::Missing | LoadOutcome::Failed => None,
+    }
+}
+
+pub fn try_load_settings(dir: &Path) -> Option<Settings> {
+    read(&dir.join("settings.json"))
 }
 
 pub fn load_settings(dir: &Path) -> Settings {
-    read(&dir.join("settings.json")).unwrap_or_default()
+    try_load_settings(dir).unwrap_or_default()
 }
 
 pub fn save_settings(dir: &Path, s: &Settings) -> std::io::Result<()> {
     write_atomic(&dir.join("settings.json"), &serde_json::to_vec_pretty(s).expect("serializable"), false)
 }
 
+pub fn load_history_outcome(dir: &Path) -> LoadOutcome<Vec<Saved>> {
+    read_outcome(&dir.join("downloads.json"))
+}
+
+pub fn try_load_history(dir: &Path) -> Option<Vec<Saved>> {
+    read(&dir.join("downloads.json"))
+}
+
 pub fn load_history(dir: &Path) -> Vec<Saved> {
-    read(&dir.join("downloads.json")).unwrap_or_default()
+    try_load_history(dir).unwrap_or_default()
 }
 
 pub fn save_history(dir: &Path, items: &[Saved]) -> std::io::Result<()> {

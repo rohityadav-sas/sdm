@@ -1345,3 +1345,136 @@ async fn unquoted_etag_change_on_206_fails_with_file_changed() {
     assert!(matches!(err, Error::FileChanged), "changed unquoted ETag on 206 must fail with FileChanged, got {err}");
     assert!(!no_partials(&dir));
 }
+
+#[tokio::test]
+async fn single_stream_preview_activation_mid_transfer_never_creates_range_gap() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let total = 700 * 1024u64;
+    let body = Arc::new(expected(total));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let body_srv = body.clone();
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = l.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n");
+            if s.write_all(head.as_bytes()).await.is_ok() {
+                for chunk in body_srv.chunks(32 * 1024) {
+                    if s.write_all(chunk).await.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(8)).await;
+                }
+            }
+        }
+    });
+
+    let dir = tmp("single-stream-preview-gap");
+    let stats = Arc::new(Stats::default());
+    let cancel = CancellationToken::new();
+    let stats_watch = stats.clone();
+    let watcher = tokio::spawn(async move {
+        // Wait until past the first 256 KiB flush + partially into the next unflushed buffer (~300 KiB),
+        // then enable preview_active and verify there is NEVER a hole in `[0..downloaded)`.
+        loop {
+            let d = stats_watch.downloaded();
+            if d >= 300 * 1024 && !stats_watch.is_preview_active() {
+                stats_watch.set_preview_active(true);
+            }
+            if stats_watch.is_preview_active() {
+                let snap = stats_watch.ranges_snapshot();
+                assert!(
+                    snap.intervals().len() <= 1,
+                    "single-stream ranges must remain one contiguous prefix from 0, got {:?}",
+                    snap.intervals()
+                );
+                if snap.complete {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(4)).await;
+        }
+    });
+
+    let client = engine::client().unwrap();
+    let r = Request::new(format!("http://{addr}/stream.mp4"), Target::Dir(dir.to_path_buf()));
+    let Outcome::Done(out) = engine::download(&client, &r, &stats, &cancel).await.unwrap() else {
+        panic!("expected Done");
+    };
+    watcher.await.unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), *body);
+}
+
+#[tokio::test]
+async fn paused_downloads_do_not_delay_subsequent_rate_limited_download() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let big = Arc::new(expected(2 * 1024 * 1024));
+    let tiny = Arc::new(expected(4 * 1024));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let (big_s, tiny_s) = (big.clone(), tiny.clone());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else { break };
+            let (b, t) = (big_s.clone(), tiny_s.clone());
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("/");
+                let data = if path.starts_with("/tiny") { &t } else { &b };
+                let total = data.len() as u64;
+                let (start, end) = parse_range_header(&req, total);
+                let slice = &data[start as usize..=end as usize];
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nETag: \"lim\"\r\nConnection: close\r\n\r\n",
+                    slice.len()
+                );
+                if s.write_all(head.as_bytes()).await.is_ok() {
+                    let _ = s.write_all(slice).await;
+                }
+            });
+        }
+    });
+
+    let client = engine::client().unwrap();
+    let limiter = engine::RateLimiter::new(512 * 1024); // 512 KiB/s
+    let dir = tmp("paused-limiter-reclaim");
+
+    // Start 4 concurrent 8-conn downloads against the shared 512 KiB/s cap, then pause all 4.
+    let mut joins = Vec::new();
+    let mut cancels = Vec::new();
+    for idx in 0..4 {
+        let c = CancellationToken::new();
+        cancels.push(c.clone());
+        let st = Arc::new(Stats::default());
+        let mut req = Request::new(format!("http://{addr}/big{idx}.bin"), Target::File(dir.join(format!("big{idx}.bin"))));
+        req.connections = 8;
+        req.limiter = Some(limiter.clone());
+        let cl = client.clone();
+        joins.push(tokio::spawn(async move { engine::download(&cl, &req, &st, &c).await }));
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    for c in cancels {
+        c.cancel();
+    }
+    for j in joins {
+        let _ = j.await;
+    }
+
+    // Immediately run a 4 KiB download on the same limiter: must finish quickly instead of waiting ~1.95 s!
+    let t0 = std::time::Instant::now();
+    let st = Arc::new(Stats::default());
+    let mut req = Request::new(format!("http://{addr}/tiny.bin"), Target::File(dir.join("tiny.bin")));
+    req.connections = 1;
+    req.limiter = Some(limiter.clone());
+    let Outcome::Done(out) = engine::download(&client, &req, &st, &CancellationToken::new()).await.unwrap() else {
+        panic!("expected Done");
+    };
+    let dt = t0.elapsed();
+    assert_eq!(std::fs::read(&out).unwrap(), *tiny);
+    assert!(dt < Duration::from_millis(200), "post-pause 4 KiB download took {dt:?} (leaked limiter reservation)");
+}
