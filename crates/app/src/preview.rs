@@ -681,6 +681,14 @@ fn generate_token() -> String {
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
         let _ = f.read_exact(&mut rand_bytes);
     }
+    #[cfg(not(unix))]
+    {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        for chunk in rand_bytes.chunks_exact_mut(8) {
+            chunk.copy_from_slice(&RandomState::new().build_hasher().finish().to_le_bytes());
+        }
+    }
     hasher.update(rand_bytes);
     hasher.update(std::process::id().to_le_bytes());
     hasher.update(SEQ.fetch_add(1, Relaxed).to_le_bytes());
