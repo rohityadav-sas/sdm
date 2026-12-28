@@ -15924,9 +15924,12 @@ esac
                 thumbnail: None,
                 prefs: VideoPrefs::default(),
             };
+            let dummy_ytdlp = PathBuf::from("yt-dlp-unused");
             let t0 = std::time::Instant::now();
-            let res = download(
+            let res = download_with_tools(
                 &client,
+                &dummy_ytdlp,
+                None,
                 &format!("http://{addr}/watch"),
                 Target::File(dest.clone()),
                 2,
