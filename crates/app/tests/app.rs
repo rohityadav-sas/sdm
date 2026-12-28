@@ -181,11 +181,11 @@ fn full_flow() {
         ui.invoke_show_toast("x".into());
         // settings-changed is raised by the UI toggle/handlers; call it like they do
         ui.set_notifications(false);
-        pump_for(1200);
-        let s = store::load_settings(&data);
-        assert_eq!(s.connections, 7);
-        assert_eq!(s.max_active, 3);
-        assert!(!s.clipboard && !s.notifications);
+        pump_until(5, "changed preferences to be saved", || {
+            store::try_load_settings(&data).is_some_and(|s| {
+                s.connections == 7 && s.max_active == 3 && !s.clipboard && !s.notifications && s.theme == 1
+            })
+        });
 
         drop(app);
         ui.hide().unwrap();
@@ -225,9 +225,11 @@ fn full_flow() {
         assert!(ui.get_tools_any_missing());
 
         ui.invoke_dismiss_tools_dialog();
-        pump_for(150);
         assert!(!ui.get_tools_dialog_open());
-        assert!(store::load_settings(&fresh).tools_prompted);
+        // Dismissal closes the dialog immediately, then the background writer saves the flag.
+        pump_until(5, "setup dialog dismissal to be saved", || {
+            store::try_load_settings(&fresh).is_some_and(|s| s.tools_prompted)
+        });
 
         drop(app);
         ui.hide().unwrap();
