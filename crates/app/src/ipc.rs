@@ -69,6 +69,9 @@ pub enum Request {
         /// Subtitle tracks discovered in the active tab / player frame.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         subtitles: Vec<SubtitleHint>,
+        /// Optional poster/thumbnail URL discovered from the hosting web page.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thumbnail: Option<String>,
     },
 }
 

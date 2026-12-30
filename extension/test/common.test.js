@@ -879,3 +879,110 @@ test('buildPayload does not leak referrer host-only cookies onto sibling downloa
   });
   assert.equal(mediaPayload.headers.Cookie, 'SID=shared; OSID=gemini-only; __Secure-OSID=gemini-secure; COMPASS=gemini-compass');
 });
+
+test('cleanTitleHint strips generic site branding while preserving real subtitles', () => {
+  const { V } = load();
+
+  // Trailing & leading site branding matching hostname or og:site_name.
+  assert.equal(
+    V.cleanTitleHint('Cosmic Samson — HDPlay4u', { pageUrl: 'https://hdplay4u.net/watch/tt39139918' }),
+    'Cosmic Samson',
+  );
+  assert.equal(
+    V.cleanTitleHint('Cosmic Samson—HDPlay4u', { pageUrl: 'https://hdplay4u.net/watch/tt39139918' }),
+    'Cosmic Samson',
+  );
+  assert.equal(
+    V.cleanTitleHint('Cosmic Samson | Watch Free on HDPlay4u', { pageUrl: 'https://www.hdplay4u.net/watch/1' }),
+    'Cosmic Samson',
+  );
+  assert.equal(
+    V.cleanTitleHint('HDPlay4u — Cosmic Samson', { pageUrl: 'https://hdplay4u.net/watch/1' }),
+    'Cosmic Samson',
+  );
+  assert.equal(
+    V.cleanTitleHint('Inception - Official Trailer | ExampleStream', { pageUrl: 'https://examplestream.co.uk/v/1' }),
+    'Inception - Official Trailer',
+  );
+  assert.equal(
+    V.cleanTitleHint('Documentary Ep 1 · BrandHub', { pageUrl: 'https://video.other.org/v/1', siteName: 'BrandHub' }),
+    'Documentary Ep 1',
+  );
+  assert.equal(
+    V.cleanTitleHint('Cool Lecture - example.net', { pageUrl: 'https://foo.org/v/1' }),
+    'Cool Lecture',
+  );
+
+  // Legitimate movie/video titles with hyphens or em-dashes MUST NOT be mangled.
+  assert.equal(
+    V.cleanTitleHint('Mission: Impossible — Dead Reckoning', { pageUrl: 'https://hdplay4u.net/watch/1' }),
+    'Mission: Impossible — Dead Reckoning',
+  );
+  assert.equal(
+    V.cleanTitleHint('Spider-Man: No Way Home - Part 1', { pageUrl: 'https://hdplay4u.net/watch/1' }),
+    'Spider-Man: No Way Home - Part 1',
+  );
+  assert.equal(
+    V.cleanTitleHint('Avatar - The Way of Water — HDPlay4u', { pageUrl: 'https://hdplay4u.net/watch/1' }),
+    'Avatar - The Way of Water',
+  );
+});
+
+test('buildPayload and sanitizeThumbnailUrl forward valid poster URLs and reject invalid ones', async () => {
+  const { V } = load();
+  assert.equal(V.sanitizeThumbnailUrl('https://img.example.com/posters/123.jpg'), 'https://img.example.com/posters/123.jpg');
+  assert.equal(V.sanitizeThumbnailUrl('data:image/png;base64,AAAA'), '');
+  assert.equal(V.sanitizeThumbnailUrl('blob:https://example.com/abc'), '');
+  assert.equal(V.sanitizeThumbnailUrl('https://img.example.com/logo.svg'), '');
+
+  const payload = await V.buildPayload('https://cdn.example.net/range/abc', {
+    referrer: 'https://hdplay4u.net/watch/tt39139918',
+    filename: 'Cosmic Samson',
+    openDialog: true,
+    media: true,
+    thumbnail: 'https://img.example.com/posters/cosmic.jpg',
+  });
+  assert.equal(payload.thumbnail, 'https://img.example.com/posters/cosmic.jpg');
+  assert.equal(payload.filename, 'Cosmic Samson');
+
+  const noThumb = await V.buildPayload('https://cdn.example.net/range/abc', {
+    openDialog: true,
+    media: true,
+    thumbnail: 'https://img.example.com/icon.svg',
+  });
+  assert.equal('thumbnail' in noThumb, false);
+});
+
+test('isOpaqueMachineToken and sanitizeThumbnailPayload reject opaque tokens and bound data URIs', async () => {
+  const { V } = load();
+
+  // Opaque CDN/base64/UUID/hex tokens are rejected as title hints.
+  const longToken = 'Ad_PL5ZpMPQ40qdGDO04d5Q8I5dWm3_DO7EowKYTtWXYPqy3J2kp6QcRWFWdI9CbPWGfnp0Zaxsuc96HoU_RBzRN9EU';
+  assert.equal(V.isOpaqueMachineToken(longToken), true);
+  assert.equal(V.isOpaqueMachineToken('550e8400-e29b-41d4-a716-446655440000'), true);
+  assert.equal(V.isOpaqueMachineToken('a3f9c02b4e8d1a7c9f0123456789abcd'), true);
+  assert.equal(V.cleanTitleHint(longToken, { pageUrl: 'https://miruro.tv/watch/1' }), '');
+
+  // Real human titles & filenames are NOT treated as opaque tokens.
+  assert.equal(V.isOpaqueMachineToken('My_Vacation_Video_2026_1080p'), false);
+  assert.equal(V.isOpaqueMachineToken('S01E02_Detective_Conan_1080p_BluRay_x265'), false);
+  assert.equal(V.isOpaqueMachineToken('Spider-Man'), false);
+  assert.equal(
+    V.cleanTitleHint('Watch Detective Conan Episode 1225 - Miruro', { pageUrl: 'https://miruro.tv/watch/1' }),
+    'Watch Detective Conan Episode 1225',
+  );
+
+  // sanitizeThumbnailUrl stays strictly HTTP(S); sanitizeThumbnailPayload also accepts bounded data:image/jpeg|png|webp.
+  const validData = 'data:image/jpeg;base64,/9j/4AAQSkZJRg==';
+  assert.equal(V.sanitizeThumbnailUrl(validData), '');
+  assert.equal(V.sanitizeThumbnailPayload(validData), validData);
+  assert.equal(V.sanitizeThumbnailPayload('data:image/svg+xml;base64,PHN2Zz4='), '');
+  assert.equal(V.sanitizeThumbnailPayload('data:image/jpeg;base64,' + 'A'.repeat(70000)), '');
+
+  const dataPayload = await V.buildPayload('https://cdn.example.net/m/' + longToken, {
+    openDialog: true,
+    media: true,
+    thumbnail: validData,
+  });
+  assert.equal(dataPayload.thumbnail, validData);
+});

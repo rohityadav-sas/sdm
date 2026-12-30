@@ -496,8 +496,272 @@ pub fn is_stream_manifest_url(url: &str) -> bool {
     path.ends_with(".m3u8") || path.ends_with(".mpd")
 }
 
-/// True when `extracted_title` is a generic fallback (like `master`, `index`,
-/// `playlist`, or the URL basename stem) so a browser page/frame title hint should replace it.
+fn normalize_brand_token(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn is_bare_domain_token(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('.').collect();
+    if parts.len() < 2 {
+        return false;
+    }
+    let Some(tld) = parts.last() else { return false };
+    if !(2..=12).contains(&tld.len()) || !tld.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    parts[..parts.len() - 1]
+        .iter()
+        .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+}
+
+fn extract_host_brands(url: &str) -> Vec<String> {
+    const COMMON_SUBS: &[&str] = &[
+        "www", "m", "mobile", "watch", "play", "player", "app", "en", "embed", "stream", "video", "videos", "tv", "hd", "cdn",
+    ];
+    const SECOND_LEVEL_TLDS: &[&str] = &["co", "com", "net", "org", "gov", "edu", "ac", "ne", "or"];
+
+    let Ok(parsed) = engine::Url::parse(url.trim()) else {
+        return Vec::new();
+    };
+    let Some(host) = parsed.host_str() else {
+        return Vec::new();
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host == "localhost" || host.parse::<std::net::IpAddr>().is_ok() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let full = normalize_brand_token(&host);
+    if !full.is_empty() {
+        out.push(full);
+    }
+    let parts: Vec<&str> = host.split('.').filter(|p| !p.is_empty()).collect();
+    if parts.len() >= 2 {
+        let mut idx = parts.len() - 2;
+        if parts.len() >= 3 && SECOND_LEVEL_TLDS.contains(&parts[idx]) && parts[parts.len() - 1].len() == 2 {
+            idx = parts.len() - 3;
+        }
+        let brand = normalize_brand_token(parts[idx]);
+        if !brand.is_empty() && !out.contains(&brand) {
+            out.push(brand);
+        }
+        if idx > 0 {
+            let first = parts[0];
+            let is_common = COMMON_SUBS.contains(&first)
+                || (first.starts_with("www") && first[3..].bytes().all(|b| b.is_ascii_digit()));
+            if !is_common {
+                let sub = normalize_brand_token(first);
+                if sub.len() >= 4 && !out.contains(&sub) {
+                    out.push(sub);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn is_site_brand_segment(seg: &str, brands: &[String]) -> bool {
+    let trimmed = seg.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if is_bare_domain_token(trimmed) {
+        return true;
+    }
+    if brands.is_empty() {
+        return false;
+    }
+    let norm = normalize_brand_token(trimmed);
+    if norm.is_empty() {
+        return true;
+    }
+    let words = trimmed.split_whitespace().count();
+    for b in brands {
+        if norm == *b {
+            return true;
+        }
+        if b.len() >= 4 && trimmed.chars().count() <= 40 && words <= 5 && norm.contains(b.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when `s` looks like a machine-generated opaque token (UUID, ≥16-char hex,
+/// or a ≥24-char spaceless high-entropy base64/URL token) rather than a human title.
+pub fn is_opaque_machine_token(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() || t.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let bytes = t.as_bytes();
+    if bytes.len() >= 16 && bytes.iter().all(u8::is_ascii_hexdigit) {
+        return true;
+    }
+    if bytes.len() == 36
+        && bytes[8] == b'-'
+        && bytes[13] == b'-'
+        && bytes[18] == b'-'
+        && bytes[23] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit())
+    {
+        return true;
+    }
+    if bytes.len() < 24 || !bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) {
+        return false;
+    }
+    let (mut has_upper, mut has_lower, mut has_digit) = (false, false, false);
+    let mut transitions = 0usize;
+    let mut prev = 0u8;
+    let mut run_pos = 0usize;
+    for &b in bytes {
+        let cls = if b.is_ascii_lowercase() {
+            has_lower = true;
+            1
+        } else if b.is_ascii_uppercase() {
+            has_upper = true;
+            2
+        } else if b.is_ascii_digit() {
+            has_digit = true;
+            3
+        } else {
+            prev = 0;
+            run_pos = 0;
+            continue;
+        };
+        if prev != 0 && prev != cls && !(run_pos == 1 && prev == 2 && cls == 1) {
+            transitions += 1;
+        }
+        prev = cls;
+        run_pos += 1;
+    }
+    has_upper && has_lower && has_digit && transitions >= 8
+}
+
+fn percent_decode_segment(seg: &str) -> String {
+    let bytes = seg.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn ascii_ci_prefix_match(a: &str, b: &str) -> bool {
+    let min_len = a.len().min(b.len());
+    min_len >= 24 && a.is_char_boundary(min_len) && b.is_char_boundary(min_len) && a[..min_len].eq_ignore_ascii_case(&b[..min_len])
+}
+
+/// Clean a page/tab title hint by collapsing whitespace, rejecting generic placeholders,
+/// and stripping leading/trailing site-branding suffixes (such as `Movie — SiteName`)
+/// when the suffix matches the hosting page's domain or looks like a bare domain.
+pub fn clean_title_hint(raw: &str, page_url: Option<&str>) -> String {
+    const PADDED_SEPS: &[&str] = &[" - ", " // "];
+    const FLEX_SEPS: &[&str] = &["—", "–", "|", "·", "•", "::", "»"];
+    const GENERIC: &[&str] = &["redirecting", "redirecting...", "loading", "loading...", "player", "video player", "embed", "untitled", "about:blank"];
+
+    let mut s: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.is_empty()
+        || s.starts_with("http://")
+        || s.starts_with("https://")
+        || GENERIC.contains(&s.to_ascii_lowercase().as_str())
+    {
+        return String::new();
+    }
+
+    let brands = page_url.map(extract_host_brands).unwrap_or_default();
+    if !brands.is_empty() {
+        // Tokenize into alternating `(segment, separator)` pairs so inner separators stay verbatim.
+        let mut segs: Vec<&str> = Vec::new();
+        let mut seps: Vec<&str> = Vec::new();
+        let mut rest = s.as_str();
+        while !rest.is_empty() {
+            let next_padded = PADDED_SEPS
+                .iter()
+                .filter_map(|&sep| rest.find(sep).map(|pos| (pos, pos + sep.len())))
+                .min_by_key(|&(pos, _)| pos);
+            let next_flex = FLEX_SEPS
+                .iter()
+                .filter_map(|&sep| {
+                    rest.find(sep).map(|pos| {
+                        let start = rest[..pos].trim_end().len();
+                        let after = pos + sep.len();
+                        let ws_after = rest[after..].len() - rest[after..].trim_start().len();
+                        (start, after + ws_after)
+                    })
+                })
+                .min_by_key(|&(pos, _)| pos);
+            let next_sep = match (next_padded, next_flex) {
+                (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+                (a, b) => a.or(b),
+            };
+            if let Some((start, end)) = next_sep {
+                segs.push(&rest[..start]);
+                seps.push(&rest[start..end]);
+                rest = &rest[end..];
+            } else {
+                segs.push(rest);
+                break;
+            }
+        }
+        if segs.len() >= 2 {
+            let mut start = 0usize;
+            let mut end = segs.len() - 1;
+            while end > start && is_site_brand_segment(segs[end], &brands) {
+                end -= 1;
+            }
+            while end > start && is_site_brand_segment(segs[start], &brands) {
+                start += 1;
+            }
+            let mut rebuilt = String::new();
+            for i in start..=end {
+                if i > start {
+                    rebuilt.push_str(seps[i - 1]);
+                }
+                rebuilt.push_str(segs[i]);
+            }
+            let rebuilt = rebuilt.trim().to_string();
+            if !rebuilt.is_empty() && !GENERIC.contains(&rebuilt.to_ascii_lowercase().as_str()) {
+                s = rebuilt;
+            }
+        }
+    }
+
+    if s.is_empty() || GENERIC.contains(&s.to_ascii_lowercase().as_str()) || is_opaque_machine_token(&s) {
+        return String::new();
+    }
+    if s.chars().count() > 160 {
+        let mut out: String = s.chars().take(159).collect();
+        out = out.trim_end().to_string();
+        out.push('…');
+        out
+    } else {
+        s
+    }
+}
+
+/// True when `extracted_title` is a generic fallback (like `master`, `index`, `playlist`,
+/// an opaque machine token, or a URL path segment—even if truncated differently from
+/// `engine::name_from_url`'s 180-byte limit) so a browser page/frame title hint should replace it.
 pub fn should_apply_title_hint(extracted_title: &str, url: &str) -> bool {
     let trimmed = extracted_title.trim();
     if trimmed.is_empty() {
@@ -506,14 +770,69 @@ pub fn should_apply_title_hint(extracted_title: &str, url: &str) -> bool {
     let low = trimmed.to_ascii_lowercase();
     if matches!(
         low.as_str(),
-        "master" | "index" | "playlist" | "chunklist" | "manifest" | "video" | "stream" | "media"
+        "master"
+            | "index"
+            | "playlist"
+            | "chunklist"
+            | "manifest"
+            | "video"
+            | "stream"
+            | "media"
+            | "hls"
+            | "dash"
+            | "embed"
+            | "player"
+            | "download"
+            | "play"
+            | "watch"
+            | "file"
+            | "raw"
+            | "m3u8"
+            | "mpd"
     ) {
+        return true;
+    }
+    if is_opaque_machine_token(trimmed) {
         return true;
     }
     let url_name = engine::name_from_url(url);
     let url_stem = url_name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&url_name);
-    !url_name.is_empty()
-        && (trimmed.eq_ignore_ascii_case(&url_name) || (!url_stem.is_empty() && trimmed.eq_ignore_ascii_case(url_stem)))
+    if !url_name.is_empty()
+        && (trimmed.eq_ignore_ascii_case(&url_name)
+            || (!url_stem.is_empty() && trimmed.eq_ignore_ascii_case(url_stem))
+            || ascii_ci_prefix_match(trimmed, &url_name)
+            || ascii_ci_prefix_match(trimmed, url_stem))
+    {
+        return true;
+    }
+    if let Ok(parsed) = engine::Url::parse(url.trim())
+        && let Some(segs) = parsed.path_segments()
+    {
+        let no_ws = !trimmed.chars().any(char::is_whitespace);
+        let decoded_segs: Vec<String> = segs.filter(|s| !s.is_empty()).map(percent_decode_segment).collect();
+        if let Some(last) = decoded_segs.last() {
+            let last_stem = last.rsplit_once('.').map(|(s, _)| s).unwrap_or(last);
+            if trimmed.eq_ignore_ascii_case(last)
+                || (!last_stem.is_empty() && trimmed.eq_ignore_ascii_case(last_stem))
+                || ascii_ci_prefix_match(trimmed, last)
+                || ascii_ci_prefix_match(trimmed, last_stem)
+            {
+                return true;
+            }
+        }
+        if no_ws {
+            for seg in &decoded_segs {
+                let stem = seg.rsplit_once('.').map(|(s, _)| s).unwrap_or(seg);
+                if trimmed.eq_ignore_ascii_case(seg)
+                    || (!stem.is_empty() && trimmed.eq_ignore_ascii_case(stem))
+                    || ascii_ci_prefix_match(trimmed, seg)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Fast heuristic: does `url` point to a video/audio web page handled by `yt-dlp`
@@ -4648,57 +4967,264 @@ async fn quick_preview_meta(client: &Client, url: &str) -> (Option<String>, Opti
 
 /// Fast non-blocking title + thumbnail preview while full `yt-dlp -J` runs.
 pub async fn quick_preview(client: &Client, url: &str, cancel: &CancellationToken) -> (Option<String>, Option<ThumbData>) {
+    let (title, thumb, _) = quick_preview_with_headers(client, url, &[], None, cancel).await;
+    (title, thumb)
+}
+
+/// Fast non-blocking title + thumbnail preview supporting an extension-captured
+/// `thumb_hint` (either an `http(s)://` poster URL or a bounded `data:image/...;base64,`
+/// fallback frame) and safe `Referer`/`User-Agent` headers (never forwarding foreign cookies).
+/// Returns `(title, thumb_data, resolved_http_thumb_url)`.
+pub async fn quick_preview_with_headers(
+    client: &Client,
+    url: &str,
+    headers: &[(String, String)],
+    thumb_hint: Option<&str>,
+    cancel: &CancellationToken,
+) -> (Option<String>, Option<ThumbData>, Option<String>) {
+    if let Some(th_raw) = thumb_hint.map(str::trim).filter(|u| !u.is_empty()) {
+        if th_raw.starts_with("data:image/") {
+            let title_fut = async {
+                if youtube_id(url).is_some() {
+                    quick_title(client, url).await
+                } else {
+                    None
+                }
+            };
+            let thumb_fut = decode_data_url_thumbnail(th_raw, Some(cancel));
+            let (title, thumb) = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return (None, None, None),
+                res = async { tokio::join!(title_fut, thumb_fut) } => res,
+            };
+            if let Some(t) = thumb {
+                // Never persist a `data:` URI into `info.thumbnail_url` / `downloads.json`.
+                return (title, Some(t), None);
+            }
+        } else if th_raw.starts_with("http://") || th_raw.starts_with("https://") {
+            let title_fut = async {
+                if youtube_id(url).is_some() {
+                    quick_title(client, url).await
+                } else {
+                    None
+                }
+            };
+            let thumb_fut = fetch_thumbnail_with_headers(client, th_raw, headers, Some(cancel));
+            let (title, thumb) = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return (None, None, None),
+                res = async { tokio::join!(title_fut, thumb_fut) } => res,
+            };
+            if let Some(t) = thumb {
+                return (title, Some(t), Some(th_raw.to_string()));
+            }
+        }
+    }
+
     if let Some(vid) = youtube_id(url) {
         let thumb_url = format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg");
-        return tokio::select! {
+        let (title, thumb) = tokio::select! {
             biased;
-            _ = cancel.cancelled() => (None, None),
-            res = async { tokio::join!(quick_title(client, url), fetch_thumbnail(client, &thumb_url)) } => res,
+            _ = cancel.cancelled() => return (None, None, None),
+            res = async {
+                tokio::join!(
+                    quick_title(client, url),
+                    fetch_thumbnail_with_headers(client, &thumb_url, &[], Some(cancel))
+                )
+            } => res,
         };
+        let resolved = thumb.is_some().then_some(thumb_url);
+        return (title, thumb, resolved);
     }
+
     tokio::select! {
         biased;
-        _ = cancel.cancelled() => (None, None),
+        _ = cancel.cancelled() => (None, None, None),
         res = async {
-            let (title, thumb_url) = quick_preview_meta(client, url).await;
-            let thumb = match thumb_url {
-                Some(u) => fetch_thumbnail(client, &u).await,
+            let (mut title, mut thumb_url) = quick_preview_meta(client, url).await;
+            let mut thumb = match thumb_url.as_deref() {
+                Some(u) => fetch_thumbnail_with_headers(client, u, headers, Some(cancel)).await,
                 None => None,
             };
-            (title, thumb)
+            // Fallback for generic embedded streams (e.g. CDN HLS URLs without `thumb_hint`):
+            // inspect the hosting `Referer` webpage's `<head>` (bounded 96 KiB, 3.5s, no cookies)
+            // for standard OpenGraph / Twitter poster metadata.
+            if thumb.is_none()
+                && let Some(referer) = headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+                    .map(|(_, v)| v.trim())
+                    .filter(|r| (r.starts_with("http://") || r.starts_with("https://")) && *r != url.trim() && !is_stream_manifest_url(r))
+            {
+                let (ref_title, ref_thumb_url) = fetch_head_preview(client, referer).await;
+                if title.is_none() {
+                    title = ref_title.map(|t| clean_title_hint(&t, Some(referer))).filter(|t| !t.is_empty());
+                }
+                if let Some(ref u) = ref_thumb_url
+                    && let Some(t) = fetch_thumbnail_with_headers(client, u, headers, Some(cancel)).await
+                {
+                    thumb = Some(t);
+                    thumb_url = ref_thumb_url;
+                }
+            }
+            let resolved = thumb.is_some().then_some(thumb_url).flatten();
+            (title, thumb, resolved)
         } => res,
     }
 }
 
-/// Fetch a remote resource while enforcing `max_bytes` during streaming so oversized
-/// responses are rejected immediately via `Content-Length` or aborted mid-stream
-/// via `resp.chunk()` without buffering the entire response into memory.
-pub async fn fetch_bounded_bytes_cancellable(
-    client: &Client,
-    url: &str,
-    max_bytes: usize,
-    timeout: Duration,
-    cancel: Option<&CancellationToken>,
-) -> Option<Vec<u8>> {
-    if cancel.is_some_and(CancellationToken::is_cancelled) {
+const MAX_DATA_THUMB_LEN: usize = 65_536;
+
+fn decode_base64_bounded(b64: &str, max_decoded: usize) -> Option<Vec<u8>> {
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let clean: Vec<u8> = b64.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.is_empty() || !clean.len().is_multiple_of(4) {
         return None;
     }
-    let deadline = tokio::time::Instant::now() + timeout;
-    let send_fut = tokio::time::timeout_at(deadline, client.get(url.trim()).send());
+    let est_len = (clean.len() / 4) * 3;
+    if est_len > max_decoded + 2 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(est_len);
+    for chunk in clean.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        } else if chunk[3] != b'=' {
+            return None;
+        }
+        if out.len() > max_decoded {
+            return None;
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn decode_thumb_bytes(bytes: Vec<u8>) -> Option<ThumbData> {
+    let img = image::load_from_memory(&bytes).ok()?;
+    let is_jpeg = bytes.starts_with(&[0xFF, 0xD8, 0xFF]);
+    let is_png = bytes.starts_with(b"\x89PNG\r\n\x1a\n");
+    let (encoded, mime) = if is_jpeg {
+        (bytes, "image/jpeg")
+    } else if is_png {
+        (bytes, "image/png")
+    } else {
+        let mut png_bytes = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png).ok()?;
+        (png_bytes, "image/png")
+    };
+    let resized = if img.width() > 384 || img.height() > 216 {
+        img.thumbnail(384, 216)
+    } else {
+        img
+    };
+    let rgba = resized.to_rgba8();
+    Some(ThumbData { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw(), encoded, mime })
+}
+
+async fn decode_data_url_thumbnail(data_url: &str, cancel: Option<&CancellationToken>) -> Option<ThumbData> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) || data_url.len() > MAX_DATA_THUMB_LEN {
+        return None;
+    }
+    let (prefix, b64) = data_url.split_once(";base64,")?;
+    let low_prefix = prefix.to_ascii_lowercase();
+    if !matches!(low_prefix.as_str(), "data:image/jpeg" | "data:image/jpg" | "data:image/png" | "data:image/webp") {
+        return None;
+    }
+    let b64 = b64.to_string();
+    let cancel_bg = cancel.cloned();
+    tokio::task::spawn_blocking(move || {
+        if cancel_bg.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            return None;
+        }
+        let bytes = decode_base64_bounded(&b64, MAX_DATA_THUMB_LEN)?;
+        decode_thumb_bytes(bytes)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// True when `s` is a valid bounded `data:image/(jpeg|png|webp);base64,` thumbnail payload.
+pub fn is_valid_data_thumb(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() || t.len() > MAX_DATA_THUMB_LEN {
+        return false;
+    }
+    let Some((prefix, _)) = t.split_once(";base64,") else {
+        return false;
+    };
+    matches!(
+        prefix.to_ascii_lowercase().as_str(),
+        "data:image/jpeg" | "data:image/jpg" | "data:image/png" | "data:image/webp"
+    )
+}
+
+async fn fetch_bounded_bytes_inner(
+    client: &Client,
+    url: &str,
+    headers: &[(String, String)],
+    accept: Option<&str>,
+    include_referer: bool,
+    max_bytes: usize,
+    deadline: tokio::time::Instant,
+    cancel: Option<&CancellationToken>,
+) -> Result<Vec<u8>, u16> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(0);
+    }
+    let mut req = client.get(url.trim());
+    if let Some(acc) = accept {
+        req = req.header("accept", acc);
+    }
+    for (k, v) in headers {
+        if include_referer && k.eq_ignore_ascii_case("referer") {
+            if let Ok(val) = engine::HeaderValue::from_str(v.trim()) {
+                req = req.header("referer", val);
+            }
+        } else if k.eq_ignore_ascii_case("user-agent")
+            && let Ok(val) = engine::HeaderValue::from_str(v.trim())
+        {
+            req = req.header("user-agent", val);
+        }
+    }
+    let send_fut = tokio::time::timeout_at(deadline, req.send());
     let mut resp = if let Some(tok) = cancel {
         tokio::select! {
             biased;
-            _ = tok.cancelled() => return None,
-            r = send_fut => r.ok()?.ok()?,
+            _ = tok.cancelled() => return Err(0),
+            r = send_fut => match r {
+                Ok(Ok(resp)) => resp,
+                _ => return Err(0),
+            },
         }
     } else {
-        send_fut.await.ok()?.ok()?
+        match send_fut.await {
+            Ok(Ok(resp)) => resp,
+            _ => return Err(0),
+        }
     };
     if !resp.status().is_success() {
-        return None;
+        return Err(resp.status().as_u16());
     }
     if resp.content_length().is_some_and(|len| len > max_bytes as u64) {
-        return None;
+        return Err(0);
     }
     let init_cap = resp
         .content_length()
@@ -4710,19 +5236,77 @@ pub async fn fetch_bounded_bytes_cancellable(
         let chunk = if let Some(tok) = cancel {
             tokio::select! {
                 biased;
-                _ = tok.cancelled() => return None,
-                c = chunk_fut => c.ok()?.ok()?,
+                _ = tok.cancelled() => return Err(0),
+                c = chunk_fut => match c {
+                    Ok(Ok(ch)) => ch,
+                    _ => return Err(0),
+                },
             }
         } else {
-            chunk_fut.await.ok()?.ok()?
+            match chunk_fut.await {
+                Ok(Ok(ch)) => ch,
+                _ => return Err(0),
+            }
         };
         let Some(chunk) = chunk else { break };
         if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return None;
+            return Err(0);
         }
         buf.extend_from_slice(&chunk);
     }
-    (!buf.is_empty()).then_some(buf)
+    if buf.is_empty() { Err(0) } else { Ok(buf) }
+}
+
+/// Fetch a remote resource while enforcing `max_bytes` during streaming so oversized
+/// responses are rejected immediately via `Content-Length` or aborted mid-stream
+/// via `resp.chunk()` without buffering the entire response into memory.
+///
+/// Only forwards safe `Referer` and `User-Agent` headers (never `Cookie` or `Authorization`)
+/// so hotlink-protected thumbnail CDNs succeed without leaking session cookies cross-origin.
+/// If a `Referer` header triggers HTTP 401/403 (cross-origin hotlink rejection), retries once
+/// without `Referer` within the same deadline.
+pub async fn fetch_bounded_bytes_with_headers_cancellable(
+    client: &Client,
+    url: &str,
+    headers: &[(String, String)],
+    max_bytes: usize,
+    timeout: Duration,
+    cancel: Option<&CancellationToken>,
+) -> Option<Vec<u8>> {
+    fetch_bounded_bytes_with_accept_cancellable(client, url, headers, None, max_bytes, timeout, cancel).await
+}
+
+async fn fetch_bounded_bytes_with_accept_cancellable(
+    client: &Client,
+    url: &str,
+    headers: &[(String, String)],
+    accept: Option<&str>,
+    max_bytes: usize,
+    timeout: Duration,
+    cancel: Option<&CancellationToken>,
+) -> Option<Vec<u8>> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let has_referer = headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("referer") && !v.trim().is_empty());
+    match fetch_bounded_bytes_inner(client, url, headers, accept, true, max_bytes, deadline, cancel).await {
+        Ok(bytes) => Some(bytes),
+        Err(401 | 403) if has_referer => {
+            fetch_bounded_bytes_inner(client, url, headers, accept, false, max_bytes, deadline, cancel)
+                .await
+                .ok()
+        }
+        Err(_) => None,
+    }
+}
+
+/// Fetch a remote resource while enforcing `max_bytes` during streaming.
+pub async fn fetch_bounded_bytes_cancellable(
+    client: &Client,
+    url: &str,
+    max_bytes: usize,
+    timeout: Duration,
+    cancel: Option<&CancellationToken>,
+) -> Option<Vec<u8>> {
+    fetch_bounded_bytes_with_headers_cancellable(client, url, &[], max_bytes, timeout, cancel).await
 }
 
 /// Convenience wrapper around [`fetch_bounded_bytes_cancellable`] without a cancel token.
@@ -4735,33 +5319,42 @@ pub async fn fetch_bounded_bytes(
     fetch_bounded_bytes_cancellable(client, url, max_bytes, timeout, None).await
 }
 
-/// Fetch and decode a thumbnail URL into UI pixels plus container-ready JPEG/PNG bytes.
-pub async fn fetch_thumbnail(client: &Client, url: &str) -> Option<ThumbData> {
-    let bytes = fetch_bounded_bytes(client, url, 8 * 1024 * 1024, Duration::from_secs(10)).await?;
+/// Fetch and decode a thumbnail URL into UI pixels plus container-ready JPEG/PNG bytes,
+/// forwarding safe `Referer`/`User-Agent` headers (preferring WebP/PNG/JPEG over AVIF) and honoring `cancel`.
+pub async fn fetch_thumbnail_with_headers(
+    client: &Client,
+    url: &str,
+    headers: &[(String, String)],
+    cancel: Option<&CancellationToken>,
+) -> Option<ThumbData> {
+    let bytes = fetch_bounded_bytes_with_accept_cancellable(
+        client,
+        url,
+        headers,
+        Some("image/webp,image/png,image/jpeg,*/*;q=0.8"),
+        8 * 1024 * 1024,
+        Duration::from_secs(10),
+        cancel,
+    )
+    .await?;
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return None;
+    }
+    let cancel_bg = cancel.cloned();
     tokio::task::spawn_blocking(move || {
-        let img = image::load_from_memory(&bytes).ok()?;
-        let is_jpeg = bytes.starts_with(&[0xFF, 0xD8, 0xFF]);
-        let is_png = bytes.starts_with(b"\x89PNG\r\n\x1a\n");
-        let (encoded, mime) = if is_jpeg {
-            (bytes.to_vec(), "image/jpeg")
-        } else if is_png {
-            (bytes.to_vec(), "image/png")
-        } else {
-            let mut png_bytes = Vec::new();
-            img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png).ok()?;
-            (png_bytes, "image/png")
-        };
-        let resized = if img.width() > 384 || img.height() > 216 {
-            img.thumbnail(384, 216)
-        } else {
-            img
-        };
-        let rgba = resized.to_rgba8();
-        Some(ThumbData { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw(), encoded, mime })
+        if cancel_bg.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            return None;
+        }
+        decode_thumb_bytes(bytes)
     })
     .await
     .ok()
     .flatten()
+}
+
+/// Fetch and decode a thumbnail URL into UI pixels plus container-ready JPEG/PNG bytes.
+pub async fn fetch_thumbnail(client: &Client, url: &str) -> Option<ThumbData> {
+    fetch_thumbnail_with_headers(client, url, &[], None).await
 }
 
 /// Lightweight thumbnail fetch for list rows (no retained encoded bytes, small RGBA target).
@@ -17362,5 +17955,265 @@ https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/311/v720.m3u8\n"
             }
             srv.abort();
         }
+    }
+
+    #[test]
+    fn clean_title_hint_strips_site_branding_without_hurting_real_titles() {
+        assert_eq!(
+            clean_title_hint("Cosmic Samson — HDPlay4u", Some("https://hdplay4u.net/watch/tt39139918")),
+            "Cosmic Samson"
+        );
+        assert_eq!(
+            clean_title_hint("Cosmic Samson—HDPlay4u", Some("https://hdplay4u.net/watch/tt39139918")),
+            "Cosmic Samson"
+        );
+        assert_eq!(
+            clean_title_hint("HDPlay4u | Cosmic Samson", Some("https://www.hdplay4u.net/watch/1")),
+            "Cosmic Samson"
+        );
+        assert_eq!(
+            clean_title_hint("Inception - Official Trailer | ExampleStream", Some("https://examplestream.co.uk/v/1")),
+            "Inception - Official Trailer"
+        );
+        assert_eq!(
+            clean_title_hint("Avatar - The Way of Water — HDPlay4u", Some("https://hdplay4u.net/watch/1")),
+            "Avatar - The Way of Water"
+        );
+        assert_eq!(
+            clean_title_hint("Mission: Impossible — Dead Reckoning", Some("https://hdplay4u.net/watch/1")),
+            "Mission: Impossible — Dead Reckoning"
+        );
+        assert_eq!(
+            clean_title_hint("Spider-Man: No Way Home - Part 1", Some("https://hdplay4u.net/watch/1")),
+            "Spider-Man: No Way Home - Part 1"
+        );
+    }
+
+    #[tokio::test]
+    async fn quick_preview_with_headers_uses_thumb_hint_referer_fallback_and_isolates_cookies() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut png_bytes = Vec::new();
+        let img = image::RgbaImage::from_pixel(32, 18, image::Rgba([12, 34, 56, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+        let png_arc = Arc::new(png_bytes);
+
+        let saw_cookie_on_thumb = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_referer_on_thumb = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sc_srv = saw_cookie_on_thumb.clone();
+        let sr_srv = saw_referer_on_thumb.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let png_srv = png_arc.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else { break };
+                let png = png_srv.clone();
+                let sc = sc_srv.clone();
+                let sr = sr_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req.split_whitespace().nth(1).unwrap_or("/");
+                    let lower = req.to_ascii_lowercase();
+                    if path == "/poster.png" {
+                        if lower.contains("\r\ncookie:") {
+                            sc.store(true, std::sync::atomic::Ordering::Release);
+                            let _ = s.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                            return;
+                        }
+                        if lower.contains("\r\nreferer:") {
+                            sr.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            png.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes()).await;
+                        let _ = s.write_all(&png).await;
+                    } else if path == "/range/disguised_stream" {
+                        let body = b"#EXTM3U\n#EXT-X-VERSION:3\n";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes()).await;
+                        let _ = s.write_all(body).await;
+                    } else if path == "/watch/123" {
+                        let html = format!(
+                            r#"<!doctype html><html><head><title>Cosmic Samson — Example</title><meta property="og:image" content="http://{addr}/poster.png"></head><body></body></html>"#
+                        );
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            html.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes()).await;
+                        let _ = s.write_all(html.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let client = engine::client().unwrap();
+        let headers = vec![
+            ("Referer".into(), format!("http://{addr}/watch/123")),
+            ("Cookie".into(), "secret=do-not-leak".into()),
+            ("User-Agent".into(), "SDM-Test/1.0".into()),
+        ];
+
+        // 1) Explicit `thumb_hint` forwards Referer, strips Cookie, and returns decoded ThumbData.
+        let (_, thumb1, resolved1) = quick_preview_with_headers(
+            &client,
+            &format!("http://{addr}/range/disguised_stream"),
+            &headers,
+            Some(&format!("http://{addr}/poster.png")),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(!saw_cookie_on_thumb.load(std::sync::atomic::Ordering::Acquire), "Cookie must never leak to thumbnail host");
+        assert!(saw_referer_on_thumb.load(std::sync::atomic::Ordering::Acquire), "Referer must be forwarded to thumbnail host");
+        let t1 = thumb1.expect("thumb_hint must load thumbnail");
+        assert_eq!((t1.width, t1.height), (32, 18));
+        assert_eq!(resolved1.as_deref(), Some(format!("http://{addr}/poster.png").as_str()));
+
+        // 2) Disguised CDN stream WITHOUT `thumb_hint` falls back to Referer's OpenGraph `og:image`.
+        let (title2, thumb2, resolved2) = quick_preview_with_headers(
+            &client,
+            &format!("http://{addr}/range/disguised_stream"),
+            &headers,
+            None,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(title2.is_some(), "expected title from Referer fallback");
+        let t2 = thumb2.expect("Referer og:image fallback must load thumbnail");
+        assert_eq!((t2.width, t2.height), (32, 18));
+        assert_eq!(resolved2.as_deref(), Some(format!("http://{addr}/poster.png").as_str()));
+        srv.abort();
+    }
+
+    #[test]
+    fn should_apply_title_hint_handles_long_opaque_url_tokens_without_hurting_real_titles() {
+        let long_token = "Ad_PL5ZpMPQ40qdGDO04d5Q8I5dWm3_DO7EowKYTtWXYPqy3J2kp6QcRWFWdI9CbPWGfnp0Zaxsuc96HoU_RBzRN9EU-VxiMSeSQbARQe1lnjdoqmSXBNrOwv7nAs3opCZMDCJVmUbJGqE-GhglWLsF0IPQgAqiWCNEdUVI1jl2QsRXVIhdScFqMa7Lq8GIlyKXBM_TqoHr-jNTfTIfFEVrWvAsKSz7jYI-aXxmkj9fGT_1x18EmMZL7icC49F9co53q6MZsJOA4vGplu9mHAL-n-Q24Ikn9g3EO1n0LOtmZSrtnzTyOL0sa6N_p_Rb5xp-1P9yWQ-P31_Q";
+        let url = format!("https://cdn.example.top/m/{long_token}");
+        // Untruncated 320+ char URL token (previously broke because engine::name_from_url truncates at 180 bytes).
+        assert!(should_apply_title_hint(long_token, &url));
+        // Differently truncated prefix (e.g. 200 chars from yt-dlp vs 320-char URL).
+        assert!(should_apply_title_hint(&long_token[..200], &url));
+        // Redirected opaque token that doesn't match the original URL path.
+        assert!(should_apply_title_hint(
+            "bekzxR5tbQAj3tyd4uC_3_XX1tr7HLV8BdKEG4_XVmStQtjjZm_Gcl",
+            "https://other.example.top/stream/master.m3u8"
+        ));
+        assert!(should_apply_title_hint("550e8400-e29b-41d4-a716-446655440000", "https://other.example.top/v"));
+        assert!(should_apply_title_hint("a3f9c02b4e8d1a7c9f0123456789abcd", "https://other.example.top/v"));
+        assert_eq!(clean_title_hint(long_token, Some("https://miruro.tv/watch/1")), "");
+
+        // Genuine human video titles and readable filenames MUST NOT be overwritten.
+        assert!(!should_apply_title_hint("Detective Conan — Episode 1225", &url));
+        assert!(!should_apply_title_hint("My_Vacation_Video_2026_1080p", "https://example.com/watch/1"));
+        assert!(!should_apply_title_hint("S01E02_Detective_Conan_1080p_BluRay_x265", "https://example.com/watch/1"));
+        assert!(!should_apply_title_hint("Spider-Man", "https://example.com/watch/1"));
+    }
+
+    #[tokio::test]
+    async fn quick_preview_decodes_bounded_data_thumb_and_retries_hotlink_403_without_referer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut png_bytes = Vec::new();
+        let img = image::RgbaImage::from_pixel(40, 24, image::Rgba([90, 120, 150, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+
+        // Encode PNG to base64 without external crate.
+        const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut b64 = String::new();
+        for chunk in png_bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            b64.push(B64[((n >> 18) & 63) as usize] as char);
+            b64.push(B64[((n >> 12) & 63) as usize] as char);
+            b64.push(if chunk.len() > 1 { B64[((n >> 6) & 63) as usize] as char } else { '=' });
+            b64.push(if chunk.len() > 2 { B64[(n & 63) as usize] as char } else { '=' });
+        }
+        let data_uri = format!("data:image/png;base64,{b64}");
+
+        let client = engine::client().unwrap();
+        // 1) Bounded data URI decodes to ThumbData and NEVER returns a persistable resolved_thumb_url.
+        let (_, thumb_data, resolved_data) = quick_preview_with_headers(
+            &client,
+            "https://cdn.example.top/m/token",
+            &[],
+            Some(&data_uri),
+            &CancellationToken::new(),
+        )
+        .await;
+        let td = thumb_data.expect("bounded data URI thumbnail must decode");
+        assert_eq!((td.width, td.height), (40, 24));
+        assert!(resolved_data.is_none(), "data URI must never be persisted as thumbnail_url");
+        assert!(!is_valid_data_thumb(&format!("data:image/png;base64,{}", "A".repeat(70_000))));
+        assert!(!is_valid_data_thumb("data:image/svg+xml;base64,PHN2Zz4="));
+
+        // 2) Cross-origin Referer 403 triggers a single cookie-free retry without Referer + image Accept header.
+        let png_arc = Arc::new(png_bytes);
+        let saw_accept = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let png_srv = png_arc.clone();
+        let acc_srv = saw_accept.clone();
+        let att_srv = attempts.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else { break };
+                let png = png_srv.clone();
+                let acc = acc_srv.clone();
+                let att = att_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let lower = req.to_ascii_lowercase();
+                    att.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    if lower.contains("\r\naccept: image/webp,image/png,image/jpeg") {
+                        acc.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    if lower.contains("\r\nreferer:") {
+                        let _ = s.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                        return;
+                    }
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        png.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                    let _ = s.write_all(&png).await;
+                });
+            }
+        });
+
+        let headers = vec![
+            ("Referer".into(), "https://embed.foreign.example/".into()),
+            ("Cookie".into(), "sid=never".into()),
+        ];
+        let t_retry = fetch_thumbnail_with_headers(
+            &client,
+            &format!("http://{addr}/cover.png"),
+            &headers,
+            Some(&CancellationToken::new()),
+        )
+        .await
+        .expect("should recover from hotlink 403 by retrying without Referer");
+        assert_eq!((t_retry.width, t_retry.height), (40, 24));
+        assert!(saw_accept.load(std::sync::atomic::Ordering::Acquire), "must request WebP/PNG/JPEG via Accept");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::Acquire), 2);
+        srv.abort();
     }
 }

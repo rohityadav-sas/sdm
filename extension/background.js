@@ -207,14 +207,106 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
     return list.map(({ url, lang, name, ext }) => ({ url, lang, name, ext }));
   }
 
+  function mergeFrameMeta(tabId, frameId, patch) {
+    if (typeof tabId !== 'number' || tabId < 0 || typeof frameId !== 'number') return;
+    let fMap = frameMeta.get(tabId);
+    if (!fMap) {
+      fMap = new Map();
+      frameMeta.set(tabId, fMap);
+      pruneOldest(frameMeta, MAX_TRACKED_TABS);
+    }
+    const rawPrev = fMap.get(frameId) || {};
+    const nextUrl = (patch && patch.url) || '';
+    const urlChanged = Boolean(nextUrl && rawPrev.url && stripHash(nextUrl) !== stripHash(rawPrev.url));
+    const prev = urlChanged ? {} : rawPrev;
+    // Keep only HTTP(S) thumbnail URLs in session-persisted frameMeta (never `data:` URIs).
+    const cleanThumb = V.sanitizeThumbnailUrl((patch && patch.thumbnail) || '');
+    fMap.set(frameId, {
+      title: (patch && patch.title) || prev.title || '',
+      url: nextUrl || prev.url || '',
+      siteName: (patch && patch.siteName) || prev.siteName || '',
+      thumbnail: cleanThumb || prev.thumbnail || '',
+    });
+  }
+
   function resolveTitleHint(tab, entry) {
     const fMap = frameMeta.get(tab.id);
+    const topMeta = fMap ? fMap.get(0) : null;
     if (fMap && entry && typeof entry.frameId === 'number') {
       const f = fMap.get(entry.frameId);
-      const cleanFrameTitle = V.cleanTitleHint(f && f.title);
+      const cleanFrameTitle = V.cleanTitleHint(f && f.title, {
+        pageUrl: (f && f.url) || '',
+        tabUrl: tab && tab.url,
+        siteName: (f && f.siteName) || (topMeta && topMeta.siteName) || '',
+      });
       if (cleanFrameTitle) return cleanFrameTitle;
     }
-    return V.cleanTitleHint(tab && tab.title);
+    return V.cleanTitleHint(tab && tab.title, {
+      pageUrl: tab && tab.url,
+      siteName: (topMeta && topMeta.siteName) || '',
+    });
+  }
+
+  function resolveThumbnailHint(tab, entry) {
+    const fMap = frameMeta.get(tab.id);
+    if (!fMap) return '';
+    if (entry && typeof entry.frameId === 'number') {
+      const f = fMap.get(entry.frameId);
+      const u = V.sanitizeThumbnailUrl(f && f.thumbnail);
+      if (u) return u;
+    }
+    const topMeta = fMap.get(0);
+    return V.sanitizeThumbnailUrl(topMeta && topMeta.thumbnail);
+  }
+
+  function probeFrameLive(tabId, frameId, allowFrameCapture) {
+    if (!api.tabs || typeof api.tabs.sendMessage !== 'function') return Promise.resolve(null);
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (val) => {
+        if (done) return;
+        done = true;
+        resolve(val);
+      };
+      const timer = setTimeout(() => finish(null), 150);
+      try {
+        const opts = typeof frameId === 'number' ? { frameId } : undefined;
+        api.tabs.sendMessage(tabId, { type: 'sdm-probe-frame', allowFrameCapture: Boolean(allowFrameCapture) }, opts, (res) => {
+          clearTimeout(timer);
+          if (api.runtime && api.runtime.lastError) finish(null);
+          else finish(res || null);
+        });
+      } catch (_) {
+        clearTimeout(timer);
+        finish(null);
+      }
+    });
+  }
+
+  async function ensureTabFrameThumbnail(tab, best) {
+    // Always probe live frames in parallel on explicit user action (150ms cap, ~3ms typical)
+    // so client-side SPAs return their current rendered poster/title rather than stale initial data.
+    const frames = [];
+    if (best && typeof best.frameId === 'number' && best.frameId !== 0) frames.push(best.frameId);
+    frames.push(0);
+    const results = await Promise.all(frames.map((fid) => probeFrameLive(tab.id, fid, true)));
+    let fallbackDataThumb = '';
+    for (let i = 0; i < frames.length; i++) {
+      const fid = frames[i];
+      const probed = results[i];
+      if (!probed) continue;
+      mergeFrameMeta(tab.id, fid, {
+        title: probed.title || '',
+        url: probed.frameUrl || '',
+        siteName: probed.siteName || '',
+        thumbnail: probed.thumbnail || '',
+      });
+      if (!fallbackDataThumb && probed.thumbnail && !V.sanitizeThumbnailUrl(probed.thumbnail)) {
+        fallbackDataThumb = V.sanitizeThumbnailPayload(probed.thumbnail);
+      }
+    }
+    // Any valid HTTP(S) poster URL from either frame beats a `<canvas>` data-URI frame capture.
+    return resolveThumbnailHint(tab, best) || fallbackDataThumb;
   }
 
   function swallowError() {
@@ -293,6 +385,7 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
       await mediaReady.catch(() => {});
       const best = V.pickBestMedia(tabMedia.get(tab.id));
       if (!best) return;
+      const thumbnail = await ensureTabFrameThumbnail(tab, best);
       const titleHint = resolveTitleHint(tab, best);
       V.openInSdm(best.url, {
         incognito,
@@ -302,6 +395,7 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
         filename: titleHint,
         media: true,
         subtitles: subtitlesForTab(tab.id),
+        thumbnail,
       }).catch(() => {});
     });
   }
@@ -564,13 +658,12 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
         const tabId = sender && sender.tab && sender.tab.id;
         const frameId = sender && typeof sender.frameId === 'number' ? sender.frameId : 0;
         if (typeof tabId === 'number' && tabId >= 0) {
-          let fMap = frameMeta.get(tabId);
-          if (!fMap) {
-            fMap = new Map();
-            frameMeta.set(tabId, fMap);
-            pruneOldest(frameMeta, MAX_TRACKED_TABS);
-          }
-          fMap.set(frameId, { title: msg.title || '', url: msg.frameUrl || (sender && sender.url) || '' });
+          mergeFrameMeta(tabId, frameId, {
+            title: msg.title || '',
+            url: msg.frameUrl || (sender && sender.url) || '',
+            siteName: msg.siteName || '',
+            thumbnail: msg.thumbnail || '',
+          });
           if (Array.isArray(msg.mediaUrls)) {
             for (const u of msg.mediaUrls) {
               recordMediaCandidate(tabId, {
@@ -627,14 +720,13 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
         const tabId = sender && sender.tab && sender.tab.id;
         const frameId = sender && typeof sender.frameId === 'number' ? sender.frameId : 0;
         if (typeof tabId === 'number' && tabId >= 0 && V.isCapturableUrl(msg.url)) {
-          let fMap = frameMeta.get(tabId);
-          if (!fMap) {
-            fMap = new Map();
-            frameMeta.set(tabId, fMap);
-            pruneOldest(frameMeta, MAX_TRACKED_TABS);
-          }
-          if (msg.title || msg.frameUrl) {
-            fMap.set(frameId, { title: msg.title || '', url: msg.frameUrl || (sender && sender.url) || '' });
+          if (msg.title || msg.frameUrl || msg.thumbnail || msg.siteName) {
+            mergeFrameMeta(tabId, frameId, {
+              title: msg.title || '',
+              url: msg.frameUrl || (sender && sender.url) || '',
+              siteName: msg.siteName || '',
+              thumbnail: msg.thumbnail || '',
+            });
           }
           const hdrs = recentUrlHeaders.get(tabId + '\n' + msg.url);
           const fallbackDoc = msg.frameUrl || (sender && sender.url) || '';
@@ -791,6 +883,7 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
         await mediaReady.catch(() => {});
         const best = V.pickBestMedia(tabMedia.get(tab.id));
         if (best) {
+          const thumbnail = await ensureTabFrameThumbnail(tab, best);
           const titleHint = resolveTitleHint(tab, best);
           V.openInSdm(best.url, {
             incognito: false,
@@ -800,6 +893,7 @@ if (typeof importScripts === 'function' && typeof SdmCommon === 'undefined') {
             filename: titleHint,
             media: true,
             subtitles: subtitlesForTab(tab.id),
+            thumbnail,
           }).catch(() => {});
           return;
         }

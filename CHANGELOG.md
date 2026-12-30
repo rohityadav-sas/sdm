@@ -1,5 +1,11 @@
 # Changelog
 
+## v3.0.2
+
+- **Generic video thumbnails across streaming sites**: The browser extension now discovers page posters (`<video poster>`, player container images/backgrounds, open Shadow DOM/iframe layouts, title-matched main-column posters, `og:image`/`twitter:image`/JSON-LD, and a bounded live video frame fallback when no poster exists) and forwards them to SDM's Video Download Options dialog and download list without duplicate fetches.
+- **Cleaner generic video titles**: Automatically strips site-branding suffixes/prefixes derived from the hosting domain or `og:site_name` while preserving legitimate subtitles, and replaces long or opaque CDN URL tokens (`should_apply_title_hint`) with the cleaned page title.
+- **Hotlink & format resilience**: Thumbnail fetches send a WebP/PNG/JPEG `Accept` header, strictly isolate cookies, and retry once without `Referer` on cross-origin `401`/`403` rejections.
+
 ## v3.0.1
 
 - Linux and Windows releases now ship as smaller ZIP downloads. Quick Install verifies the archive, extracts SDM, and registers it with your desktop and browsers.

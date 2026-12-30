@@ -981,6 +981,7 @@ struct VideoDialogState {
     playlist_thumb_cancel: Option<CancellationToken>,
     headers: Vec<(String, String)>,
     title_hint: Option<String>,
+    thumb_hint: Option<String>,
     sub_hints: Vec<ipc::SubtitleHint>,
     playlist_mode: bool,
     inspection: Option<ytdlp::VideoInspection>,
@@ -4783,23 +4784,25 @@ impl Ctl {
     }
 
     fn reopen_current_video_dialog(&mut self, url: &str) {
-        let (headers, title_hint, sub_hints) = self
+        let (headers, title_hint, thumb_hint, sub_hints) = self
             .video_inspect
             .as_ref()
-            .map(|s| (s.headers.clone(), s.title_hint.clone(), s.sub_hints.clone()))
+            .map(|s| (s.headers.clone(), s.title_hint.clone(), s.thumb_hint.clone(), s.sub_hints.clone()))
             .unwrap_or_default();
-        self.open_video_dialog_target(url, headers, title_hint, sub_hints, self.video_win_open, true);
+        self.open_video_dialog_target(url, headers, title_hint, thumb_hint, sub_hints, self.video_win_open, true);
     }
 
     fn open_video_dialog(&mut self, url: &str) {
-        self.open_video_dialog_target(url, Vec::new(), None, Vec::new(), false, false);
+        self.open_video_dialog_target(url, Vec::new(), None, None, Vec::new(), false, false);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_video_dialog_target(
         &mut self,
         url: &str,
         headers: Vec<(String, String)>,
         title_hint: Option<String>,
+        thumb_hint: Option<String>,
         sub_hints: Vec<ipc::SubtitleHint>,
         standalone: bool,
         force: bool,
@@ -4846,7 +4849,16 @@ impl Ctl {
         phase.set_step("video", if is_pure_playlist { "Loading playlist entries" } else { "Fetching video info" });
         let cancel = CancellationToken::new();
         let playlist_cancel = is_pure_playlist.then(CancellationToken::new);
-        let title_hint = title_hint.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+        let referer = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+            .map(|(_, v)| v.as_str());
+        let title_hint = title_hint
+            .map(|t| ytdlp::clean_title_hint(&t, referer))
+            .filter(|t| !t.is_empty());
+        let thumb_hint = thumb_hint
+            .map(|t| t.trim().to_string())
+            .filter(|t| (t.len() <= 2048 && is_http_link(t)) || ytdlp::is_valid_data_thumb(t));
         self.video_inspect = Some(VideoDialogState {
             seq,
             url: url.to_string(),
@@ -4856,6 +4868,7 @@ impl Ctl {
             playlist_thumb_cancel: None,
             headers: headers.clone(),
             title_hint: title_hint.clone(),
+            thumb_hint: thumb_hint.clone(),
             sub_hints,
             playlist_mode: is_pure_playlist,
             inspection: None,
@@ -4938,9 +4951,18 @@ impl Ctl {
         {
             let client = self.client.clone();
             let u_prev = url.to_string();
+            let hdrs_prev = headers.clone();
+            let thumb_hint_prev = thumb_hint.clone();
             let cancel_prev = cancel.clone();
             self.rt.spawn(async move {
-                let (qt, th) = ytdlp::quick_preview(&client, &u_prev, &cancel_prev).await;
+                let (qt, th, resolved_thumb_url) = ytdlp::quick_preview_with_headers(
+                    &client,
+                    &u_prev,
+                    &hdrs_prev,
+                    thumb_hint_prev.as_deref(),
+                    &cancel_prev,
+                )
+                .await;
                 if qt.is_none() && th.is_none() {
                     return;
                 }
@@ -4949,11 +4971,41 @@ impl Ctl {
                         if !c.video_inspect.as_ref().is_some_and(|s| s.seq == seq) {
                             return;
                         }
-                        if let Some(title) = qt
-                            && let Some(ui) = c.dialog_target()
-                            && ui.get_video_dialog_title().is_empty()
+                        if let Some(title) = qt {
+                            let mut apply_to_ui = false;
+                            if let Some(st) = c.video_inspect.as_mut().filter(|s| s.seq == seq) {
+                                if st.title_hint.is_none() {
+                                    st.title_hint = Some(title.clone());
+                                }
+                                if let Some(insp) = st.inspection.as_mut()
+                                    && ytdlp::should_apply_title_hint(&insp.title, &insp.url)
+                                {
+                                    insp.title = title.clone();
+                                    for q in &mut insp.qualities {
+                                        if let Some(pre) = q.pre_extract.as_mut() {
+                                            Arc::make_mut(pre).title = title.clone();
+                                        }
+                                    }
+                                    apply_to_ui = true;
+                                }
+                            }
+                            if let Some(ui) = c.dialog_target()
+                                && (apply_to_ui || ui.get_video_dialog_title().is_empty())
+                            {
+                                ui.set_video_dialog_title(title.into());
+                            }
+                        }
+                        if let Some(ref resolved) = resolved_thumb_url
+                            && is_http_link(resolved)
+                            && let Some(st) = c.video_inspect.as_mut().filter(|s| s.seq == seq)
+                            && st.thumb_hint.as_deref().is_none_or(|h| !is_http_link(h))
                         {
-                            ui.set_video_dialog_title(title.into());
+                            st.thumb_hint = Some(resolved.clone());
+                            if let Some(insp) = st.inspection.as_mut()
+                                && insp.thumbnail_url.is_none()
+                            {
+                                insp.thumbnail_url = Some(resolved.clone());
+                            }
                         }
                         if let Some(t) = th
                             && c.video_inspect.as_ref().is_some_and(|s| s.seq == seq && s.thumb.is_none())
@@ -5332,10 +5384,20 @@ impl Ctl {
             ui.set_video_dialog_subtitles(ModelRc::new(s_model));
         }
 
+        if info.thumbnail_url.is_none()
+            && let Some(ref hint) = state.thumb_hint
+            && is_http_link(hint)
+        {
+            info.thumbnail_url = Some(hint.clone());
+        }
         let need_thumb = state.thumb.is_none();
-        let thumb_url = info.thumbnail_url.clone();
+        let thumb_url = info
+            .thumbnail_url
+            .clone()
+            .filter(|u| state.thumb_hint.as_deref() != Some(u.as_str()));
         let need_sizes = ytdlp::has_pending_size_probes(&info);
         let probe_qualities = need_sizes.then(|| (info.qualities.clone(), info.duration_secs, state.headers.clone()));
+        let thumb_headers = state.headers.clone();
         let cancel_bg = state.cancel.clone();
         state.inspection = Some(info);
         if let Some((mut qualities, dur, hdrs)) = probe_qualities {
@@ -5350,8 +5412,9 @@ impl Ctl {
         }
         if need_thumb && let Some(u) = thumb_url {
             let client = self.client.clone();
+            let cancel_th = cancel_bg.clone();
             self.rt.spawn(async move {
-                if let Some(t) = ytdlp::fetch_thumbnail(&client, &u).await {
+                if let Some(t) = ytdlp::fetch_thumbnail_with_headers(&client, &u, &thumb_headers, Some(&cancel_th)).await {
                     let _ = slint::invoke_from_event_loop(move || with_ctl(move |c| c.set_video_thumbnail(seq, Arc::new(t))));
                 }
             });
@@ -5674,7 +5737,11 @@ impl Ctl {
             slint::Image::from_rgba8(buf)
         });
         let cache_dialog_thumb = state.thumb.clone();
-        let thumb = if info.thumbnail_url.is_some() { None } else { state.thumb };
+        // Reuse the already-downloaded dialog thumbnail directly when it came from the same
+        // URL as `info.thumbnail_url` (avoiding duplicate fetches & preserving hotlink-protected
+        // posters), while still letting YouTube fetch full-res `maxresdefault` when URLs differ.
+        let same_thumb_source = info.thumbnail_url.is_some() && info.thumbnail_url == state.thumb_hint;
+        let thumb = if same_thumb_source || info.thumbnail_url.is_none() { state.thumb } else { None };
         let prefs = ytdlp::VideoPrefs {
             subtitles: selected_subs,
             embed_subtitles: embed_subs,
@@ -6577,15 +6644,15 @@ impl Ctl {
                 self.quit();
                 ipc::Reply::ok()
             }
-            ipc::Request::Add { url, headers, filename, intercept: _, verified: _, open_dialog, media, subtitles } => {
+            ipc::Request::Add { url, headers, filename, intercept: _, verified: _, open_dialog, media, subtitles, thumbnail } => {
                 let trimmed = url.trim();
                 let is_video = ytdlp::is_video_url(trimmed);
                 if from_extension && open_dialog && (is_video || media) {
-                    self.open_video_dialog_target(trimmed, headers.into_iter().collect(), filename, subtitles, true, false);
+                    self.open_video_dialog_target(trimmed, headers.into_iter().collect(), filename, thumbnail, subtitles, true, false);
                     return ipc::Reply::ok();
                 }
                 if ytdlp::is_playlist_url(trimmed) {
-                    self.open_video_dialog_target(trimmed, headers.into_iter().collect(), filename, subtitles, from_extension, false);
+                    self.open_video_dialog_target(trimmed, headers.into_iter().collect(), filename, thumbnail, subtitles, from_extension, false);
                     if !from_extension {
                         self.raise_with_startup(startup_id);
                     }

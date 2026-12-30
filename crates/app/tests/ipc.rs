@@ -28,7 +28,7 @@ fn request(data: &Path, msg: Message) -> Reply {
 }
 
 fn add(url: &str, source: Option<Source>) -> Message {
-    Message::new(Request::Add { url: url.into(), headers: BTreeMap::new(), filename: None, intercept: false, verified: false, open_dialog: false, media: false, subtitles: Vec::new() }, source)
+    Message::new(Request::Add { url: url.into(), headers: BTreeMap::new(), filename: None, intercept: false, verified: false, open_dialog: false, media: false, subtitles: Vec::new(), thumbnail: None }, source)
 }
 
 #[test]
@@ -72,6 +72,7 @@ fn browser_extension_and_cli_requests() {
             open_dialog: false,
             media: false,
             subtitles: Vec::new(),
+            thumbnail: None,
         },
         Some(Source::Extension),
     );
@@ -102,6 +103,7 @@ fn browser_extension_and_cli_requests() {
                 open_dialog: false,
                 media: false,
                 subtitles: Vec::new(),
+                thumbnail: None,
             },
             Some(Source::Extension),
         ),
@@ -123,6 +125,7 @@ fn browser_extension_and_cli_requests() {
             open_dialog: false,
             media: false,
             subtitles: Vec::new(),
+            thumbnail: None,
         },
         Some(Source::Extension),
     );
@@ -134,7 +137,7 @@ fn browser_extension_and_cli_requests() {
     // Chrome restores interrupted downloads after a crash and offers them
     // again. A finished URL must not be downloaded a second time.
     let again = Message::new(
-        Request::Add { url: site.url("files/secret.bin"), headers: BTreeMap::new(), filename: Some("secret.bin".into()), intercept: true, verified: false, open_dialog: false, media: false, subtitles: Vec::new() },
+        Request::Add { url: site.url("files/secret.bin"), headers: BTreeMap::new(), filename: Some("secret.bin".into()), intercept: true, verified: false, open_dialog: false, media: false, subtitles: Vec::new(), thumbnail: None },
         Some(Source::Extension),
     );
     assert!(request(&data, again).ok);
@@ -166,6 +169,7 @@ fn browser_extension_and_cli_requests() {
             open_dialog: false,
             media: false,
             subtitles: Vec::new(),
+            thumbnail: None,
         },
         Some(Source::Extension),
     );
@@ -206,6 +210,7 @@ fn browser_extension_and_cli_requests() {
             open_dialog: true,
             media: false,
             subtitles: Vec::new(),
+            thumbnail: None,
         },
         Some(Source::Extension),
     );
@@ -231,6 +236,7 @@ fn browser_extension_and_cli_requests() {
             open_dialog: true,
             media: false,
             subtitles: Vec::new(),
+            thumbnail: None,
         },
         Some(Source::Extension),
     );
@@ -250,6 +256,7 @@ fn browser_extension_and_cli_requests() {
             open_dialog: true,
             media: true,
             subtitles: Vec::new(),
+            thumbnail: None,
         },
         Some(Source::Extension),
     );
@@ -283,6 +290,7 @@ fn browser_extension_and_cli_requests() {
                 open_dialog: false,
                 media: false,
                 subtitles: Vec::new(),
+                thumbnail: None,
             },
             Some(Source::Extension),
         ),
@@ -326,18 +334,21 @@ fn garbage_is_answered_with_an_error() {
         assert!(!r.ok, "{payload}");
     }
 
-    // Add requests serialize/deserialize both with and without extension subtitle hints.
+    // Add requests serialize/deserialize both with and without extension subtitle & thumbnail hints.
     let no_subs: Message = serde_json::from_str(r#"{"type":"add","url":"https://e.com/v.mp4"}"#).unwrap();
-    assert!(matches!(no_subs.req, Request::Add { subtitles, .. } if subtitles.is_empty()));
+    assert!(matches!(no_subs.req, Request::Add { subtitles, thumbnail, .. } if subtitles.is_empty() && thumbnail.is_none()));
 
     let with_subs: Message = serde_json::from_str(
-        r#"{"type":"add","url":"https://e.com/master.m3u8","open_dialog":true,"media":true,"subtitles":[{"url":"https://e.com/en.vtt","lang":"en","name":"English","ext":"vtt"}]}"#,
+        r#"{"type":"add","url":"https://e.com/master.m3u8","open_dialog":true,"media":true,"thumbnail":"https://img.e.com/poster.jpg","subtitles":[{"url":"https://e.com/en.vtt","lang":"en","name":"English","ext":"vtt"}]}"#,
     )
     .unwrap();
     assert!(matches!(
         &with_subs.req,
-        Request::Add { open_dialog: true, media: true, subtitles, .. }
-            if subtitles.len() == 1 && subtitles[0].url == "https://e.com/en.vtt" && subtitles[0].ext.as_deref() == Some("vtt")
+        Request::Add { open_dialog: true, media: true, subtitles, thumbnail, .. }
+            if subtitles.len() == 1
+                && subtitles[0].url == "https://e.com/en.vtt"
+                && subtitles[0].ext.as_deref() == Some("vtt")
+                && thumbnail.as_deref() == Some("https://img.e.com/poster.jpg")
     ));
 }
 

@@ -336,6 +336,126 @@
   const SEGMENT_EXT_RE = /\.(?:ts|m2ts|m4s|vtt|srt|ass|png|jpe?g|webp|gif|svg|css|js|woff2?|json)$/i;
   const IGNORED_STREAM_HOST_RE = /(?:^|\.)(?:googlevideo\.com|doubleclick\.net|googlesyndication\.com|google-analytics\.com|googletagmanager\.com|sharethis\.com|cloudflareinsights\.com)$/i;
   const GENERIC_TITLES_RE = /^(?:redirecting\.{0,3}|loading\.{0,3}|player|video player|embed|untitled|about:blank)$/i;
+  const TITLE_SEP_RE = /(?:\s*(?:—|–|\||·|•|::|»)\s*|\s+(?:-|\/\/)\s+)/;
+  const COMMON_SUBDOMAINS_RE = /^(?:www\d*|m|mobile|watch|play|player|app|en|embed|stream|video|videos|tv|hd|cdn)$/i;
+  const SECOND_LEVEL_TLDS = new Set(['co', 'com', 'net', 'org', 'gov', 'edu', 'ac', 'ne', 'or']);
+  const BARE_DOMAIN_RE = /^(?:[a-z0-9-]+\.)+[a-z]{2,12}$/i;
+  const NON_THUMB_EXT_RE = /\.(?:svgz?|ico|cur)(?:$|[?#])/i;
+  const DATA_THUMB_RE = /^data:image\/(?:jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i;
+  const MAX_DATA_THUMB_LEN = 65536;
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const HEX_TOKEN_RE = /^[0-9a-f]{16,}$/i;
+
+  function isOpaqueMachineToken(s) {
+    if (typeof s !== 'string') return false;
+    const t = s.trim();
+    if (!t || /\s/.test(t)) return false;
+    if (UUID_RE.test(t) || HEX_TOKEN_RE.test(t)) return true;
+    if (t.length < 24 || !/^[A-Za-z0-9._-]+$/.test(t)) return false;
+    let hasUpper = false;
+    let hasLower = false;
+    let hasDigit = false;
+    let transitions = 0;
+    const charClass = (ch) => {
+      if (ch >= 'a' && ch <= 'z') return 1;
+      if (ch >= 'A' && ch <= 'Z') return 2;
+      if (ch >= '0' && ch <= '9') return 3;
+      return 0;
+    };
+    let prev = 0;
+    let runPos = 0;
+    for (let i = 0; i < t.length; i++) {
+      const cls = charClass(t[i]);
+      if (cls === 0) {
+        prev = 0;
+        runPos = 0;
+        continue;
+      }
+      if (cls === 1) hasLower = true;
+      else if (cls === 2) hasUpper = true;
+      else if (cls === 3) hasDigit = true;
+      if (prev !== 0 && prev !== cls) {
+        // Ignore normal TitleCase (`A` -> `a` at the start of a word).
+        if (!(runPos === 1 && prev === 2 && cls === 1)) {
+          transitions++;
+        }
+      }
+      prev = cls;
+      runPos++;
+    }
+    return hasUpper && hasLower && hasDigit && transitions >= 8;
+  }
+
+  function normalizeBrandToken(s) {
+    return String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  }
+
+  function extractHostBrands(url) {
+    const out = [];
+    if (typeof url !== 'string' || !url) return out;
+    let host = '';
+    try {
+      host = new URL(url).hostname.toLowerCase().replace(/\.+$/, '');
+    } catch (_) {
+      return out;
+    }
+    if (!host || /^\d+(?:\.\d+)+$/.test(host) || host === 'localhost') return out;
+    const fullNorm = normalizeBrandToken(host);
+    if (fullNorm) out.push(fullNorm);
+    const parts = host.split('.').filter(Boolean);
+    if (parts.length >= 2) {
+      let idx = parts.length - 2;
+      if (parts.length >= 3 && SECOND_LEVEL_TLDS.has(parts[idx]) && parts[parts.length - 1].length === 2) {
+        idx = parts.length - 3;
+      }
+      const brand = normalizeBrandToken(parts[idx]);
+      if (brand && !out.includes(brand)) out.push(brand);
+      // Also include first non-generic subdomain label if distinct (e.g. `foo.site.net`).
+      const first = parts[0];
+      if (idx > 0 && !COMMON_SUBDOMAINS_RE.test(first)) {
+        const subNorm = normalizeBrandToken(first);
+        if (subNorm && subNorm.length >= 4 && !out.includes(subNorm)) out.push(subNorm);
+      }
+    }
+    return out;
+  }
+
+  function isSiteBrandSegment(seg, brands) {
+    const trimmed = seg.trim();
+    if (!trimmed) return true;
+    if (BARE_DOMAIN_RE.test(trimmed)) return true;
+    if (!brands || brands.length === 0) return false;
+    const norm = normalizeBrandToken(trimmed);
+    if (!norm) return true;
+    const words = trimmed.split(/\s+/).length;
+    for (const b of brands) {
+      if (!b) continue;
+      if (norm === b) return true;
+      if (b.length >= 4 && trimmed.length <= 40 && words <= 5 && norm.includes(b)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function sanitizeThumbnailUrl(raw) {
+    if (typeof raw !== 'string') return '';
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.length > 2048 || !isCapturableUrl(trimmed)) return '';
+    if (NON_THUMB_EXT_RE.test(trimmed)) return '';
+    return trimmed;
+  }
+
+  function sanitizeThumbnailPayload(raw) {
+    const httpUrl = sanitizeThumbnailUrl(raw);
+    if (httpUrl) return httpUrl;
+    if (typeof raw !== 'string') return '';
+    const trimmed = raw.trim();
+    if (trimmed.length > 0 && trimmed.length <= MAX_DATA_THUMB_LEN && DATA_THUMB_RE.test(trimmed)) {
+      return trimmed;
+    }
+    return '';
+  }
 
   function urlPathname(url) {
     if (!url) return '';
@@ -364,10 +484,41 @@
     return MEDIA_MANIFEST_EXT_RE.test(path) || MEDIA_VIDEO_EXT_RE.test(path);
   }
 
-  function cleanTitleHint(raw) {
+  function cleanTitleHint(raw, ctx) {
     if (typeof raw !== 'string') return '';
-    const s = raw.replace(/\s+/g, ' ').trim();
+    let s = raw.replace(/\s+/g, ' ').trim();
     if (!s || /^https?:\/\//i.test(s) || GENERIC_TITLES_RE.test(s)) return '';
+
+    const brands = [];
+    const addBrand = (b) => {
+      if (b && !brands.includes(b)) brands.push(b);
+    };
+    if (typeof ctx === 'string') {
+      for (const b of extractHostBrands(ctx)) addBrand(b);
+    } else if (ctx && typeof ctx === 'object') {
+      for (const b of extractHostBrands(ctx.pageUrl)) addBrand(b);
+      for (const b of extractHostBrands(ctx.tabUrl)) addBrand(b);
+      if (ctx.siteName) addBrand(normalizeBrandToken(ctx.siteName));
+    }
+
+    if (brands.length > 0 && TITLE_SEP_RE.test(s)) {
+      // Preserve original separators between kept inner segments by tokenizing with capturing group.
+      const tokens = s.split(/(\s*(?:—|–|\||·|•|::|»)\s*|\s+(?:-|\/\/)\s+)/);
+      // tokens = [seg0, sep0, seg1, sep1, seg2, ...]
+      let start = 0;
+      let end = tokens.length - 1;
+      while (end - start >= 2 && isSiteBrandSegment(tokens[end], brands)) {
+        end -= 2;
+      }
+      while (end - start >= 2 && isSiteBrandSegment(tokens[start], brands)) {
+        start += 2;
+      }
+      const stripped = tokens.slice(start, end + 1).join('').trim();
+      if (stripped && !GENERIC_TITLES_RE.test(stripped)) {
+        s = stripped;
+      }
+    }
+    if (!s || GENERIC_TITLES_RE.test(s) || isOpaqueMachineToken(s)) return '';
     return s.length > 160 ? s.slice(0, 159).trimEnd() + '…' : s;
   }
 
@@ -684,6 +835,8 @@
     if (extra && extra.media) payload.media = true;
     const subtitles = sanitizeSubtitlesForPayload(extra && extra.subtitles);
     if (subtitles.length > 0) payload.subtitles = subtitles;
+    const thumbnail = sanitizeThumbnailPayload(extra && extra.thumbnail);
+    if (thumbnail) payload.thumbnail = thumbnail;
     return payload;
   }
 
@@ -857,6 +1010,7 @@
       openDialog: true,
       media: !!(opts && opts.media),
       subtitles: opts && opts.subtitles,
+      thumbnail: opts && opts.thumbnail,
       skipCookies: incognito,
     });
     try {
@@ -880,7 +1034,7 @@
     HOST, DEFAULTS, getSettings, getSettingsSync, setSettings,
     isCapturableUrl, isBrowserHandledDownload, isDirectDownloadLink, isSupportedVideoPage,
     isStreamManifestUrl, isVideoStreamUrl, classifyMediaCandidate, pickBestMedia, cleanTitleHint,
-    classifySubtitleCandidate,
+    isOpaqueMachineToken, sanitizeThumbnailUrl, sanitizeThumbnailPayload, classifySubtitleCandidate,
     applyExtractorLists, loadExtractors, syncExtractors, isExtractorsStale,
     captureDownload, captureClick, captureLink, openInSdm,
     ping, buildPayload, basename, disconnectNative, setIdleDisconnectMs,
