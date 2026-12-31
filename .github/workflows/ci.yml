@@ -124,6 +124,8 @@ jobs:
           extra=""
           if [ "$RUNNER_OS" = Linux ]; then
             extra="-Cforce-unwind-tables=no -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=safe"
+          elif [ "$RUNNER_OS" = Windows ]; then
+            extra="-C target-feature=+crt-static"
           fi
           RUSTC_WRAPPER="${GITHUB_WORKSPACE}/target/rustc_wrap$ext" \
           RUSTFLAGS="-Zunstable-options -Cpanic=immediate-abort -Zlocation-detail=none -Zfmt-debug=none $extra" \
@@ -144,6 +146,40 @@ jobs:
         env:
           SDM_NO_OPEN: 1
         run: |
+          # Verify the PE import table has no dynamic VC++ redistributable DLLs (VCRUNTIME*/MSVCP*).
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path 'dist/sdm-windows-x86_64.exe'))
+          $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+          $numSec = [BitConverter]::ToUInt16($bytes, $pe + 6)
+          $optSize = [BitConverter]::ToUInt16($bytes, $pe + 20)
+          $magic = [BitConverter]::ToUInt16($bytes, $pe + 24)
+          $impRva = [BitConverter]::ToUInt32($bytes, $pe + 24 + ($(if ($magic -eq 0x20B) { 120 } else { 104 })))
+          $secOff = $pe + 24 + $optSize
+          $rvaToOff = {
+            param([uint32]$rva)
+            for ($i = 0; $i -lt $numSec; $i++) {
+              $o = $secOff + $i * 40
+              $va = [BitConverter]::ToUInt32($bytes, $o + 12)
+              $vs = [Math]::Max([BitConverter]::ToUInt32($bytes, $o + 8), [BitConverter]::ToUInt32($bytes, $o + 16))
+              $raw = [BitConverter]::ToUInt32($bytes, $o + 20)
+              if ($rva -ge $va -and $rva -lt ($va + $vs)) { return [int]($raw + ($rva - $va)) }
+            }
+            return -1
+          }
+          $imports = @()
+          $dirOff = & $rvaToOff $impRva
+          while ($dirOff -ge 0) {
+            $nameRva = [BitConverter]::ToUInt32($bytes, $dirOff + 12)
+            if ($nameRva -eq 0) { break }
+            $nameOff = & $rvaToOff $nameRva
+            $end = $nameOff
+            while ($end -lt $bytes.Length -and $bytes[$end] -ne 0) { $end++ }
+            $imports += [Text.Encoding]::ASCII.GetString($bytes, $nameOff, $end - $nameOff)
+            $dirOff += 20
+          }
+          $bad = @($imports | Where-Object { $_ -match '^(?i)(vcruntime|msvcp)' })
+          if ($bad.Count -gt 0) { throw "Windows binary dynamically imports VC++ redistributable DLLs: $($bad -join ', ')" }
+          Write-Host "Verified static CRT imports ($($imports.Count) system DLLs, no VCRUNTIME/MSVCP)"
+
           $fixture = Join-Path $env:RUNNER_TEMP 'sdm-release'
           New-Item -ItemType Directory -Path $fixture | Out-Null
           $asset = 'sdm-windows-x86_64.zip'

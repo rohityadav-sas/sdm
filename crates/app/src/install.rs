@@ -476,12 +476,18 @@ mod desktop {
             ps_quote(dir),
             ps_quote(exe),
         );
-        let st = std::process::Command::new("powershell")
+        let out = std::process::Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .creation_flags(CREATE_NO_WINDOW)
-            .status()?;
-        if !st.success() {
-            return Err(io::Error::other("could not create Start Menu shortcut"));
+            .output()?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let detail = if err.is_empty() {
+                format!("could not create Start Menu shortcut ({})", out.status)
+            } else {
+                format!("could not create Start Menu shortcut: {err}")
+            };
+            return Err(io::Error::other(detail));
         }
         let exe_str = exe.to_string_lossy();
         let dir_str = dir.to_string_lossy();

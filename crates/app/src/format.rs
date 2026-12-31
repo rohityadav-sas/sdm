@@ -59,6 +59,79 @@ pub fn fmt_ago(secs: u64) -> String {
     }
 }
 
+/// Non-blocking in-kernel routing table probe (UDP `connect()` sends zero packets).
+/// Returns `true` when an active IPv4 or IPv6 default/public route exists, and `false`
+/// when the device has no network connection (no Wi-Fi, Ethernet, or USB tethering).
+pub fn has_network_route() -> bool {
+    if std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| s.connect("1.1.1.1:80"))
+        .is_ok()
+    {
+        return true;
+    }
+    std::net::UdpSocket::bind("[::]:0")
+        .and_then(|s| s.connect("[2606:4700:4700::1111]:80"))
+        .is_ok()
+}
+
+fn is_loopback_url(url: Option<&engine::Url>) -> bool {
+    url.and_then(|u| u.host_str())
+        .is_some_and(|h| h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1" || h == "[::1]")
+}
+
+fn classify_connect_error(chain_lower: &str, is_loopback: bool, online: bool) -> &'static str {
+    if ["network is unreachable", "network is down", "unreachable network", "no route to host"]
+        .iter()
+        .any(|k| chain_lower.contains(k))
+    {
+        return "No internet connection";
+    }
+    if chain_lower.contains("temporary failure in name resolution") {
+        return "No internet connection";
+    }
+    if !is_loopback && !chain_lower.contains("connection refused") && !online {
+        return "No internet connection";
+    }
+    if ["dns", "lookup", "name or service", "no such host", "getaddrinfo"]
+        .iter()
+        .any(|k| chain_lower.contains(k))
+    {
+        "Can't find that server"
+    } else {
+        "Couldn't connect to the server"
+    }
+}
+
+fn classify_external_offline(msg: &str, online: bool) -> Option<&'static str> {
+    let low = msg.to_ascii_lowercase();
+    if [
+        "network is unreachable",
+        "network is down",
+        "unreachable network",
+        "temporary failure in name resolution",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+    {
+        return Some("No internet connection");
+    }
+    if !online
+        && [
+            "failed to resolve",
+            "getaddrinfo failed",
+            "name or service not known",
+            "nodename nor servname",
+            "urlopen error",
+            "could not resolve host",
+        ]
+        .iter()
+        .any(|k| low.contains(k))
+    {
+        return Some("No internet connection");
+    }
+    None
+}
+
 /// Short, human-friendly text for an engine error.
 pub fn friendly(e: &engine::Error) -> String {
     use engine::Error as E;
@@ -70,7 +143,13 @@ pub fn friendly(e: &engine::Error) -> String {
             429 | 503 => "Server is busy (too many connections)".into(),
             code => format!("Server error ({code})"),
         },
-        E::Network(n) if n.is_timeout() => "Connection timed out".into(),
+        E::Network(n) if n.is_timeout() => {
+            if !is_loopback_url(n.url()) && !has_network_route() {
+                "No internet connection".into()
+            } else {
+                "Connection timed out".into()
+            }
+        }
         E::Network(n) if n.is_connect() => {
             let mut chain = String::new();
             let mut src: Option<&dyn std::error::Error> = Some(n);
@@ -78,14 +157,19 @@ pub fn friendly(e: &engine::Error) -> String {
                 chain += &s.to_string().to_lowercase();
                 src = s.source();
             }
-            if ["dns", "lookup", "name or service"].iter().any(|k| chain.contains(k)) {
-                "Can't find that server".into()
+            classify_connect_error(&chain, is_loopback_url(n.url()), has_network_route()).into()
+        }
+        E::Network(n) => {
+            if !is_loopback_url(n.url()) && !has_network_route() {
+                "No internet connection".into()
             } else {
-                "Couldn't connect to the server".into()
+                "Connection lost".into()
             }
         }
-        E::Network(_) => "Connection lost".into(),
         E::Io(_) => "Couldn't write to disk (full or no permission?)".into(),
+        E::External(msg) => classify_external_offline(msg, has_network_route())
+            .map(str::to_string)
+            .unwrap_or_else(|| msg.clone()),
         other => other.to_string(),
     }
 }
@@ -128,5 +212,56 @@ mod tests {
         assert_eq!(fmt_percent(1.0), "100.00%");
         assert_eq!(fmt_eta(3725), "1h 02m left");
         assert_eq!(friendly(&engine::Error::Http(engine::StatusCode::NOT_FOUND)), "File not found (404)");
+    }
+
+    #[test]
+    fn offline_vs_dns_error_classification() {
+        // Offline (no Wi-Fi / USB tethering): DNS lookup / unreachable errors report "No internet connection".
+        assert_eq!(
+            classify_connect_error("dns error: failed to lookup address information: temporary failure in name resolution", false, true),
+            "No internet connection"
+        );
+        assert_eq!(
+            classify_connect_error("dns error: failed to lookup address information: name or service not known", false, false),
+            "No internet connection"
+        );
+        assert_eq!(
+            classify_connect_error("tcp connect error: network is unreachable (os error 101)", false, false),
+            "No internet connection"
+        );
+        assert_eq!(
+            classify_connect_error("dns error: failed to lookup address information: no such host is known", false, false),
+            "No internet connection"
+        );
+
+        // Online with genuinely nonexistent host still reports "Can't find that server".
+        assert_eq!(
+            classify_connect_error("dns error: failed to lookup address information: name or service not known", false, true),
+            "Can't find that server"
+        );
+
+        // Loopback or explicit connection refused never falsely reports "No internet connection".
+        assert_eq!(
+            classify_connect_error("tcp connect error: connection refused (os error 111)", false, false),
+            "Couldn't connect to the server"
+        );
+        assert_eq!(
+            classify_connect_error("tcp connect error: connection refused (os error 111)", true, false),
+            "Couldn't connect to the server"
+        );
+
+        // yt-dlp subprocess offline errors also map cleanly to "No internet connection".
+        assert_eq!(
+            classify_external_offline("ERROR: Unable to download webpage: <urlopen error [Errno -3] Temporary failure in name resolution>", true),
+            Some("No internet connection")
+        );
+        assert_eq!(
+            classify_external_offline("ERROR: Failed to resolve 'youtube.com' ([Errno 11001] getaddrinfo failed)", false),
+            Some("No internet connection")
+        );
+        assert_eq!(
+            classify_external_offline("ERROR: Video unavailable", false),
+            None
+        );
     }
 }

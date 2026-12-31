@@ -97,8 +97,12 @@
         $code = $LASTEXITCODE
         $ErrorActionPreference = $prev
         if ($code -ne 0) {
-            Write-Host $out.Trim()
-            throw 'desktop integration failed'
+            if ($out.Trim()) { Write-Host $out.Trim() }
+            $hex = '0x{0:X8}' -f ($code -band 0xFFFFFFFFL)
+            if ($code -eq -1073741515) {
+                throw "desktop integration failed (exit code $hex: missing required Windows runtime DLL)"
+            }
+            throw "desktop integration failed (exit code $code / $hex)"
         }
 
         $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')

@@ -3519,36 +3519,44 @@ impl Ctl {
                 ("date:older", "Older"),
             ];
             let now = now_secs();
-            let mut bucket_ids: [Vec<i32>; 6] = Default::default();
-            let mut buckets: [Vec<DownloadItem>; 6] = Default::default();
+            let mut bucket_entries: [Vec<(usize, i32, u64)>; 6] = Default::default();
             for (idx, it) in self.items.iter().enumerate() {
                 if !self.item_matches_page(it) {
                     continue;
                 }
-                let b_idx = match it.state {
-                    State::Done { at } if at > 0 => match now.saturating_sub(at) / 86_400 {
-                        0 => 1,
-                        1 => 2,
-                        2..=6 => 3,
-                        7..=29 => 4,
-                        _ => 5,
-                    },
-                    State::Done { .. } => 5,
-                    _ => 0,
+                let (b_idx, done_at) = match it.state {
+                    State::Done { at } if at > 0 => (
+                        match now.saturating_sub(at) / 86_400 {
+                            0 => 1,
+                            1 => 2,
+                            2..=6 => 3,
+                            7..=29 => 4,
+                            _ => 5,
+                        },
+                        at,
+                    ),
+                    State::Done { .. } => (5, 0),
+                    _ => (0, 0),
                 };
-                bucket_ids[b_idx].push(it.id);
-                if !self.collapsed_groups.contains(DATE_BUCKETS[b_idx].0) {
-                    buckets[b_idx].push(self.row_from_model_or_item(idx));
-                }
+                bucket_entries[b_idx].push((idx, it.id, done_at));
             }
             let mut sections = Vec::with_capacity(6);
-            for (b_idx, (ids, group_items)) in bucket_ids.into_iter().zip(buckets.into_iter()).enumerate() {
-                let count = ids.len();
+            for (b_idx, mut entries) in bucket_entries.into_iter().enumerate() {
+                let count = entries.len();
                 if count == 0 {
                     continue;
                 }
+                if b_idx > 0 {
+                    entries.sort_by_key(|&(idx, _, at)| (std::cmp::Reverse(at), idx));
+                }
                 let (key, label) = DATE_BUCKETS[b_idx];
                 let collapsed = self.collapsed_groups.contains(key);
+                let ids: Vec<i32> = entries.iter().map(|&(_, id, _)| id).collect();
+                let group_items: Vec<DownloadItem> = if collapsed {
+                    Vec::new()
+                } else {
+                    entries.iter().map(|&(idx, _, _)| self.row_from_model_or_item(idx)).collect()
+                };
                 let s_idx = sections.len();
                 if !collapsed {
                     for (r_idx, row) in group_items.iter().enumerate() {
@@ -3573,27 +3581,27 @@ impl Ctl {
             return;
         }
 
-        // Single-pass category bucketing (group_mode == 1) reusing cached `self.model` rows
-        // and keeping collapsed sections empty while preserving lightweight item IDs & counts.
+        // Single-pass category bucketing (group_mode == 1) reusing cached `self.model` rows,
+        // auto-sorting completed categories (and items within each category) by most recent
+        // download first while keeping `Active` pinned at the top and collapsed sections empty.
         let mut active_ids = Vec::new();
         let mut active_rows = Vec::new();
         let active_collapsed = self.collapsed_groups.contains("type:active");
-        let mut cat_ids: [Vec<i32>; 7] = Default::default();
-        let mut cat_rows: [Vec<DownloadItem>; 7] = Default::default();
+        let mut cat_entries: [Vec<(usize, i32, u64)>; 7] = Default::default();
         let cat_keys: [String; 7] = std::array::from_fn(|k| format!("type:{}", category_label(CATEGORY_ORDER[k]).to_lowercase()));
         let cat_collapsed: [bool; 7] = std::array::from_fn(|k| self.collapsed_groups.contains(&cat_keys[k]));
 
         for (idx, it) in self.items.iter().enumerate() {
-            if !matches!(it.state, State::Done { .. }) {
-                active_ids.push(it.id);
-                if !active_collapsed {
-                    active_rows.push(self.row_from_model_or_item(idx));
+            match it.state {
+                State::Done { at } => {
+                    let k = category_idx(it.file_kind());
+                    cat_entries[k].push((idx, it.id, at));
                 }
-            } else {
-                let k = category_idx(it.file_kind());
-                cat_ids[k].push(it.id);
-                if !cat_collapsed[k] {
-                    cat_rows[k].push(self.row_from_model_or_item(idx));
+                _ => {
+                    active_ids.push(it.id);
+                    if !active_collapsed {
+                        active_rows.push(self.row_from_model_or_item(idx));
+                    }
                 }
             }
         }
@@ -3621,14 +3629,32 @@ impl Ctl {
                 items: ModelRc::from(vm),
             });
         }
-        for (k, (ids, group_items)) in cat_ids.into_iter().zip(cat_rows.into_iter()).enumerate() {
-            let count = ids.len();
-            if count == 0 {
-                continue;
-            }
+
+        let mut ordered_cats: Vec<(usize, u64, usize, Vec<(usize, i32, u64)>)> = cat_entries
+            .into_iter()
+            .enumerate()
+            .filter_map(|(k, mut entries)| {
+                if entries.is_empty() {
+                    return None;
+                }
+                entries.sort_by_key(|&(idx, _, at)| (std::cmp::Reverse(at), idx));
+                let (first_idx, _, latest_at) = entries[0];
+                Some((k, latest_at, first_idx, entries))
+            })
+            .collect();
+        ordered_cats.sort_by_key(|&(k, latest_at, first_idx, _)| (std::cmp::Reverse(latest_at), first_idx, k));
+
+        for (k, _, _, entries) in ordered_cats {
+            let count = entries.len();
             let kind = CATEGORY_ORDER[k];
             let key = &cat_keys[k];
             let collapsed = cat_collapsed[k];
+            let ids: Vec<i32> = entries.iter().map(|&(_, id, _)| id).collect();
+            let group_items: Vec<DownloadItem> = if collapsed {
+                Vec::new()
+            } else {
+                entries.iter().map(|&(idx, _, _)| self.row_from_model_or_item(idx)).collect()
+            };
             let s_idx = sections.len();
             if !collapsed {
                 for (r_idx, row) in group_items.iter().enumerate() {

@@ -1,5 +1,12 @@
 # Changelog
 
+## v3.0.3
+
+- **Self-contained Windows builds**: Statically link the MSVC C runtime (`+crt-static`) in Windows releases so `sdm.exe` installs and runs cleanly on fresh Windows 10/11 systems without requiring the Visual C++ Redistributable (`VCRUNTIME140.dll`), with improved exit-code reporting in `install.ps1` and an automated PE import-table check in CI.
+- **Auto-sorted download categories**: In Group by Type view, completed category cards (and items within each category/date section) automatically sort by most recently finished download while keeping `Active` pinned at the top.
+- **Accurate offline errors**: Report `No internet connection` when no Wi-Fi, Ethernet, or USB tethering route is available (instead of `Can't find that server`).
+- **Compact playlist header**: Prevent the playlist title/quality card in Playlist Download Options from stretching vertically so the entry list gets the full remaining height.
+
 ## v3.0.2
 
 - **Generic video thumbnails across streaming sites**: The browser extension now discovers page posters (`<video poster>`, player container images/backgrounds, open Shadow DOM/iframe layouts, title-matched main-column posters, `og:image`/`twitter:image`/JSON-LD, and a bounded live video frame fallback when no poster exists) and forwards them to SDM's Video Download Options dialog and download list without duplicate fetches.

@@ -913,4 +913,69 @@ fn batch5_review_behavioral_regressions() {
             ui.hide().unwrap();
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Case 7: Type-grouped categories auto-sort by most recently finished download
+    // (Active stays pinned first; completed categories sort by latest `finished` timestamp).
+    // -------------------------------------------------------------------------
+    {
+        let data = tmp("b5-category-autosort");
+        let dl = tmp("b5-category-autosort-dl");
+        let mut settings = store::Settings::default();
+        settings.download_folder = dl.to_string_lossy().into_owned();
+        settings.group_mode = 1;
+        store::save_settings(&data, &settings).unwrap();
+
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let make_done = |id: i32, name: &str, finished: u64| store::Saved {
+            id,
+            url: format!("http://127.0.0.1:9/{name}"),
+            name: name.into(),
+            dir: dl.to_string_lossy().into_owned(),
+            path: Some(dl.join(name).to_string_lossy().into_owned()),
+            total: 1024,
+            done: 1024,
+            complete: true,
+            connections: 1,
+            finished: Some(finished),
+            headers: Vec::new(),
+            video_quality: None,
+            video_format: None,
+            video_prefs: None,
+            duration: None,
+            quality: None,
+            temp_tracks: None,
+        };
+        store::save_history(
+            &data,
+            &[
+                make_done(1, "movie.mkv", now.saturating_sub(90_000)),        // Yesterday (Videos)
+                make_done(2, "installer.rpm", now.saturating_sub(64_800)),    // 18h ago (Programs)
+                make_done(3, "win11.iso", now.saturating_sub(3_600)),         // 1h ago (Compressed)
+                make_done(4, "older_archive.zip", now.saturating_sub(80_000)),// Older Compressed
+            ],
+        )
+        .unwrap();
+
+        let ui = MainWindow::new().unwrap();
+        let app = App::install(&ui, Config { data_dir: data.to_path_buf(), ipc: false }).unwrap();
+        ui.show().unwrap();
+        pump_for(120);
+
+        let gs = ui.get_grouped_sections();
+        let labels: Vec<String> = (0..gs.row_count())
+            .filter_map(|i| gs.row_data(i).map(|s| s.label.to_string()))
+            .collect();
+        assert_eq!(
+            labels,
+            vec!["Compressed", "Programs", "Videos"],
+            "completed categories must auto-sort by most recently finished download"
+        );
+        let compressed_sec = gs.row_data(0).unwrap();
+        assert_eq!(compressed_sec.items.row_data(0).unwrap().name.as_str(), "win11.iso");
+        assert_eq!(compressed_sec.items.row_data(1).unwrap().name.as_str(), "older_archive.zip");
+
+        drop(app);
+        ui.hide().unwrap();
+    }
 }
