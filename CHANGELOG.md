@@ -1,5 +1,10 @@
 # Changelog
 
+## v3.0.4
+
+- **Windows software-renderer fallback**: Enable Slint's CPU software renderer (`renderer-software` + `software-renderer-systemfonts`) as an automatic fallback on Windows when hardware OpenGL 2.0+ is unavailable (such as RDP sessions, Basic Display Adapter, or VMs without GPU passthrough), while keeping GPU-accelerated FemtoVG on systems with OpenGL 2.0+.
+- **Visible Windows startup errors**: Display a native Windows error dialog (`MessageBoxW`) if GUI startup ever fails outside `--background`, preventing silent exits.
+
 ## v3.0.3
 
 - **Self-contained Windows builds**: Statically link the MSVC C runtime (`+crt-static`) in Windows releases so `sdm.exe` installs and runs cleanly on fresh Windows 10/11 systems without requiring the Visual C++ Redistributable (`VCRUNTIME140.dll`), with improved exit-code reporting in `install.ps1` and an automated PE import-table check in CI.

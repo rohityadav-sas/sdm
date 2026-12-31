@@ -18,6 +18,21 @@ fn attach_parent_console_if_cli() {
     }
 }
 
+#[cfg(windows)]
+fn show_windows_error(msg: &str) {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(hwnd: *mut core::ffi::c_void, text: *const u16, caption: *const u16, flags: u32) -> i32;
+    }
+    const MB_OK: u32 = 0x0000_0000;
+    const MB_ICONERROR: u32 = 0x0000_0010;
+    let text: Vec<u16> = msg.encode_utf16().chain(core::iter::once(0)).collect();
+    let title: Vec<u16> = "SDM".encode_utf16().chain(core::iter::once(0)).collect();
+    unsafe {
+        let _ = MessageBoxW(core::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+    }
+}
+
 const HELP: &str = "SDM - Smart Download Manager
 
 Usage:
@@ -57,7 +72,12 @@ fn main() {
         _ => {
             let background = args.iter().any(|a| a == "--background");
             if let Err(e) = run_gui(args.into_iter().find(|a| format::is_http_link(a)), background) {
-                eprintln!("sdm: {e}");
+                let msg = format!("SDM failed to start: {e}");
+                eprintln!("{msg}");
+                #[cfg(windows)]
+                if !background {
+                    show_windows_error(&msg);
+                }
                 std::process::exit(1);
             }
         }

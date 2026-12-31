@@ -36,6 +36,11 @@ zip.workspace = true
 x11-dl = "2.21"
 x11rb = { version = "0.13", default-features = false }
 
+[target.'cfg(windows)'.dependencies]
+# Automatic CPU fallback when Windows runs over RDP, Basic Display Adapter, or a VM
+# without an OpenGL 2.0+ ICD driver (where FemtoVG bails out in `glprobe`).
+slint = { workspace = true, features = ["renderer-software", "software-renderer-systemfonts"] }
+
 [build-dependencies]
 slint-build.workspace = true
 
