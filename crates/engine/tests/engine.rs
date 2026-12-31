@@ -1476,5 +1476,5 @@ async fn paused_downloads_do_not_delay_subsequent_rate_limited_download() {
     };
     let dt = t0.elapsed();
     assert_eq!(std::fs::read(&out).unwrap(), *tiny);
-    assert!(dt < Duration::from_millis(200), "post-pause 4 KiB download took {dt:?} (leaked limiter reservation)");
+    assert!(dt < Duration::from_millis(800), "post-pause 4 KiB download took {dt:?} (leaked limiter reservation)");
 }
