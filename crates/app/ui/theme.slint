@@ -29,4 +29,12 @@ export global Theme {
     out property <color> success: dark ? #8ff0a4 : #26a269;
     out property <color> warning: dark ? #f8e45c : #ae7b03;
     out property <color> error: dark ? #ff7b63 : #c01c28;
+
+    // Workaround for Slint 1.18.1 SoftwareRenderer + ReusedBuffer: when
+    // TextLayoutCache::sweep() evicts an idle Text item, PartialRenderer loses
+    // its indirect dependency on `text`. Passing `self.text` through `color`
+    // keeps a direct dependency on `PartialRenderer`'s tracker at zero visual cost.
+    public pure function paint(c: color, t: string) -> color {
+        return t == "\u{0000}" ? transparent : c;
+    }
 }

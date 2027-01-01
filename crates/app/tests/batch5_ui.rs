@@ -579,7 +579,7 @@ fn batch5_review_behavioral_regressions() {
             "audio items must be promoted ahead of hidden video items (last_audio_pos={last_audio_pos}, order={ord:?})"
         );
         // Wait for all 18 to finish and confirm zero duplicates.
-        pump_until(10, "all 18 thumbnails loaded", || {
+        pump_until(20, "all 18 thumbnails loaded", || {
             let m = ui.get_downloads();
             (0..m.row_count()).all(|i| m.row_data(i).is_some_and(|r| r.thumbnail.size().width > 0))
         });

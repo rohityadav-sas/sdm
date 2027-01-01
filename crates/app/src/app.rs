@@ -1481,6 +1481,7 @@ fn present_slint_window_with_startup<T: slint::ComponentHandle + 'static>(
     });
 }
 
+#[cfg(not(windows))]
 fn resize_dir(dir: ResizeDir) -> winit::window::ResizeDirection {
     use winit::window::ResizeDirection as D;
     match dir {
@@ -1492,6 +1493,111 @@ fn resize_dir(dir: ResizeDir) -> winit::window::ResizeDirection {
         ResizeDir::Nw => D::NorthWest,
         ResizeDir::Se => D::SouthEast,
         ResizeDir::Sw => D::SouthWest,
+    }
+}
+
+/// Start a native frameless window move or edge/corner resize.
+///
+/// On Windows, `winit 0.30.13`'s `drag_window()` / `drag_resize_window()` has two bugs:
+/// 1. It passes `&points as *const _ as LPARAM` (a stack pointer address) instead of
+///    packed `MAKELPARAM(pt.x, pt.y)` to `PostMessageW(hwnd, WM_NCLBUTTONDOWN, ...)`.
+/// 2. It sets `window_state.dragging = true` and only clears it in `WM_EXITSIZEMOVE`,
+///    so any drag that doesn't enter the modal size/move loop permanently disables all
+///    subsequent moves and resizes until restart.
+///
+/// Calling `ReleaseCapture` + `PostMessageW(hwnd, WM_NCLBUTTONDOWN, hit_test, MAKELPARAM)`
+/// directly avoids both bugs and keeps all 8 edges/corners and title-bar dragging working.
+#[cfg(windows)]
+fn start_windows_nc_drag(
+    win: &winit::window::Window,
+    hit_test: usize,
+    clear_slint_press: impl FnOnce() + Send + 'static,
+) {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+    const WM_NCLBUTTONDOWN: u32 = 0x00A1;
+    const VK_LBUTTON: i32 = 0x01;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetCursorPos(lp_point: *mut Point) -> i32;
+        fn GetKeyState(n_virt_key: i32) -> i16;
+        fn ReleaseCapture() -> i32;
+        fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+    }
+    let Ok(handle) = win.window_handle() else { return };
+    let RawWindowHandle::Win32(h) = handle.as_raw() else { return };
+    let hwnd = h.hwnd.get();
+    unsafe {
+        if GetKeyState(VK_LBUTTON) >= 0 {
+            let _ = slint::invoke_from_event_loop(clear_slint_press);
+            return;
+        }
+        let mut pt = Point { x: 0, y: 0 };
+        if GetCursorPos(&mut pt) == 0 {
+            return;
+        }
+        let lparam = (((pt.y as u16) as usize) << 16 | ((pt.x as u16) as usize)) as isize;
+        ReleaseCapture();
+        PostMessageW(hwnd, WM_NCLBUTTONDOWN, hit_test, lparam);
+    }
+    // Windows's modal move/resize loop swallows the matching WM_LBUTTONUP, so clear
+    // Slint's TouchArea grab state cleanly outside the current pointer-event dispatch.
+    let _ = slint::invoke_from_event_loop(clear_slint_press);
+}
+
+#[cfg(windows)]
+fn windows_resize_hit_test(dir: ResizeDir) -> usize {
+    match dir {
+        ResizeDir::W => 10,  // HTLEFT
+        ResizeDir::E => 11,  // HTRIGHT
+        ResizeDir::N => 12,  // HTTOP
+        ResizeDir::Nw => 13, // HTTOPLEFT
+        ResizeDir::Ne => 14, // HTTOPRIGHT
+        ResizeDir::S => 15,  // HTBOTTOM
+        ResizeDir::Sw => 16, // HTBOTTOMLEFT
+        ResizeDir::Se => 17, // HTBOTTOMRIGHT
+    }
+}
+
+fn begin_window_drag<W: slint::ComponentHandle + 'static>(handle: &W) {
+    #[cfg(windows)]
+    {
+        let weak = handle.as_weak();
+        handle.window().with_winit_window(|win| {
+            start_windows_nc_drag(win, 2 /* HTCAPTION */, move || {
+                if let Some(w) = weak.upgrade() {
+                    w.window().dispatch_event(slint::platform::WindowEvent::PointerExited);
+                }
+            });
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        handle.window().with_winit_window(|win| drop(win.drag_window()));
+    }
+}
+
+fn begin_window_resize<W: slint::ComponentHandle + 'static>(handle: &W, dir: ResizeDir) {
+    #[cfg(windows)]
+    {
+        let ht = windows_resize_hit_test(dir);
+        let weak = handle.as_weak();
+        handle.window().with_winit_window(|win| {
+            start_windows_nc_drag(win, ht, move || {
+                if let Some(w) = weak.upgrade() {
+                    w.window().dispatch_event(slint::platform::WindowEvent::PointerExited);
+                }
+            });
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let d = resize_dir(dir);
+        handle.window().with_winit_window(|win| drop(win.drag_resize_window(d)));
     }
 }
 
@@ -4787,16 +4893,15 @@ impl Ctl {
             let w = vw.as_weak();
             vw.on_begin_drag(move || {
                 if let Some(vw) = w.upgrade() {
-                    vw.window().with_winit_window(|win| drop(win.drag_window()));
+                    begin_window_drag(&vw);
                 }
             });
         }
         {
             let w = vw.as_weak();
             vw.on_begin_resize(move |dir| {
-                let d = resize_dir(dir);
                 if let Some(vw) = w.upgrade() {
-                    vw.window().with_winit_window(|win| drop(win.drag_resize_window(d)));
+                    begin_window_resize(&vw, dir);
                 }
             });
         }
@@ -5697,14 +5802,13 @@ impl Ctl {
                 }
             }
             self.pump_queue();
+            self.refresh_stats();
             if from_standalone {
                 if ui.get_page() > 7 {
                     ui.set_page(0);
                     ui.invoke_page_changed(0);
                 }
                 self.raise();
-            } else {
-                self.refresh_stats();
             }
             if added > 0 {
                 let ids: Vec<i32> = self.items.iter().take(added).map(|it| it.id).collect();
@@ -5908,14 +6012,13 @@ impl Ctl {
         } else {
             self.toast("Added to the queue");
         }
+        self.refresh_stats();
         if from_standalone {
             if ui.get_page() > 7 {
                 ui.set_page(0);
                 ui.invoke_page_changed(0);
             }
             self.raise();
-        } else {
-            self.refresh_stats();
         }
         self.save_soon();
     }
@@ -7693,14 +7796,6 @@ impl App {
         });
 
         // Window management for SDM's own header bar (no controller state involved).
-        let with_win = |f: fn(&winit::window::Window)| {
-            let w = ui.as_weak();
-            move || {
-                if let Some(ui) = w.upgrade() {
-                    ui.window().with_winit_window(f);
-                }
-            }
-        };
         let sync_squared = {
             let w = ui.as_weak();
             move || {
@@ -7729,7 +7824,14 @@ impl App {
                 t_slow.start(TimerMode::SingleShot, Duration::from_millis(240), move || s2());
             }
         };
-        ui.on_begin_drag(with_win(|win| drop(win.drag_window())));
+        ui.on_begin_drag({
+            let w = ui.as_weak();
+            move || {
+                if let Some(ui) = w.upgrade() {
+                    begin_window_drag(&ui);
+                }
+            }
+        });
         ui.on_toggle_maximize({
             let w = ui.as_weak();
             let later = sync_squared_later.clone();
@@ -7743,9 +7845,8 @@ impl App {
         ui.on_begin_resize({
             let w = ui.as_weak();
             move |dir| {
-                let d = resize_dir(dir);
                 if let Some(ui) = w.upgrade() {
-                    ui.window().with_winit_window(|win| drop(win.drag_resize_window(d)));
+                    begin_window_resize(&ui, dir);
                 }
             }
         });

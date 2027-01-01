@@ -1,5 +1,11 @@
 # Changelog
 
+## v3.0.5
+
+- **Reliable Windows frameless drag & 8-edge resize**: Bypass `winit 0.30.13`'s broken Windows `drag_window()` / `drag_resize_window()` (which passed a stack pointer address instead of packed `MAKELPARAM(x, y)` and left `dragging` permanently stuck when a drag didn't enter `WM_EXITSIZEMOVE`) with direct Win32 `ReleaseCapture` + `PostMessageW(WM_NCLBUTTONDOWN, ...)` for both the main window and standalone Video Download Options window.
+- **Instant dynamic text repaints under Windows software rendering**: Work around a Slint 1.18.1 `SoftwareRenderer` + `ReusedBuffer` bug where `TextLayoutCache::sweep()` severed `PartialRenderer`'s dependency on idle `Text` elements (causing stale category headings and same-width sidebar counts), and always refresh sidebar stats immediately on standalone extension video/playlist submissions.
+- **Windows Deno checksum & player spawn polish**: Parse Deno's Windows PowerShell `Get-FileHash | Format-List` `.sha256sum` format (`Hash : <hex>`) in `parse_single_sha256` alongside GNU and BSD formats, and apply `CREATE_NO_WINDOW` when spawning external preview players (`mpv`/`vlc`/`ffplay`) on Windows.
+
 ## v3.0.4
 
 - **Windows software-renderer fallback**: Enable Slint's CPU software renderer (`renderer-software` + `software-renderer-systemfonts`) as an automatic fallback on Windows when hardware OpenGL 2.0+ is unavailable (such as RDP sessions, Basic Display Adapter, or VMs without GPU passthrough), while keeping GPU-accelerated FemtoVG on systems with OpenGL 2.0+.

@@ -355,12 +355,50 @@ pub(crate) fn parse_sha256_sums(body: &str, asset: &str) -> Option<String> {
     })
 }
 
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn parse_single_sha256(body: &str) -> Option<String> {
-    body.split_whitespace()
-        .next()
-        .map(str::trim)
-        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-        .map(str::to_ascii_lowercase)
+    let body = body.trim_start_matches('\u{feff}');
+    // 1) Standard `sha256sum` / bare hash (`<64-hex>` or `<64-hex>  filename`).
+    if let Some(tok) = body.split_whitespace().next().map(str::trim).filter(|h| is_sha256_hex(h)) {
+        return Some(tok.to_ascii_lowercase());
+    }
+    // 2) PowerShell `Get-FileHash | Format-List` (published by Deno for Windows):
+    //      Algorithm : SHA256
+    //      Hash      : <64-hex>
+    //      Path      : ...
+    let mut ps_hash: Option<String> = None;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("algorithm") && !val.eq_ignore_ascii_case("sha256") {
+                return None;
+            }
+            if key.eq_ignore_ascii_case("hash") && is_sha256_hex(val) {
+                ps_hash = Some(val.to_ascii_lowercase());
+            }
+        }
+    }
+    if ps_hash.is_some() {
+        return ps_hash;
+    }
+    // 3) BSD style (`SHA256 (filename) = <64-hex>`).
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if let Some((lhs, rhs)) = trimmed.split_once('=')
+            && lhs.trim_start().to_ascii_uppercase().starts_with("SHA256")
+        {
+            let val = rhs.trim();
+            if is_sha256_hex(val) {
+                return Some(val.to_ascii_lowercase());
+            }
+        }
+    }
+    None
 }
 
 fn parse_http_date_ymd(hdr: &str) -> Option<String> {
@@ -1410,5 +1448,27 @@ mod tests {
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_single_sha256_supports_gnu_powershell_and_bsd_formats() {
+        let hash = "a450f28de01bcad49005eb4a1963883e871c19a0a1f642292882e5d079f3482d";
+        let upper = hash.to_ascii_uppercase();
+        // Standard GNU sha256sum and BOM-prefixed raw hash.
+        assert_eq!(parse_single_sha256(&format!("{hash}  deno-x86_64-unknown-linux-gnu.zip\n")).as_deref(), Some(hash));
+        assert_eq!(parse_single_sha256(&format!("\u{feff}{upper}\r\n")).as_deref(), Some(hash));
+        // PowerShell `Get-FileHash | Format-List` (published by Deno on Windows).
+        let ps = format!(
+            "\r\nAlgorithm : SHA256\r\nHash      : {upper}\r\nPath      : C:\\a\\deno\\deno\\target\\release\\deno-x86_64-pc-windows-msvc.zip\r\n\r\n"
+        );
+        assert_eq!(parse_single_sha256(&ps).as_deref(), Some(hash));
+        // PowerShell non-SHA256 algorithm must be rejected.
+        let ps_md5 = format!("Algorithm : MD5\r\nHash      : {upper}\r\n");
+        assert_eq!(parse_single_sha256(&ps_md5), None);
+        // BSD style.
+        assert_eq!(parse_single_sha256(&format!("SHA256 (deno.zip) = {upper}\n")).as_deref(), Some(hash));
+        // Invalid inputs.
+        assert_eq!(parse_single_sha256("not a checksum"), None);
+        assert_eq!(parse_single_sha256("deadbeef"), None);
     }
 }

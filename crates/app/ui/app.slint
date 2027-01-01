@@ -27,7 +27,7 @@ component HeaderBar inherits Rectangle {
         width: parent.width;
         height: parent.height;
         text: root.title;
-        color: Theme.fg;
+        color: Theme.paint(Theme.fg, self.text);
         font-size: 15px;
         font-weight: 700;
         horizontal-alignment: center;
@@ -376,7 +376,7 @@ export component MainWindow inherits Window {
                                     width: parent.width;
                                     height: 88px;
                                     Text { x: 14px; y: 12px; text: "Download speed"; color: Theme.dim; font-size: 12px; }
-                                    Text { x: 14px; y: 28px; text: root.total-speed; color: Theme.fg; font-size: 18px; font-weight: 700; }
+                                    Text { x: 14px; y: 28px; text: root.total-speed; color: Theme.paint(Theme.fg, self.text); font-size: 18px; font-weight: 700; }
                                     if root.speed-path != "" : Path {
                                         x: 12px; y: 52px; width: parent.width - 24px; height: 28px;
                                         viewbox-width: 184; viewbox-height: 36;
@@ -497,7 +497,7 @@ export component MainWindow inherits Window {
                                         alignment: center;
                                         VectorIcon { glyph: Glyph.inbox; tint: Theme.faint; size: 72px; }
                                     }
-                                    Text { text: root.empty-titles[root.page]; color: Theme.fg; font-size: 20px; font-weight: 700; horizontal-alignment: center; }
+                                    Text { text: root.empty-titles[root.page]; color: Theme.paint(Theme.fg, self.text); font-size: 20px; font-weight: 700; horizontal-alignment: center; }
                                 }
                                 if root.downloads.length > 0 && !root.show-grouped : Rectangle {
                                     ClippedCard {
@@ -562,14 +562,14 @@ export component MainWindow inherits Window {
                                                         }
                                                         Text {
                                                             text: sec.label;
-                                                            color: Theme.fg;
+                                                            color: Theme.paint(Theme.fg, self.text);
                                                             font-size: 12.5px;
                                                             font-weight: 700;
                                                             vertical-alignment: center;
                                                         }
                                                         Text {
                                                             text: sec.count + "";
-                                                            color: Theme.faint;
+                                                            color: Theme.paint(Theme.faint, self.text);
                                                             font-size: 12px;
                                                             font-weight: 500;
                                                             vertical-alignment: center;
@@ -844,7 +844,7 @@ export component MainWindow inherits Window {
             width: parent.width - 20px;
             height: parent.height;
             text: TipState.text;
-            color: #ffffff;
+            color: Theme.paint(#ffffff, self.text);
             font-size: 12px;
             font-weight: 500;
             horizontal-alignment: center;
