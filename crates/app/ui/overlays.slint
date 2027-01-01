@@ -560,7 +560,7 @@ export component VideoDialogPanel inherits Rectangle {
                                                 horizontal-stretch: 1;
                                                 Text {
                                                     text: root.playlist-numbered ? (item.index + ". " + item.title) : item.title;
-                                                    color: item.selected ? Theme.fg : Theme.dim;
+                                                    color: Theme.paint(item.selected ? Theme.fg : Theme.dim, self.text);
                                                     font-size: 13px;
                                                     font-weight: item.selected ? 600 : 400;
                                                     wrap: word-wrap;
@@ -706,7 +706,7 @@ export component VideoDialogPanel inherits Rectangle {
                                 Rectangle { horizontal-stretch: 1; }
                                 Text {
                                     text: root.audio-selected-count + " selected";
-                                    color: Theme.dim;
+                                    color: Theme.paint(Theme.dim, self.text);
                                     font-size: 12px;
                                     vertical-alignment: center;
                                 }
@@ -765,7 +765,7 @@ export component VideoDialogPanel inherits Rectangle {
                                 Rectangle { horizontal-stretch: 1; }
                                 Text {
                                     text: root.subtitle-selected-count + " selected";
-                                    color: Theme.dim;
+                                    color: Theme.paint(Theme.dim, self.text);
                                     font-size: 12px;
                                     vertical-alignment: center;
                                 }
@@ -1003,7 +1003,7 @@ export component ToolsSetupDialog inherits Rectangle {
                                     horizontal-stretch: 1;
                                     spacing: 4px;
                                     Text { text: tool.title; color: Theme.fg; font-size: 14px; font-weight: 600; }
-                                    if tool.status != "" : Text { text: tool.status; color: Theme.dim; font-size: 12px; overflow: elide; }
+                                    if tool.status != "" : Text { text: tool.status; color: Theme.paint(Theme.dim, self.text); font-size: 12px; overflow: elide; }
                                     if tool.state == ToolState.updating : ProgressBar { value: tool.progress; }
                                 }
                                 VerticalLayout {
@@ -1019,7 +1019,7 @@ export component ToolsSetupDialog inherits Rectangle {
                                     if tool.state == ToolState.missing : Text { text: "Pending"; color: Theme.dim; font-size: 12px; vertical-alignment: center; }
                                     if tool.state == ToolState.checking : Text { text: "Checking…"; color: Theme.dim; font-size: 12px; vertical-alignment: center; }
                                     if tool.state == ToolState.available : Text { text: "Update ready"; color: Theme.accent-text; font-size: 12px; font-weight: 600; vertical-alignment: center; }
-                                    if tool.state == ToolState.updating : Text { text: tool.badge; color: Theme.accent-text; font-size: 12px; font-weight: 700; vertical-alignment: center; }
+                                    if tool.state == ToolState.updating : Text { text: tool.badge; color: Theme.paint(Theme.accent-text, self.text); font-size: 12px; font-weight: 700; vertical-alignment: center; }
                                     if tool.state == ToolState.failed : Text { text: "Failed"; color: Theme.error; font-size: 12px; font-weight: 600; vertical-alignment: center; }
                                 }
                             }
@@ -1040,7 +1040,7 @@ export component ToolsSetupDialog inherits Rectangle {
                     }
                     if !root.all-ready && root.busy : Text {
                         text: root.busy-label != "" ? root.busy-label : "Setting up…";
-                        color: Theme.accent-text;
+                        color: Theme.paint(Theme.accent-text, self.text);
                         font-size: 13px;
                         font-weight: 700;
                         vertical-alignment: center;

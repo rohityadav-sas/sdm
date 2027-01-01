@@ -175,7 +175,7 @@ fn bench_batch6_hls_blocking_pool_and_preview_and_clear_all() {
                 format!(r#"{{"url":"http://example.invalid/sample64m.mp4","total":{file_size},"segments":[]}}"#),
             )
             .unwrap();
-            let tracks = preview::resolve_preview_tracks(&path, None, None);
+            let tracks = preview::resolve_preview_tracks_owned(&path, &[], None, None, None);
             assert_eq!(tracks.len(), 1);
             let cancel = CancellationToken::new();
             let srv = preview::start_server(tracks, cancel.clone()).await.unwrap();
@@ -224,7 +224,7 @@ fn bench_batch6_hls_blocking_pool_and_preview_and_clear_all() {
                 stats: track_stats.clone(),
             }]);
             let dl_cancel = CancellationToken::new();
-            let hls_tracks = preview::resolve_preview_tracks(&path, Some(&stats), Some(&dl_cancel));
+            let hls_tracks = preview::resolve_preview_tracks_owned(&path, &[], None, Some(&stats), Some(&dl_cancel));
             assert_eq!(hls_tracks.len(), 1);
             let hls_cancel = CancellationToken::new();
             let hls_srv = preview::start_server(hls_tracks, hls_cancel.clone()).await.unwrap();
@@ -353,7 +353,7 @@ fn bench_batch6_hls_blocking_pool_and_preview_and_clear_all() {
                 video_prefs: None,
                 duration: None,
                 quality: None,
-                temp_tracks: None,
+                temp_tracks: Vec::new(),
             });
         }
         store::save_history(&data, &saved).unwrap();
@@ -402,7 +402,7 @@ fn bench_batch6_hls_blocking_pool_and_preview_and_clear_all() {
                     video_prefs: None,
                     duration: Some("10:00".into()),
                     quality: Some("1080p".into()),
-                    temp_tracks: None,
+                    temp_tracks: Vec::new(),
                 }
             })
             .collect();

@@ -45,7 +45,7 @@ fn build_history(n: usize, dl_dir: &std::path::Path) -> Vec<store::Saved> {
                 video_prefs: None,
                 duration: (ext == "mp4").then(|| "12:34".into()),
                 quality: (ext == "mp4").then(|| "1080p".into()),
-                temp_tracks: None,
+                temp_tracks: Vec::new(),
             }
         })
         .collect()

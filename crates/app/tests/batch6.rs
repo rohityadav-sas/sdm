@@ -28,7 +28,7 @@ fn mk_saved(dl: &std::path::Path, id: i32, name: &str, url: &str, complete: bool
         video_prefs: None,
         duration: None,
         quality: None,
-        temp_tracks: None,
+        temp_tracks: Vec::new(),
     }
 }
 

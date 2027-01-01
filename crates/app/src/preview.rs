@@ -157,36 +157,15 @@ fn with_suffix(p: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Return `true` if `dest` has a verified playable video track on disk
-/// (at least 64 KiB contiguous from byte 0, or a completed video track).
-/// Never treats an audio-only track as a playable video.
-pub fn has_playable_paused_video(dest: &Path) -> bool {
-    const MIN_PLAYABLE: u64 = 64 * 1024;
-    ytdlp::discover_paused_tracks(dest)
-        .into_iter()
-        .any(|(is_video, _, _, ranges)| is_video && (ranges.complete || ranges.contiguous_prefix() >= MIN_PLAYABLE))
-}
-
-/// Indexed variant of [`has_playable_paused_video`] that reuses a pre-scanned
-/// [`ytdlp::DirTrackIndex`] so startup reconciliation over many items in one folder
-/// performs only one directory scan per unique folder.
-pub fn has_playable_paused_video_indexed(dest: &Path, index: &ytdlp::DirTrackIndex) -> bool {
-    const MIN_PLAYABLE: u64 = 64 * 1024;
-    ytdlp::discover_paused_tracks_indexed(dest, index)
-        .into_iter()
-        .any(|(is_video, _, _, ranges)| is_video && (ranges.complete || ranges.contiguous_prefix() >= MIN_PLAYABLE))
-}
-
 /// Ownership-enforced check for whether `dest` has a verified playable video track on disk
-/// belonging to `(ownership, source_url)`, reusing [`ytdlp::discover_owned_paused_tracks_indexed`].
+/// belonging to `(owned_tracks, source_url)`.
 pub fn has_playable_paused_video_owned(
     dest: &Path,
-    ownership: ytdlp::TrackOwnership<'_>,
+    owned_tracks: &[String],
     source_url: Option<&str>,
-    index: Option<&ytdlp::DirTrackIndex>,
 ) -> bool {
     const MIN_PLAYABLE: u64 = 64 * 1024;
-    ytdlp::discover_owned_paused_tracks_indexed(dest, ownership, source_url, index)
+    ytdlp::discover_owned_paused_tracks(dest, owned_tracks, source_url)
         .into_iter()
         .any(|(is_video, _, _, ranges)| is_video && (ranges.complete || ranges.contiguous_prefix() >= MIN_PLAYABLE))
 }
@@ -213,36 +192,12 @@ pub fn active_video_playability(stats: &Stats) -> (u64, bool) {
     (ranges.contiguous_prefix(), has_verified_tail(&ranges))
 }
 
-/// Resolve all verified playable tracks for an active or paused video download.
+/// Resolve all verified playable tracks for an active or paused video download while
+/// enforcing explicit track ownership and recovery metadata checks.
 /// Returns tracks with the video track first (if any), followed by audio tracks.
-pub fn resolve_preview_tracks(
-    dest: &Path,
-    live_stats: Option<&Arc<Stats>>,
-    dl_cancel: Option<&CancellationToken>,
-) -> Vec<PreviewTrack> {
-    if let (Some(st), Some(cancel)) = (live_stats, dl_cancel) {
-        let handles = st.tracks();
-        if !handles.is_empty() {
-            let mut out: Vec<PreviewTrack> = handles
-                .into_iter()
-                .map(|h| PreviewTrack::from_active(h, cancel.clone()))
-                .collect();
-            out.sort_by(|a, b| b.is_video.cmp(&a.is_video));
-            return out;
-        }
-        return vec![PreviewTrack::from_single_active(dest.to_path_buf(), st.clone(), cancel.clone())];
-    }
-    ytdlp::discover_paused_tracks(dest)
-        .into_iter()
-        .map(|(is_video, path, ext, ranges)| PreviewTrack::from_paused(is_video, path, ext, ranges))
-        .collect()
-}
-
-/// Ownership-enforced variant of [`resolve_preview_tracks`] that applies the exact same
-/// validated track selection as startup progress restoration and `can_preview`.
 pub fn resolve_preview_tracks_owned(
     dest: &Path,
-    ownership: ytdlp::TrackOwnership<'_>,
+    owned_tracks: &[String],
     source_url: Option<&str>,
     live_stats: Option<&Arc<Stats>>,
     dl_cancel: Option<&CancellationToken>,
@@ -259,7 +214,7 @@ pub fn resolve_preview_tracks_owned(
         }
         return vec![PreviewTrack::from_single_active(dest.to_path_buf(), st.clone(), cancel.clone())];
     }
-    ytdlp::discover_owned_paused_tracks_indexed(dest, ownership, source_url, None)
+    ytdlp::discover_owned_paused_tracks(dest, owned_tracks, source_url)
         .into_iter()
         .map(|(is_video, path, ext, ranges)| PreviewTrack::from_paused(is_video, path, ext, ranges))
         .collect()
@@ -426,13 +381,11 @@ fn run_ffmpeg_pipe_thumb(ffmpeg: &Path, input: Vec<u8>, cancel: Option<&Cancella
 }
 
 /// Resolve the verified video track's `(base_path, readable_path, ext, ranges)` once,
-/// enforcing Batch 2's ownership rules (`TrackOwnership` + `source_url`) and reusing
-/// a pre-scanned [`ytdlp::DirTrackIndex`] when provided (zero extra `read_dir` calls).
+/// enforcing explicit ownership (`owned_tracks` + `source_url`) with zero directory scans.
 fn resolve_video_snapshot_owned(
     dest: &Path,
-    ownership: ytdlp::TrackOwnership<'_>,
+    owned_tracks: &[String],
     source_url: Option<&str>,
-    index: Option<&ytdlp::DirTrackIndex>,
     live_stats: Option<&Arc<Stats>>,
 ) -> Option<(PathBuf, PathBuf, String, DownloadedRanges)> {
     if let Some(st) = live_stats {
@@ -460,20 +413,9 @@ fn resolve_video_snapshot_owned(
         }
         return Some((dest.to_path_buf(), part, ext, st.ranges_snapshot()));
     }
-    let (_, path, ext, ranges) = ytdlp::discover_owned_paused_tracks_indexed(dest, ownership, source_url, index)
+    let (_, path, ext, ranges) = ytdlp::discover_owned_paused_tracks(dest, owned_tracks, source_url)
         .into_iter()
         .find(|t| t.0)?;
-    let part = with_suffix(&path, ".part");
-    let rp = if path.is_file() && !part.exists() { path.clone() } else { part };
-    Some((path, rp, ext, ranges))
-}
-
-/// Resolve the verified video track's `(base_path, readable_path, ext, ranges)`.
-fn resolve_video_snapshot(dest: &Path, live_stats: Option<&Arc<Stats>>) -> Option<(PathBuf, PathBuf, String, DownloadedRanges)> {
-    if live_stats.is_some() {
-        return resolve_video_snapshot_owned(dest, ytdlp::TrackOwnership::Legacy, None, None, live_stats);
-    }
-    let (_, path, ext, ranges) = ytdlp::discover_paused_tracks(dest).into_iter().find(|t| t.0)?;
     let part = with_suffix(&path, ".part");
     let rp = if path.is_file() && !part.exists() { path.clone() } else { part };
     Some((path, rp, ext, ranges))
@@ -519,7 +461,7 @@ fn extract_verified_prefix_png_from_snapshot(
 /// at byte 0 of an incomplete video (never reading unverified sparse holes).
 /// Safe against pipe deadlocks and bounded by a 5-second timeout.
 pub fn extract_verified_prefix_png(dest: &Path, live_stats: Option<&Arc<Stats>>) -> Option<Vec<u8>> {
-    let (_, read_path, _, ranges) = resolve_video_snapshot(dest, live_stats)?;
+    let (_, read_path, _, ranges) = resolve_video_snapshot_owned(dest, &[], None, live_stats)?;
     extract_verified_prefix_png_from_snapshot(&read_path, &ranges, None)
 }
 
@@ -578,13 +520,9 @@ async fn extract_partial_video_png_from_snapshot(
     out
 }
 
-/// Extract a thumbnail PNG from an incomplete video, resolving the track snapshot ONCE:
-/// 1. Fast pipe extraction from the verified contiguous prefix (faststart MP4, MKV, WebM, HLS).
-/// 2. If that fails on an MP4/MOV whose verified ranges include both a head prefix and the
-///    file's trailing bytes (non-faststart MP4 with `moov` at EOF), serves the verified ranges
-///    momentarily over an ephemeral loopback server so FFmpeg can seek to `moov` safely.
+/// Extract a thumbnail PNG from an active or single-stream incomplete video.
 pub async fn extract_partial_video_png(dest: PathBuf, live_stats: Option<Arc<Stats>>) -> Option<Vec<u8>> {
-    extract_partial_video_png_cancellable(dest, live_stats, None).await
+    extract_partial_video_png_owned_cancellable(dest, Vec::new(), None, live_stats, None).await
 }
 
 /// Cancellable variant of [`extract_partial_video_png`].
@@ -593,55 +531,25 @@ pub async fn extract_partial_video_png_cancellable(
     live_stats: Option<Arc<Stats>>,
     cancel: Option<CancellationToken>,
 ) -> Option<Vec<u8>> {
-    let cancel_bg = cancel.clone();
-    let (snapshot, prefix_png) = tokio::task::spawn_blocking(move || {
-        if cancel_bg.as_ref().is_some_and(CancellationToken::is_cancelled) {
-            return (None, None);
-        }
-        let snap = resolve_video_snapshot(&dest, live_stats.as_ref());
-        let png = snap
-            .as_ref()
-            .and_then(|(_, rp, _, r)| extract_verified_prefix_png_from_snapshot(rp, r, cancel_bg.as_ref()));
-        (snap, png)
-    })
-    .await
-    .ok()?;
-    extract_partial_video_png_from_snapshot(snapshot, prefix_png, cancel).await
+    extract_partial_video_png_owned_cancellable(dest, Vec::new(), None, live_stats, cancel).await
 }
 
-/// Ownership-enforced, indexed variant of [`extract_partial_video_png`]:
-/// - Enforces Batch 2's `TrackOwnership` + `source_url` checks (never extracting
-///   thumbnails from foreign video IDs, locked tracks, or invalid explicit `temp_tracks`).
-/// - Reuses a pre-scanned [`ytdlp::DirTrackIndex`] so startup thumbnail extraction
-///   performs zero repeated directory scans.
-/// - Resolves the video track snapshot at most ONCE per attempt.
+/// Ownership-enforced partial video thumbnail extractor (zero directory scans):
+/// enforces explicit `temp_tracks` + `source_url` checks and resolves the snapshot once.
 pub async fn extract_partial_video_png_owned(
     dest: PathBuf,
     temp_tracks: Vec<String>,
-    temp_tracks_explicit: bool,
     source_url: Option<String>,
-    index: Option<Arc<ytdlp::DirTrackIndex>>,
     live_stats: Option<Arc<Stats>>,
 ) -> Option<Vec<u8>> {
-    extract_partial_video_png_owned_cancellable(
-        dest,
-        temp_tracks,
-        temp_tracks_explicit,
-        source_url,
-        index,
-        live_stats,
-        None,
-    )
-    .await
+    extract_partial_video_png_owned_cancellable(dest, temp_tracks, source_url, live_stats, None).await
 }
 
 /// Cancellable variant of [`extract_partial_video_png_owned`].
 pub async fn extract_partial_video_png_owned_cancellable(
     dest: PathBuf,
     temp_tracks: Vec<String>,
-    temp_tracks_explicit: bool,
     source_url: Option<String>,
-    index: Option<Arc<ytdlp::DirTrackIndex>>,
     live_stats: Option<Arc<Stats>>,
     cancel: Option<CancellationToken>,
 ) -> Option<Vec<u8>> {
@@ -650,18 +558,7 @@ pub async fn extract_partial_video_png_owned_cancellable(
         if cancel_bg.as_ref().is_some_and(CancellationToken::is_cancelled) {
             return (None, None);
         }
-        let ownership = if temp_tracks_explicit || !temp_tracks.is_empty() {
-            ytdlp::TrackOwnership::Explicit(&temp_tracks)
-        } else {
-            ytdlp::TrackOwnership::Legacy
-        };
-        let snap = resolve_video_snapshot_owned(
-            &dest,
-            ownership,
-            source_url.as_deref(),
-            index.as_deref(),
-            live_stats.as_ref(),
-        );
+        let snap = resolve_video_snapshot_owned(&dest, &temp_tracks, source_url.as_deref(), live_stats.as_ref());
         let png = snap
             .as_ref()
             .and_then(|(_, rp, _, r)| extract_verified_prefix_png_from_snapshot(rp, r, cancel_bg.as_ref()));
@@ -1548,10 +1445,14 @@ mod tests {
 
         // 3) Paused multi-track with ONLY audio downloaded (no verified video track) must NOT be treated as playable video.
         let dest_aud_only = tmp.path().join("AudioOnlyPaused.mp4");
-        let audio_track = tmp.path().join("AudioOnlyPaused.mp4.sdm-a-140.m4a");
+        let audio_track = tmp.path().join("AudioOnlyPaused.mp4.sdm-a.140.m4a");
         std::fs::write(&audio_track, vec![1u8; 128 * 1024]).unwrap();
-        assert!(!has_playable_paused_video(&dest_aud_only), "audio-only paused track must not count as playable video");
-        let resolved = resolve_preview_tracks(&dest_aud_only, None, None);
+        let owned_aud = vec!["AudioOnlyPaused.mp4.sdm-a.140.m4a".to_string()];
+        assert!(
+            !has_playable_paused_video_owned(&dest_aud_only, &owned_aud, None),
+            "audio-only paused track must not count as playable video"
+        );
+        let resolved = resolve_preview_tracks_owned(&dest_aud_only, &owned_aud, None, None, None);
         assert!(resolved.first().filter(|t| t.is_video).is_none());
     }
 
@@ -1876,14 +1777,11 @@ mod tests {
         }
 
         let t0 = std::time::Instant::now();
-        let idx = Arc::new(ytdlp::DirTrackIndex::scan(dl_dir));
-        for (dest, url) in &dests {
+        for (i, (dest, url)) in dests.iter().enumerate() {
             let _ = extract_partial_video_png_owned(
                 dest.clone(),
-                Vec::new(),
-                false,
+                vec![format!("paused_{i:02}.mp4.sdm-v.312.mp4")],
                 Some(url.clone()),
-                Some(Arc::clone(&idx)),
                 None,
             )
             .await;
@@ -1896,7 +1794,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn partial_video_thumbnail_enforces_ownership_and_reuses_dir_index() {
+    async fn partial_video_thumbnail_enforces_ownership() {
         let Some(ffmpeg) = find_ffmpeg() else { return };
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
@@ -1944,39 +1842,31 @@ mod tests {
         )
         .unwrap();
 
-        let idx = Arc::new(ytdlp::DirTrackIndex::scan(dir));
-
         // 1. Foreign video ID MUST return None (never leak another video's thumbnail!).
         let foreign = extract_partial_video_png_owned(
             dest.clone(),
-            Vec::new(),
-            false,
+            vec!["owned.mp4.sdm-v.312.mp4".into()],
             Some(url_b.into()),
-            Some(Arc::clone(&idx)),
             None,
         )
         .await;
         assert!(foreign.is_none(), "foreign video ID must not extract thumbnail");
 
-        // 2. Invalid explicit temp_tracks (filtered to empty with explicit=true) MUST return None!
-        let invalid_explicit = extract_partial_video_png_owned(
+        // 2. Empty or invalid explicit temp_tracks MUST NOT scan directories for unrecorded tracks!
+        let empty = extract_partial_video_png_owned(
             dest.clone(),
             Vec::new(),
-            true,
             Some(url_a.into()),
-            Some(Arc::clone(&idx)),
             None,
         )
         .await;
-        assert!(invalid_explicit.is_none(), "invalid explicit temp_tracks must not fall back to legacy discovery");
+        assert!(empty.is_none(), "empty temp_tracks must not scan directory for unrecorded tracks");
 
-        // 3. Matching owned video with shared DirTrackIndex extracts a valid 144x80 PNG.
+        // 3. Matching owned video extracts a valid 144x80 PNG.
         let valid = extract_partial_video_png_owned(
             dest,
             vec!["owned.mp4.sdm-v.312.mp4".into()],
-            true,
             Some(url_a.into()),
-            Some(Arc::clone(&idx)),
             None,
         )
         .await
@@ -2030,63 +1920,31 @@ mod tests {
         // 1a. Rejected / missing explicit temp track -> MUST reject bare `dest`.
         let rejected_explicit = vec!["unrelated.mp4.sdm-v.999.mp4".to_string()];
         assert!(
-            !has_playable_paused_video_owned(
-                &bare_dest,
-                ytdlp::TrackOwnership::Explicit(&rejected_explicit),
-                Some(url_yt),
-                None,
-            ),
+            !has_playable_paused_video_owned(&bare_dest, &rejected_explicit, Some(url_yt)),
             "rejected explicit temp track must not fall back to bare dest"
         );
         assert!(
-            resolve_preview_tracks_owned(
-                &bare_dest,
-                ytdlp::TrackOwnership::Explicit(&rejected_explicit),
-                Some(url_yt),
-                None,
-                None,
-            )
-            .is_empty(),
+            resolve_preview_tracks_owned(&bare_dest, &rejected_explicit, Some(url_yt), None, None).is_empty(),
             "playback resolver must not select bare dest for rejected explicit temp track"
         );
         assert!(
-            extract_partial_video_png_owned(
-                bare_dest.clone(),
-                rejected_explicit,
-                true,
-                Some(url_yt.into()),
-                None,
-                None,
-            )
-            .await
-            .is_none(),
+            extract_partial_video_png_owned(bare_dest.clone(), rejected_explicit, Some(url_yt.into()), None)
+                .await
+                .is_none(),
             "thumbnail extractor must reject bare dest for rejected explicit temp track"
         );
 
-        // 1b. Explicitly empty ownership (`temp_tracks_explicit = true, []`) -> MUST reject bare `dest`.
+        // 1b. Empty ownership with bare `dest` and NO `.part.json`/`.hls.json` -> MUST reject bare `dest`.
         assert!(
-            !has_playable_paused_video_owned(&bare_dest, ytdlp::TrackOwnership::Explicit(&[]), Some(url_yt), None),
-            "explicitly empty ownership must not fall back to bare dest"
+            !has_playable_paused_video_owned(&bare_dest, &[], Some(url_yt)),
+            "paused download must not treat bare dest without recovery metadata as owned"
         );
         assert!(
-            resolve_preview_tracks_owned(&bare_dest, ytdlp::TrackOwnership::Explicit(&[]), Some(url_yt), None, None)
-                .is_empty(),
-            "playback resolver must reject bare dest for explicitly empty ownership"
+            resolve_preview_tracks_owned(&bare_dest, &[], Some(url_yt), None, None).is_empty(),
+            "playback resolver must reject bare dest without recovery metadata"
         );
         assert!(
-            extract_partial_video_png_owned(bare_dest.clone(), Vec::new(), true, Some(url_yt.into()), None, None)
-                .await
-                .is_none(),
-            "thumbnail extractor must reject bare dest for explicitly empty ownership"
-        );
-
-        // 1c. Legacy ownership with bare `dest` and NO `.part.json`/`.hls.json` -> MUST also reject bare `dest`.
-        assert!(
-            !has_playable_paused_video_owned(&bare_dest, ytdlp::TrackOwnership::Legacy, Some(url_yt), None),
-            "legacy paused download must not treat bare dest without recovery metadata as owned"
-        );
-        assert!(
-            extract_partial_video_png_owned(bare_dest, Vec::new(), false, Some(url_yt.into()), None, None)
+            extract_partial_video_png_owned(bare_dest, Vec::new(), Some(url_yt.into()), None)
                 .await
                 .is_none(),
             "thumbnail extractor must reject bare dest without recovery metadata"
@@ -2102,24 +1960,16 @@ mod tests {
         )
         .unwrap();
         assert!(
-            has_playable_paused_video_owned(&single_dest, ytdlp::TrackOwnership::Legacy, Some(single_url), None),
+            has_playable_paused_video_owned(&single_dest, &[], Some(single_url)),
             "legitimate single-stream paused HTTP video must remain playable"
         );
         assert_eq!(
-            resolve_preview_tracks_owned(&single_dest, ytdlp::TrackOwnership::Legacy, Some(single_url), None, None)
-                .len(),
+            resolve_preview_tracks_owned(&single_dest, &[], Some(single_url), None, None).len(),
             1
         );
-        let single_png = extract_partial_video_png_owned(
-            single_dest,
-            Vec::new(),
-            false,
-            Some(single_url.into()),
-            None,
-            None,
-        )
-        .await
-        .expect("legitimate single-stream paused HTTP video must extract thumbnail");
+        let single_png = extract_partial_video_png_owned(single_dest, Vec::new(), Some(single_url.into()), None)
+            .await
+            .expect("legitimate single-stream paused HTTP video must extract thumbnail");
         let single_img = image::load_from_memory(&single_png).unwrap();
         assert_eq!((single_img.width(), single_img.height()), (144, 80));
 
@@ -2139,28 +1989,15 @@ mod tests {
             "multi_done_v.mp4.sdm-a.234.m4a".to_string(),
         ];
         assert!(
-            has_playable_paused_video_owned(&multi_dest, ytdlp::TrackOwnership::Explicit(&owned), Some(url_yt), None),
+            has_playable_paused_video_owned(&multi_dest, &owned, Some(url_yt)),
             "legitimate completed temporary video track must remain playable"
         );
-        let resolved = resolve_preview_tracks_owned(
-            &multi_dest,
-            ytdlp::TrackOwnership::Explicit(&owned),
-            Some(url_yt),
-            None,
-            None,
-        );
+        let resolved = resolve_preview_tracks_owned(&multi_dest, &owned, Some(url_yt), None, None);
         assert_eq!(resolved.len(), 2);
         assert!(resolved[0].is_video);
-        let multi_png = extract_partial_video_png_owned(
-            multi_dest,
-            owned,
-            true,
-            Some(url_yt.into()),
-            None,
-            None,
-        )
-        .await
-        .expect("legitimate completed temporary video track must extract thumbnail");
+        let multi_png = extract_partial_video_png_owned(multi_dest, owned, Some(url_yt.into()), None)
+            .await
+            .expect("legitimate completed temporary video track must extract thumbnail");
         let multi_img = image::load_from_memory(&multi_png).unwrap();
         assert_eq!((multi_img.width(), multi_img.height()), (144, 80));
     }
@@ -2182,7 +2019,7 @@ mod tests {
         .unwrap();
 
         // 1) Known-total Case 1: full 200 OK and mid-file 206 Range crossing chunk boundaries.
-        let tracks = resolve_preview_tracks(&path, None, None);
+        let tracks = resolve_preview_tracks_owned(&path, &[], None, None, None);
         assert_eq!(tracks.len(), 1);
         let cancel = CancellationToken::new();
         let srv = start_server(tracks, cancel.clone()).await.unwrap();
@@ -2228,7 +2065,7 @@ mod tests {
             stats: track_stats.clone(),
         }]);
         let dl_cancel = CancellationToken::new();
-        let hls_tracks = resolve_preview_tracks(&hls_path, Some(&stats), Some(&dl_cancel));
+        let hls_tracks = resolve_preview_tracks_owned(&hls_path, &[], None, Some(&stats), Some(&dl_cancel));
         assert_eq!(hls_tracks.len(), 1);
         let hls_cancel = CancellationToken::new();
         let hls_srv = start_server(hls_tracks, hls_cancel.clone()).await.unwrap();

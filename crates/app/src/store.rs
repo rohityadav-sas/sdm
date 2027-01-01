@@ -87,11 +87,10 @@ pub struct Saved {
     pub duration: Option<String>,
     #[serde(default)]
     pub quality: Option<String>,
-    /// Exact temporary track paths owned by this unfinished video download
-    /// (`None` = legacy record without stored ownership; `Some(vec![])` = explicitly
-    /// empty ownership list that must never fall back to legacy directory scans).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub temp_tracks: Option<Vec<String>>,
+    /// Exact temporary track filenames owned by this unfinished multi-track video download
+    /// (empty for single-stream or completed downloads).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub temp_tracks: Vec<String>,
 }
 
 fn tmp_path(path: &Path) -> PathBuf {

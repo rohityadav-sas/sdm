@@ -1,5 +1,12 @@
 # Changelog
 
+## v4.0.0
+
+- **Breaking — Removed pre-4.0 legacy compatibility**:
+  - Dropped legacy unrecorded track ownership (`TrackOwnership::Legacy`), directory-scanning fallback (`DirTrackIndex`, `discover_paused_tracks`), pre-3.0 `.sdm-v.<ext>` track adoption (`adopt_legacy_track`), empty legacy `.sdm-lock` cleanup, and tri-state `Option<Vec<String>>` track persistence. All multi-track downloads now use strict explicit `temp_tracks: Vec<String>` ownership with zero startup directory scans.
+- **Complete software-renderer dynamic text coverage**: Wrapped the remaining 6 dynamic `Text` declarations in `overlays.slint` (playlist numbered titles, audio/subtitle selection counts, and video-tools setup modal status/badge labels) with `Theme.paint(...)`.
+- **Win32 drag & Deno checksum hardening**: Unified `PointerExited` grab-state cleanup across all paths in `start_windows_nc_drag`, and tightened `parse_single_sha256` to require explicit `Algorithm : SHA256` in PowerShell Format-List files, reject conflicting duplicate hashes, and match strict BSD `SHA256 (...) =` / `SHA256 =` prefixes.
+
 ## v3.0.5
 
 - **Reliable Windows frameless drag & 8-edge resize**: Bypass `winit 0.30.13`'s broken Windows `drag_window()` / `drag_resize_window()` (which passed a stack pointer address instead of packed `MAKELPARAM(x, y)` and left `dragging` permanently stuck when a drag didn't enter `WM_EXITSIZEMOVE`) with direct Win32 `ReleaseCapture` + `PostMessageW(WM_NCLBUTTONDOWN, ...)` for both the main window and standalone Video Download Options window.

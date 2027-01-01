@@ -369,32 +369,51 @@ fn parse_single_sha256(body: &str) -> Option<String> {
     //      Algorithm : SHA256
     //      Hash      : <64-hex>
     //      Path      : ...
+    // Require an explicit `Algorithm : SHA256` and reject multiple conflicting hashes.
+    let mut ps_algo_sha256 = false;
     let mut ps_hash: Option<String> = None;
     for line in body.lines() {
         let trimmed = line.trim();
         if let Some((k, v)) = trimmed.split_once(':') {
             let key = k.trim();
             let val = v.trim();
-            if key.eq_ignore_ascii_case("algorithm") && !val.eq_ignore_ascii_case("sha256") {
-                return None;
-            }
-            if key.eq_ignore_ascii_case("hash") && is_sha256_hex(val) {
-                ps_hash = Some(val.to_ascii_lowercase());
+            if key.eq_ignore_ascii_case("algorithm") {
+                if !val.eq_ignore_ascii_case("sha256") {
+                    return None;
+                }
+                ps_algo_sha256 = true;
+            } else if key.eq_ignore_ascii_case("hash") {
+                if !is_sha256_hex(val) {
+                    return None;
+                }
+                let lower = val.to_ascii_lowercase();
+                if let Some(ref prev) = ps_hash
+                    && prev != &lower
+                {
+                    return None;
+                }
+                ps_hash = Some(lower);
             }
         }
     }
-    if ps_hash.is_some() {
-        return ps_hash;
+    if ps_algo_sha256 && let Some(hash) = ps_hash {
+        return Some(hash);
     }
-    // 3) BSD style (`SHA256 (filename) = <64-hex>`).
+    // 3) BSD style (`SHA256 (filename) = <64-hex>` or `SHA256 = <64-hex>`).
     for line in body.lines() {
         let trimmed = line.trim();
-        if let Some((lhs, rhs)) = trimmed.split_once('=')
-            && lhs.trim_start().to_ascii_uppercase().starts_with("SHA256")
-        {
-            let val = rhs.trim();
-            if is_sha256_hex(val) {
-                return Some(val.to_ascii_lowercase());
+        if let Some((lhs, rhs)) = trimmed.split_once('=') {
+            let lhs_trim = lhs.trim();
+            let is_bsd_sha256 = lhs_trim.eq_ignore_ascii_case("sha256")
+                || lhs_trim
+                    .get(..6)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("sha256"))
+                    && lhs_trim[6..].trim_start().starts_with('(');
+            if is_bsd_sha256 {
+                let val = rhs.trim();
+                if is_sha256_hex(val) {
+                    return Some(val.to_ascii_lowercase());
+                }
             }
         }
     }
@@ -1462,11 +1481,18 @@ mod tests {
             "\r\nAlgorithm : SHA256\r\nHash      : {upper}\r\nPath      : C:\\a\\deno\\deno\\target\\release\\deno-x86_64-pc-windows-msvc.zip\r\n\r\n"
         );
         assert_eq!(parse_single_sha256(&ps).as_deref(), Some(hash));
-        // PowerShell non-SHA256 algorithm must be rejected.
+        // PowerShell non-SHA256, missing Algorithm, or conflicting duplicate hashes must be rejected.
         let ps_md5 = format!("Algorithm : MD5\r\nHash      : {upper}\r\n");
         assert_eq!(parse_single_sha256(&ps_md5), None);
-        // BSD style.
+        let ps_no_algo = format!("Hash      : {upper}\r\n");
+        assert_eq!(parse_single_sha256(&ps_no_algo), None);
+        let other = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let ps_dup = format!("Algorithm : SHA256\r\nHash      : {upper}\r\nHash      : {other}\r\n");
+        assert_eq!(parse_single_sha256(&ps_dup), None);
+        // BSD style (strict `SHA256 (...) =` or `SHA256 =`).
         assert_eq!(parse_single_sha256(&format!("SHA256 (deno.zip) = {upper}\n")).as_deref(), Some(hash));
+        assert_eq!(parse_single_sha256(&format!("SHA256 = {upper}\n")).as_deref(), Some(hash));
+        assert_eq!(parse_single_sha256(&format!("SHA256SUM = {upper}\n")), None);
         // Invalid inputs.
         assert_eq!(parse_single_sha256("not a checksum"), None);
         assert_eq!(parse_single_sha256("deadbeef"), None);

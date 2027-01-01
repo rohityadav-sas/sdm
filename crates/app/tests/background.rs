@@ -195,7 +195,7 @@ fn background_downloads_bulk_actions_and_sparkline() {
                 video_prefs: None,
                 duration: None,
                 quality: None,
-                temp_tracks: None,
+                temp_tracks: Vec::new(),
             },
             store::Saved {
                 id: 2,
@@ -214,10 +214,10 @@ fn background_downloads_bulk_actions_and_sparkline() {
                 video_prefs: None,
                 duration: None,
                 quality: Some("1080p".into()),
-                temp_tracks: Some(vec![
+                temp_tracks: vec![
                     "yt_resume.mp4.sdm-v.312.mp4".into(),
                     "yt_resume.mp4.sdm-a.234.m4a".into(),
-                ]),
+                ],
             },
         ];
         store::save_history(&data3, &history).unwrap();
@@ -287,7 +287,7 @@ fn background_downloads_bulk_actions_and_sparkline() {
                 video_prefs: None,
                 duration: None,
                 quality: None,
-                temp_tracks: None,
+                temp_tracks: Vec::new(),
             }],
         )
         .unwrap();
@@ -362,7 +362,7 @@ fn background_downloads_bulk_actions_and_sparkline() {
                 video_prefs: None,
                 duration: None,
                 quality: Some("1080p".into()),
-                temp_tracks: Some(vec!["../outside.mp4".into(), "clip.mp4".into()]),
+                temp_tracks: vec!["../outside.mp4".into(), "clip.mp4".into()],
             }],
         )
         .unwrap();
@@ -477,7 +477,7 @@ fn background_downloads_bulk_actions_and_sparkline() {
                 video_prefs: None,
                 duration: None,
                 quality: None,
-                temp_tracks: None,
+                temp_tracks: Vec::new(),
             },
             store::Saved {
                 id: 51,
@@ -496,7 +496,7 @@ fn background_downloads_bulk_actions_and_sparkline() {
                 video_prefs: None,
                 duration: None,
                 quality: None,
-                temp_tracks: None,
+                temp_tracks: Vec::new(),
             },
             store::Saved {
                 id: 49,
@@ -515,7 +515,7 @@ fn background_downloads_bulk_actions_and_sparkline() {
                 video_prefs: None,
                 duration: None,
                 quality: None,
-                temp_tracks: None,
+                temp_tracks: Vec::new(),
             },
             store::Saved {
                 id: 48,
@@ -534,7 +534,7 @@ fn background_downloads_bulk_actions_and_sparkline() {
                 video_prefs: None,
                 duration: None,
                 quality: None,
-                temp_tracks: Some(vec!["../escape.mp4".into(), "bare_rejected.mp4.sdm-v.999.mp4".into()]),
+                temp_tracks: vec!["../escape.mp4".into(), "bare_rejected.mp4.sdm-v.999.mp4".into()],
             },
             store::Saved {
                 id: 47,
@@ -553,7 +553,7 @@ fn background_downloads_bulk_actions_and_sparkline() {
                 video_prefs: None,
                 duration: None,
                 quality: None,
-                temp_tracks: Some(Vec::new()),
+                temp_tracks: Vec::new(),
             },
         ];
         store::save_history(&data6, &history).unwrap();
@@ -668,7 +668,7 @@ fn background_downloads_bulk_actions_and_sparkline() {
                 video_prefs: None,
                 duration: Some("01:00".into()),
                 quality: Some("1080p".into()),
-                temp_tracks: None,
+                temp_tracks: Vec::new(),
             })
             .collect();
         store::save_history(&data7, &history).unwrap();

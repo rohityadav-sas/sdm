@@ -288,7 +288,7 @@ fn batch5_review_behavioral_regressions() {
                 video_prefs: None,
                 duration: None,
                 quality: None,
-                temp_tracks: None,
+                temp_tracks: Vec::new(),
             }],
         )
         .unwrap();
@@ -361,7 +361,7 @@ fn batch5_review_behavioral_regressions() {
                 video_prefs: None,
                 duration: None,
                 quality: None,
-                temp_tracks: None,
+                temp_tracks: Vec::new(),
             })
             .collect();
         store::save_history(&data, &history).unwrap();
@@ -447,7 +447,7 @@ fn batch5_review_behavioral_regressions() {
                 }),
                 duration: Some("01:00".into()),
                 quality: Some("1080p".into()),
-                temp_tracks: None,
+                temp_tracks: Vec::new(),
             })
             .collect();
         store::save_history(&data, &history).unwrap();
@@ -520,7 +520,7 @@ fn batch5_review_behavioral_regressions() {
                 }),
                 duration: Some("01:00".into()),
                 quality: Some("1080p".into()),
-                temp_tracks: None,
+                temp_tracks: Vec::new(),
             });
         }
         for id in (201..=206).rev() {
@@ -552,7 +552,7 @@ fn batch5_review_behavioral_regressions() {
                 }),
                 duration: Some("03:00".into()),
                 quality: None,
-                temp_tracks: None,
+                temp_tracks: Vec::new(),
             });
         }
         store::save_history(&data, &history).unwrap();
@@ -636,7 +636,7 @@ fn batch5_review_behavioral_regressions() {
                 }),
                 duration: Some("01:00".into()),
                 quality: Some("1080p".into()),
-                temp_tracks: None,
+                temp_tracks: Vec::new(),
             })
             .collect();
         store::save_history(&data, &history).unwrap();
@@ -750,7 +750,7 @@ fn batch5_review_behavioral_regressions() {
                 }),
                 duration: Some("01:00".into()),
                 quality: Some("1080p".into()),
-                temp_tracks: None,
+                temp_tracks: Vec::new(),
             })
             .collect();
         store::save_history(&data, &history).unwrap();
@@ -865,7 +865,7 @@ fn batch5_review_behavioral_regressions() {
                     }),
                     duration: None,
                     quality: None,
-                    temp_tracks: None,
+                    temp_tracks: Vec::new(),
                 }],
             )
             .unwrap();
@@ -944,7 +944,7 @@ fn batch5_review_behavioral_regressions() {
             video_prefs: None,
             duration: None,
             quality: None,
-            temp_tracks: None,
+            temp_tracks: Vec::new(),
         };
         store::save_history(
             &data,

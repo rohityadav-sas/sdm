@@ -220,11 +220,9 @@ struct Item {
     remote_thumb_failed: bool,
     /// True once verified playable video bytes exist at byte 0 (so the hover play button only appears when playable).
     playable_prefix: bool,
-    /// Validated destination-relative temporary track filenames owned by this item.
+    /// Destination-relative temporary track filenames owned by this item (empty for
+    /// single-stream or completed downloads).
     temp_tracks: Vec<String>,
-    /// True when `temp_tracks` came from an explicit stored/runtime list (even if every
-    /// persisted entry was invalid and filtered out), preventing fallback to legacy scans.
-    temp_tracks_explicit: bool,
     /// Monotonic per-item mutation generation used to reject stale async startup reconciliation updates.
     reconcile_gen: u64,
     /// True once startup disk reconciliation (or live download activity) has finalized this item's state.
@@ -250,14 +248,6 @@ struct Item {
 }
 
 impl Item {
-    fn track_ownership(&self) -> ytdlp::TrackOwnership<'_> {
-        if self.temp_tracks_explicit || !self.temp_tracks.is_empty() {
-            ytdlp::TrackOwnership::Explicit(&self.temp_tracks)
-        } else {
-            ytdlp::TrackOwnership::Legacy
-        }
-    }
-
     fn job(&self) -> Option<&Job> {
         match &self.state {
             State::Running(j) => Some(j),
@@ -381,7 +371,6 @@ impl Item {
             self.path = Some(info.path.clone());
             // Destination changed (e.g. `.mp4` -> `.mkv` container switch): drop stale old-dest names.
             self.temp_tracks.clear();
-            self.temp_tracks_explicit = false;
         }
         if let Some(t) = s.total() {
             self.total = t;
@@ -401,14 +390,12 @@ impl Item {
                 }
                 if !next_owned.is_empty() {
                     self.temp_tracks = next_owned;
-                    self.temp_tracks_explicit = true;
                 } else if live_tracks.len() == 1 && live_tracks[0].path == *dest {
                     // Authoritative single-stream transition at the same destination:
                     // clear obsolete multi-track ownership so destination-level recovery
                     // metadata (`.part.json`/`.hls.json`) drives pause, restart, preview,
                     // stale history reconciliation, and thumbnail regeneration.
                     self.temp_tracks.clear();
-                    self.temp_tracks_explicit = false;
                 }
             }
         }
@@ -626,38 +613,16 @@ impl Item {
             duration: (!self.duration.is_empty()).then(|| self.duration.clone()),
             quality: (!self.quality.is_empty()).then(|| self.quality.clone()),
             temp_tracks: if matches!(self.state, State::Done { .. }) {
-                None
-            } else if self.temp_tracks_explicit || !self.temp_tracks.is_empty() {
-                Some(self.temp_tracks.clone())
+                Vec::new()
             } else {
-                None
+                self.temp_tracks.clone()
             },
         }
     }
 
     fn from_saved(s: Saved) -> Self {
         let path = s.path.map(PathBuf::from);
-        let temp_tracks_explicit = !s.complete && s.temp_tracks.is_some();
-        let temp_tracks = if s.complete {
-            Vec::new()
-        } else if let Some(raw_tracks) = s.temp_tracks
-            && let Some(ref dest) = path
-            && let Some(parent) = dest.parent()
-        {
-            raw_tracks
-                .into_iter()
-                .filter_map(|raw| {
-                    let p = PathBuf::from(&raw);
-                    if p.is_absolute() {
-                        ytdlp::owned_temp_track_name(dest, &p)
-                    } else {
-                        ytdlp::owned_temp_track_name(dest, &parent.join(&raw))
-                    }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let temp_tracks = if s.complete { Vec::new() } else { s.temp_tracks };
         let reconciled = s.complete || path.is_none();
         Item {
             id: s.id,
@@ -678,7 +643,6 @@ impl Item {
             remote_thumb_failed: false,
             playable_prefix: false,
             temp_tracks,
-            temp_tracks_explicit,
             reconcile_gen: 0,
             reconciled,
             thumb_gen: 0,
@@ -743,19 +707,8 @@ struct StartupReconcileTarget {
     path: PathBuf,
     url: String,
     temp_tracks: Vec<String>,
-    temp_tracks_explicit: bool,
     is_video: bool,
     is_media_download: bool,
-}
-
-impl StartupReconcileTarget {
-    fn ownership(&self) -> ytdlp::TrackOwnership<'_> {
-        if self.temp_tracks_explicit || !self.temp_tracks.is_empty() {
-            ytdlp::TrackOwnership::Explicit(&self.temp_tracks)
-        } else {
-            ytdlp::TrackOwnership::Legacy
-        }
-    }
 }
 
 struct StartupReconcileUpdate {
@@ -778,9 +731,8 @@ fn collect_startup_reconcile_targets(items: &[Item]) -> Vec<StartupReconcileTarg
                 path,
                 url: it.url.clone(),
                 temp_tracks: it.temp_tracks.clone(),
-                temp_tracks_explicit: it.temp_tracks_explicit,
                 is_video: it.file_kind() == FileKind::Video,
-                is_media_download: it.video_quality.is_some() || it.temp_tracks_explicit || !it.temp_tracks.is_empty(),
+                is_media_download: it.video_quality.is_some() || !it.temp_tracks.is_empty(),
             })
         })
         .collect()
@@ -799,31 +751,17 @@ fn collect_startup_reconcile_targets_for_ids(items: &[Item], ids: &[i32]) -> Vec
                 path,
                 url: it.url.clone(),
                 temp_tracks: it.temp_tracks.clone(),
-                temp_tracks_explicit: it.temp_tracks_explicit,
                 is_video: it.file_kind() == FileKind::Video,
-                is_media_download: it.video_quality.is_some() || it.temp_tracks_explicit || !it.temp_tracks.is_empty(),
+                is_media_download: it.video_quality.is_some() || !it.temp_tracks.is_empty(),
             })
         })
         .collect()
 }
 
-fn run_startup_reconcile_with_indexes(
-    targets: Vec<StartupReconcileTarget>,
-    dir_indexes: &mut HashMap<PathBuf, Arc<ytdlp::DirTrackIndex>>,
-) -> Vec<StartupReconcileUpdate> {
+fn run_startup_reconcile(targets: Vec<StartupReconcileTarget>) -> Vec<StartupReconcileUpdate> {
     let mut out = Vec::with_capacity(targets.len());
     for t in targets {
-        let ownership = t.ownership();
-        let need_dir_index = matches!(ownership, ytdlp::TrackOwnership::Legacy) && (t.is_video || t.is_media_download);
-        let dir_key = if need_dir_index { t.path.parent().map(std::path::Path::to_path_buf) } else { None };
-        if let Some(ref parent) = dir_key {
-            dir_indexes
-                .entry(parent.clone())
-                .or_insert_with(|| Arc::new(ytdlp::DirTrackIndex::scan(parent)));
-        }
-        let dir_index = dir_key.as_ref().and_then(|k| dir_indexes.get(k)).map(Arc::as_ref);
-
-        let dest_progress = if !matches!(ownership, ytdlp::TrackOwnership::Legacy)
+        let dest_progress = if !t.temp_tracks.is_empty()
             || ytdlp::dest_metadata_contradicts(&t.path, Some(&t.url))
         {
             None
@@ -834,14 +772,14 @@ fn run_startup_reconcile_with_indexes(
         };
         let progress = dest_progress.or_else(|| {
             if t.is_video || t.is_media_download {
-                ytdlp::saved_multi_track_progress_indexed(&t.path, ownership, Some(&t.url), dir_index)
+                ytdlp::saved_multi_track_progress(&t.path, &t.temp_tracks, Some(&t.url))
             } else {
                 None
             }
         });
 
         let playable_prefix = if t.is_video {
-            preview::has_playable_paused_video_owned(&t.path, ownership, Some(&t.url), dir_index)
+            preview::has_playable_paused_video_owned(&t.path, &t.temp_tracks, Some(&t.url))
         } else {
             false
         };
@@ -854,11 +792,6 @@ fn run_startup_reconcile_with_indexes(
         });
     }
     out
-}
-
-fn run_startup_reconcile(targets: Vec<StartupReconcileTarget>) -> Vec<StartupReconcileUpdate> {
-    let mut dir_indexes: HashMap<PathBuf, Arc<ytdlp::DirTrackIndex>> = HashMap::new();
-    run_startup_reconcile_with_indexes(targets, &mut dir_indexes)
 }
 
 fn apply_startup_reconcile_to_item(it: &mut Item, upd: &StartupReconcileUpdate) -> (bool, bool) {
@@ -1528,24 +1461,24 @@ fn start_windows_nc_drag(
         fn ReleaseCapture() -> i32;
         fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
     }
-    let Ok(handle) = win.window_handle() else { return };
-    let RawWindowHandle::Win32(h) = handle.as_raw() else { return };
-    let hwnd = h.hwnd.get();
-    unsafe {
-        if GetKeyState(VK_LBUTTON) >= 0 {
-            let _ = slint::invoke_from_event_loop(clear_slint_press);
-            return;
+    let mut post_ok = false;
+    if let Ok(handle) = win.window_handle()
+        && let RawWindowHandle::Win32(h) = handle.as_raw()
+    {
+        let hwnd = h.hwnd.get();
+        unsafe {
+            let mut pt = Point { x: 0, y: 0 };
+            if GetKeyState(VK_LBUTTON) < 0 && GetCursorPos(&mut pt) != 0 {
+                let lparam = (((pt.y as u16) as usize) << 16 | ((pt.x as u16) as usize)) as isize;
+                let _ = ReleaseCapture();
+                post_ok = PostMessageW(hwnd, WM_NCLBUTTONDOWN, hit_test, lparam) != 0;
+            }
         }
-        let mut pt = Point { x: 0, y: 0 };
-        if GetCursorPos(&mut pt) == 0 {
-            return;
-        }
-        let lparam = (((pt.y as u16) as usize) << 16 | ((pt.x as u16) as usize)) as isize;
-        ReleaseCapture();
-        PostMessageW(hwnd, WM_NCLBUTTONDOWN, hit_test, lparam);
     }
-    // Windows's modal move/resize loop swallows the matching WM_LBUTTONUP, so clear
-    // Slint's TouchArea grab state cleanly outside the current pointer-event dispatch.
+    let _ = post_ok;
+    // Windows's modal move/resize loop swallows the matching WM_LBUTTONUP (and any
+    // early bail-out above still leaves Slint's TouchArea pressed), so always clear
+    // Slint's grab state cleanly outside the current pointer-event dispatch.
     let _ = slint::invoke_from_event_loop(clear_slint_press);
 }
 
@@ -2519,7 +2452,6 @@ struct MediaJob {
     dest: Option<PathBuf>,
     url: String,
     temp_tracks: Vec<String>,
-    temp_tracks_explicit: bool,
     thumb_url: Option<String>,
     allow_partial_video: bool,
     need_thumb: bool,
@@ -2544,7 +2476,6 @@ async fn load_or_fetch_row_media_uncached(
     thumbs_dir: PathBuf,
     job: MediaJob,
     completed_file: bool,
-    dir_index: Option<Arc<ytdlp::DirTrackIndex>>,
 ) -> RowMediaUpdate {
     let id = job.id;
     let thumb_gen = job.thumb_gen;
@@ -2606,9 +2537,7 @@ async fn load_or_fetch_row_media_uncached(
             if let Some(png) = preview::extract_partial_video_png_owned_cancellable(
                 pp,
                 job.temp_tracks,
-                job.temp_tracks_explicit,
                 Some(job.url),
-                dir_index,
                 None,
                 Some(g.cancel.clone()),
             )
@@ -2700,9 +2629,8 @@ fn merge_media_job(existing: &mut MediaJob, incoming: MediaJob) {
     if incoming.thumb_url.is_some() {
         existing.thumb_url = incoming.thumb_url;
     }
-    if !incoming.temp_tracks.is_empty() || incoming.temp_tracks_explicit {
+    if !incoming.temp_tracks.is_empty() {
         existing.temp_tracks = incoming.temp_tracks;
-        existing.temp_tracks_explicit = incoming.temp_tracks_explicit;
     }
 }
 
@@ -2721,8 +2649,6 @@ struct MediaQueueState {
     deferred: HashMap<(i32, u64), MediaJob>,
     next_seq: u64,
     next_ver: u64,
-    /// Cached legacy folder scans shared across paused-video thumbnail jobs.
-    dir_indexes: HashMap<PathBuf, Arc<ytdlp::DirTrackIndex>>,
     /// Latest viewport/page/collapsed priority snapshot so newly enqueued jobs inherit it.
     latest_priorities: Option<HashMap<i32, (u8, u32)>>,
     started: bool,
@@ -2980,18 +2906,12 @@ impl MediaScheduler {
         sem: Arc<tokio::sync::Semaphore>,
         thumbs_dir: PathBuf,
         jobs: Vec<MediaJob>,
-        pre_indexes: Option<Arc<HashMap<PathBuf, Arc<ytdlp::DirTrackIndex>>>>,
     ) {
-        if jobs.is_empty() && pre_indexes.is_none() {
+        if jobs.is_empty() {
             return;
         }
         let (start_workers, wake_cache, wake_slow) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ref pre) = pre_indexes {
-                for (dir, idx) in pre.iter() {
-                    st.dir_indexes.entry(dir.clone()).or_insert_with(|| Arc::clone(idx));
-                }
-            }
             for mut job in jobs {
                 if !job.gate.is_live() {
                     continue;
@@ -3218,37 +3138,13 @@ impl MediaScheduler {
                     let mut remote_failed = false;
 
                     if job.gate.is_live() {
-                        let state_dir = Arc::clone(&state);
                         let prep = tokio::task::spawn_blocking(move || {
                             let completed_file = job.is_done && job.dest.as_deref().is_some_and(|p| p.is_file());
-                            let dir_index = if job.need_thumb
-                                && job.kind == FileKind::Video
-                                && !job.is_done
-                                && job.allow_partial_video
-                                && !job.temp_tracks_explicit
-                                && job.temp_tracks.is_empty()
-                                && let Some(parent) = job.dest.as_deref().and_then(std::path::Path::parent)
-                            {
-                                let existing = {
-                                    let st = state_dir.lock().unwrap_or_else(|e| e.into_inner());
-                                    st.dir_indexes.get(parent).cloned()
-                                };
-                                Some(existing.unwrap_or_else(|| {
-                                    let scanned = Arc::new(ytdlp::DirTrackIndex::scan(parent));
-                                    let mut st = state_dir.lock().unwrap_or_else(|e| e.into_inner());
-                                    st.dir_indexes
-                                        .entry(parent.to_path_buf())
-                                        .or_insert_with(|| Arc::clone(&scanned))
-                                        .clone()
-                                }))
-                            } else {
-                                None
-                            };
-                            (job, completed_file, dir_index)
+                            (job, completed_file)
                         })
                         .await;
 
-                        if let Ok((job, completed_file, dir_index)) = prep {
+                        if let Ok((job, completed_file)) = prep {
                             let has_source = job.thumb_url.as_deref().is_some_and(|u| !u.trim().is_empty())
                                 || completed_file
                                 || (job.kind == FileKind::Video
@@ -3261,7 +3157,6 @@ impl MediaScheduler {
                                     thumbs_dir.clone(),
                                     job,
                                     completed_file,
-                                    dir_index,
                                 )
                                 .await;
                                 got_thumb = upd.thumb.is_some();
@@ -4027,7 +3922,6 @@ impl Ctl {
                 dest: it.path.clone(),
                 url: it.url.clone(),
                 temp_tracks: it.temp_tracks.clone(),
-                temp_tracks_explicit: it.temp_tracks_explicit,
                 thumb_url,
                 allow_partial_video,
                 need_thumb,
@@ -4047,7 +3941,6 @@ impl Ctl {
             self.media_sem.clone(),
             self.cfg.data_dir.join("thumbs"),
             jobs,
-            None,
         );
     }
 
@@ -4094,47 +3987,19 @@ impl Ctl {
         });
     }
 
-    /// Combined startup reconciliation + media loading: scans each unique legacy folder
-    /// at most ONCE and shares the resulting [`ytdlp::DirTrackIndex`] across both
-    /// progress/preview reconciliation and startup paused-video thumbnail extraction.
+    /// Launch startup progress reconciliation and row media loading concurrently (zero directory scans).
     fn spawn_startup_reconcile_and_media(&self) {
         let targets = collect_startup_reconcile_targets(&self.items);
         let ids: Vec<i32> = self.items.iter().map(|it| it.id).collect();
         let media_jobs = self.collect_media_jobs_for_ids(&ids);
-        if targets.is_empty() {
-            self.media_scheduler.enqueue(
-                &self.rt,
-                self.client.clone(),
-                self.media_sem.clone(),
-                self.cfg.data_dir.join("thumbs"),
-                media_jobs,
-                None,
-            );
-            return;
-        }
-        let rt = self.rt.clone();
-        let client = self.client.clone();
-        let sem = self.media_sem.clone();
-        let scheduler = self.media_scheduler.clone();
-        let thumbs_dir = self.cfg.data_dir.join("thumbs");
-        self.rt.spawn(async move {
-            let (updates, shared_indexes) = tokio::task::spawn_blocking(move || {
-                let mut indexes: HashMap<PathBuf, Arc<ytdlp::DirTrackIndex>> = HashMap::new();
-                let updates = run_startup_reconcile_with_indexes(targets, &mut indexes);
-                (updates, Arc::new(indexes))
-            })
-            .await
-            .unwrap_or_else(|_| (Vec::new(), Arc::new(HashMap::new())));
-
-            if !updates.is_empty() {
-                let _ = slint::invoke_from_event_loop(move || {
-                    with_ctl(move |ctl| ctl.apply_startup_reconcile(updates));
-                });
-            }
-            if !media_jobs.is_empty() {
-                scheduler.enqueue(&rt, client, sem, thumbs_dir, media_jobs, Some(shared_indexes));
-            }
-        });
+        self.media_scheduler.enqueue(
+            &self.rt,
+            self.client.clone(),
+            self.media_sem.clone(),
+            self.cfg.data_dir.join("thumbs"),
+            media_jobs,
+        );
+        self.spawn_startup_reconcile_targets(targets);
     }
 
     fn spawn_startup_reconcile_for_ids(&self, ids: &[i32]) {
@@ -4460,7 +4325,6 @@ impl Ctl {
                 it.approx = false;
                 it.headers.clear(); // cookies are only needed to resume
                 it.temp_tracks.clear();
-                it.temp_tracks_explicit = false;
                 finished = Some(it.name.clone());
                 State::Done { at: now_secs() }
             }
@@ -4470,7 +4334,7 @@ impl Ctl {
                 }
                 it.playable_prefix = is_video_kind
                     && it.path.as_deref().is_some_and(|p| {
-                        preview::has_playable_paused_video_owned(p, it.track_ownership(), Some(&it.url), None)
+                        preview::has_playable_paused_video_owned(p, &it.temp_tracks, Some(&it.url))
                     });
                 State::Queued
             }
@@ -4482,7 +4346,7 @@ impl Ctl {
                 }
                 it.playable_prefix = is_video_kind
                     && it.path.as_deref().is_some_and(|p| {
-                        preview::has_playable_paused_video_owned(p, it.track_ownership(), Some(&it.url), None)
+                        preview::has_playable_paused_video_owned(p, &it.temp_tracks, Some(&it.url))
                     });
                 State::Paused
             }
@@ -4779,7 +4643,6 @@ impl Ctl {
             remote_thumb_failed: false,
             playable_prefix: false,
             temp_tracks: Vec::new(),
-            temp_tracks_explicit: false,
             reconcile_gen: 0,
             reconciled: true,
             thumb_gen,
@@ -5761,7 +5624,6 @@ impl Ctl {
                         remote_thumb_failed: false,
                         playable_prefix: false,
                         temp_tracks: Vec::new(),
-                        temp_tracks_explicit: false,
                         reconcile_gen: 0,
                         reconciled: true,
                         thumb_gen,
@@ -5909,13 +5771,7 @@ impl Ctl {
             if self.items[i].video_format.as_deref() != Some(format_expr.as_str()) {
                 if let Some(old_path) = self.items[i].path.take() {
                     let owned = std::mem::take(&mut self.items[i].temp_tracks);
-                    let was_explicit = std::mem::replace(&mut self.items[i].temp_tracks_explicit, false);
-                    let ownership = if was_explicit || !owned.is_empty() {
-                        ytdlp::TrackOwnership::Explicit(&owned)
-                    } else {
-                        ytdlp::TrackOwnership::Legacy
-                    };
-                    ytdlp::cleanup_with_ownership(&old_path, ownership, Some(&self.items[i].url));
+                    ytdlp::cleanup_owned_for_url(&old_path, &owned, Some(&self.items[i].url));
                 }
                 self.items[i].done = 0;
                 self.items[i].total = 0;
@@ -5967,7 +5823,6 @@ impl Ctl {
             remote_thumb_failed: false,
             playable_prefix: false,
             temp_tracks: Vec::new(),
-            temp_tracks_explicit: false,
             reconcile_gen: 0,
             reconciled: true,
             thumb_gen,
@@ -6205,7 +6060,6 @@ impl Ctl {
             State::Running(job) => {
                 job.cancel.cancel();
                 let mut owned = it.temp_tracks;
-                let was_explicit = it.temp_tracks_explicit;
                 let url = it.url;
                 let old_path = it.path;
                 self.rt.spawn(async move {
@@ -6222,13 +6076,8 @@ impl Ctl {
                                 owned.push(fname);
                             }
                         }
-                        let ownership = if was_explicit || !owned.is_empty() {
-                            ytdlp::TrackOwnership::Explicit(&owned)
-                        } else {
-                            ytdlp::TrackOwnership::Legacy
-                        };
                         if is_video {
-                            ytdlp::cleanup_with_ownership(p, ownership, Some(&url));
+                            ytdlp::cleanup_owned_for_url(p, &owned, Some(&url));
                         } else {
                             engine::discard_for_url(p, &url);
                         }
@@ -6236,13 +6085,8 @@ impl Ctl {
                     if let (Some(old_p), Some(new_p)) = (&old_path, &latest)
                         && old_p != new_p
                     {
-                        let ownership = if was_explicit || !owned.is_empty() {
-                            ytdlp::TrackOwnership::Explicit(&owned)
-                        } else {
-                            ytdlp::TrackOwnership::Legacy
-                        };
                         if is_video {
-                            ytdlp::cleanup_with_ownership(old_p, ownership, Some(&url));
+                            ytdlp::cleanup_owned_for_url(old_p, &owned, Some(&url));
                         } else {
                             engine::discard_for_url(old_p, &url);
                         }
@@ -6271,16 +6115,10 @@ impl Ctl {
             _ => {
                 if let Some(p) = it.path {
                     let temp_tracks = it.temp_tracks;
-                    let temp_tracks_explicit = it.temp_tracks_explicit;
                     let url = it.url;
                     self.rt.spawn_blocking(move || {
-                        let ownership = if temp_tracks_explicit || !temp_tracks.is_empty() {
-                            ytdlp::TrackOwnership::Explicit(&temp_tracks)
-                        } else {
-                            ytdlp::TrackOwnership::Legacy
-                        };
                         if is_video {
-                            ytdlp::cleanup_with_ownership(&p, ownership, Some(&url));
+                            ytdlp::cleanup_owned_for_url(&p, &temp_tracks, Some(&url));
                         } else {
                             engine::discard_for_url(&p, &url);
                         }
@@ -6420,7 +6258,6 @@ impl Ctl {
                 State::Running(job) => {
                     job.cancel.cancel();
                     let mut owned = it.temp_tracks;
-                    let was_explicit = it.temp_tracks_explicit;
                     let url = it.url;
                     let old_path = it.path;
                     self.rt.spawn(async move {
@@ -6435,13 +6272,8 @@ impl Ctl {
                                     owned.push(fname);
                                 }
                             }
-                            let ownership = if was_explicit || !owned.is_empty() {
-                                ytdlp::TrackOwnership::Explicit(&owned)
-                            } else {
-                                ytdlp::TrackOwnership::Legacy
-                            };
                             if is_video {
-                                ytdlp::cleanup_with_ownership(p, ownership, Some(&url));
+                                ytdlp::cleanup_owned_for_url(p, &owned, Some(&url));
                             } else {
                                 engine::discard_for_url(p, &url);
                             }
@@ -6449,13 +6281,8 @@ impl Ctl {
                         if let (Some(old_p), Some(new_p)) = (&old_path, &latest)
                             && old_p != new_p
                         {
-                            let ownership = if was_explicit || !owned.is_empty() {
-                                ytdlp::TrackOwnership::Explicit(&owned)
-                            } else {
-                                ytdlp::TrackOwnership::Legacy
-                            };
                             if is_video {
-                                ytdlp::cleanup_with_ownership(old_p, ownership, Some(&url));
+                                ytdlp::cleanup_owned_for_url(old_p, &owned, Some(&url));
                             } else {
                                 engine::discard_for_url(old_p, &url);
                             }
@@ -6472,7 +6299,7 @@ impl Ctl {
                 }
                 _ => {
                     if let Some(p) = it.path {
-                        inactive_cleanups.push((p, is_video, it.temp_tracks, it.temp_tracks_explicit, it.url));
+                        inactive_cleanups.push((p, is_video, it.temp_tracks, it.url));
                     }
                 }
             }
@@ -6489,14 +6316,9 @@ impl Ctl {
                         deleted += 1;
                     }
                 }
-                for (p, is_video, temp_tracks, temp_tracks_explicit, url) in inactive_cleanups {
-                    let ownership = if temp_tracks_explicit || !temp_tracks.is_empty() {
-                        ytdlp::TrackOwnership::Explicit(&temp_tracks)
-                    } else {
-                        ytdlp::TrackOwnership::Legacy
-                    };
+                for (p, is_video, temp_tracks, url) in inactive_cleanups {
                     if is_video {
-                        ytdlp::cleanup_with_ownership(&p, ownership, Some(&url));
+                        ytdlp::cleanup_owned_for_url(&p, &temp_tracks, Some(&url));
                     } else {
                         engine::discard_for_url(&p, &url);
                     }
@@ -6590,7 +6412,7 @@ impl Ctl {
         };
         let tracks = preview::resolve_preview_tracks_owned(
             &dest,
-            it.track_ownership(),
+            &it.temp_tracks,
             Some(&it.url),
             live_stats.as_ref(),
             dl_cancel.as_ref(),
@@ -7012,7 +6834,6 @@ impl Ctl {
                 it.done = it.total;
                 it.headers.clear();
                 it.temp_tracks.clear();
-                it.temp_tracks_explicit = false;
                 it.state = State::Done { at: now_secs() };
             }
         }
@@ -7968,7 +7789,6 @@ mod tests {
             remote_thumb_failed: false,
             playable_prefix: false,
             temp_tracks: Vec::new(),
-            temp_tracks_explicit: false,
             reconcile_gen: 0,
             reconciled: true,
             thumb_gen: 0,
@@ -8160,7 +7980,7 @@ mod tests {
             video_prefs: None,
             duration: None,
             quality: None,
-            temp_tracks: None,
+            temp_tracks: Vec::new(),
         };
         let mut it = Item::from_saved(saved.clone());
         // Startup `from_saved` performs zero synchronous disk I/O.
@@ -8267,12 +8087,15 @@ mod tests {
             video_prefs: None,
             duration: None,
             quality: None,
-            temp_tracks: None,
+            temp_tracks: Vec::new(),
         };
 
+        let mut vid_saved = mk_saved(2, "clip.mp4", &vid_dest, true);
+        vid_saved.url = "https://www.youtube.com/watch?v=vid00000001".into();
+        vid_saved.temp_tracks = vec!["clip.mp4.sdm-v.312.mp4".into()];
         let mut items = vec![
             Item::from_saved(mk_saved(1, "archive.zip", &zip_dest, false)),
-            Item::from_saved(mk_saved(2, "clip.mp4", &vid_dest, true)),
+            Item::from_saved(vid_saved),
         ];
         let targets = collect_startup_reconcile_targets(&items);
         assert!(!targets[0].is_video, "non-video archive must skip preview discovery");
@@ -8342,7 +8165,7 @@ mod tests {
         yt_saved.url = "https://www.youtube.com/watch?v=123456789ab".into();
         yt_saved.total = 0;
         yt_saved.done = 0;
-        yt_saved.temp_tracks = Some(vec!["yt_multi.mp4.sdm-v.312.mp4".into(), "yt_multi.mp4.sdm-a.234.m4a".into()]);
+        yt_saved.temp_tracks = vec!["yt_multi.mp4.sdm-v.312.mp4".into(), "yt_multi.mp4.sdm-a.234.m4a".into()];
         let mut yt_item = Item::from_saved(yt_saved);
         assert!(!yt_item.reconciled);
         let yt_updates = run_startup_reconcile(collect_startup_reconcile_targets(std::slice::from_ref(&yt_item)));
@@ -8370,6 +8193,7 @@ mod tests {
         wrong_vid_saved.url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into();
         wrong_vid_saved.total = 640 * 1024;
         wrong_vid_saved.done = 0;
+        wrong_vid_saved.temp_tracks = vec!["yt_multi.mp4.sdm-v.312.mp4".into(), "yt_multi.mp4.sdm-a.234.m4a".into()];
         let mut wrong_vid_item = Item::from_saved(wrong_vid_saved);
         let wv_updates = run_startup_reconcile(collect_startup_reconcile_targets(std::slice::from_ref(&wrong_vid_item)));
         apply_startup_reconcile_to_item(&mut wrong_vid_item, &wv_updates[0]);
@@ -8378,7 +8202,7 @@ mod tests {
         assert!(
             preview::resolve_preview_tracks_owned(
                 &yt_dest,
-                wrong_vid_item.track_ownership(),
+                &wrong_vid_item.temp_tracks,
                 Some(&wrong_vid_item.url),
                 None,
                 None,
@@ -8387,25 +8211,23 @@ mod tests {
             "foreign video ID must not return foreign tracks to preview playback"
         );
 
-        // Ownership consistency #2: invalid explicit `temp_tracks` filtered to empty MUST NOT fall back to legacy discovery,
-        // AND must persist that explicit empty ownership across save -> reload -> remove!
+        // Ownership consistency #2: invalid explicit `temp_tracks` must NEVER touch unowned tracks
+        // and must survive save -> reload -> remove with all unowned files intact!
         let mut invalid_explicit_saved = mk_saved(6, "yt_multi.mp4", &yt_dest, true);
         invalid_explicit_saved.url = "https://www.youtube.com/watch?v=123456789ab".into();
         invalid_explicit_saved.total = 640 * 1024;
         invalid_explicit_saved.done = 0;
-        invalid_explicit_saved.temp_tracks = Some(vec!["../outside.mp4".into(), "yt_multi.mp4".into()]);
+        invalid_explicit_saved.temp_tracks = vec!["../outside.mp4".into(), "yt_multi.mp4".into()];
         let mut invalid_explicit_item = Item::from_saved(invalid_explicit_saved);
-        assert!(invalid_explicit_item.temp_tracks_explicit);
-        assert!(invalid_explicit_item.temp_tracks.is_empty());
         let ie_updates =
             run_startup_reconcile(collect_startup_reconcile_targets(std::slice::from_ref(&invalid_explicit_item)));
         apply_startup_reconcile_to_item(&mut invalid_explicit_item, &ie_updates[0]);
-        assert_eq!(invalid_explicit_item.done, 0, "invalid explicit temp_tracks must not fall back to legacy tracks");
+        assert_eq!(invalid_explicit_item.done, 0, "invalid explicit temp_tracks must not restore unowned tracks");
         assert!(!invalid_explicit_item.playable_prefix, "invalid explicit temp_tracks must not enable preview");
         assert!(
             preview::resolve_preview_tracks_owned(
                 &yt_dest,
-                invalid_explicit_item.track_ownership(),
+                &invalid_explicit_item.temp_tracks,
                 Some(&invalid_explicit_item.url),
                 None,
                 None,
@@ -8414,18 +8236,16 @@ mod tests {
             "invalid explicit temp_tracks must not resolve tracks for playback"
         );
 
-        // Save -> JSON round-trip -> restart -> verify still Explicit([]) -> remove -> unowned tracks survive!
+        // Save -> JSON round-trip -> restart -> remove -> unowned tracks survive!
         let serialized = serde_json::to_vec(&invalid_explicit_item.saved()).unwrap();
         let reloaded_saved: Saved = serde_json::from_slice(&serialized).unwrap();
-        assert_eq!(reloaded_saved.temp_tracks, Some(Vec::new()), "explicit empty temp_tracks must persist as Some([])");
+        assert_eq!(reloaded_saved.temp_tracks, vec!["../outside.mp4".to_string(), "yt_multi.mp4".to_string()]);
         let mut restarted = Item::from_saved(reloaded_saved);
-        assert!(restarted.temp_tracks_explicit, "restarted item must preserve explicit ownership flag");
-        assert!(restarted.temp_tracks.is_empty());
         let rs_updates = run_startup_reconcile(collect_startup_reconcile_targets(std::slice::from_ref(&restarted)));
         apply_startup_reconcile_to_item(&mut restarted, &rs_updates[0]);
-        assert_eq!(restarted.done, 0, "restarted item must still not fall back to legacy tracks");
+        assert_eq!(restarted.done, 0, "restarted item must still not restore unowned tracks");
         assert!(!restarted.playable_prefix, "restarted item must still not enable preview");
-        ytdlp::cleanup_with_ownership(&yt_dest, restarted.track_ownership(), Some(&restarted.url));
+        ytdlp::cleanup_owned_for_url(&yt_dest, &restarted.temp_tracks, Some(&restarted.url));
         assert!(dl_dir.join("yt_multi.mp4.sdm-v.312.mp4.part").exists(), "unowned video .part must survive post-restart remove");
         assert!(dl_dir.join("yt_multi.mp4.sdm-v.312.mp4.part.json").exists(), "unowned video .part.json must survive post-restart remove");
         assert!(dl_dir.join("yt_multi.mp4.sdm-a.234.m4a.part").exists(), "unowned audio .part must survive post-restart remove");
@@ -8842,7 +8662,7 @@ mod tests {
                 video_prefs: None,
                 duration: None,
                 quality: None,
-                temp_tracks: None,
+                temp_tracks: Vec::new(),
             });
         }
         for i in 0..50 {
@@ -8872,7 +8692,7 @@ mod tests {
                 video_prefs: None,
                 duration: None,
                 quality: None,
-                temp_tracks: None,
+                temp_tracks: Vec::new(),
             });
         }
         for i in 0..50 {
@@ -8904,7 +8724,7 @@ mod tests {
                 video_prefs: None,
                 duration: None,
                 quality: Some("1080p".into()),
-                temp_tracks: None,
+                temp_tracks: Vec::new(),
             });
         }
 
@@ -9321,7 +9141,6 @@ mod tests {
             dest: Some(dest.clone()),
             url: "https://www.youtube.com/watch?v=expected123".into(),
             temp_tracks: Vec::new(),
-            temp_tracks_explicit: false,
             thumb_url: None,
             allow_partial_video: true,
             need_thumb: true,
@@ -9331,7 +9150,7 @@ mod tests {
         };
         let completed_file = job_paused.is_done && job_paused.dest.as_deref().is_some_and(|p| p.is_file());
         assert!(!completed_file, "paused download must never be treated as a completed file");
-        let upd = load_or_fetch_row_media_uncached(client.clone(), thumbs_dir.clone(), job_paused, completed_file, None).await;
+        let upd = load_or_fetch_row_media_uncached(client.clone(), thumbs_dir.clone(), job_paused, completed_file).await;
         assert!(upd.thumb.is_none(), "paused download with foreign dest/metadata must not extract thumbnail");
         assert!(
             !thumb_file(&thumbs_dir, 77).exists(),
@@ -9350,7 +9169,6 @@ mod tests {
             dest: Some(dest),
             url: "https://www.youtube.com/watch?v=othervid123".into(),
             temp_tracks: Vec::new(),
-            temp_tracks_explicit: false,
             thumb_url: None,
             allow_partial_video: false,
             need_thumb: true,
@@ -9358,7 +9176,7 @@ mod tests {
             priority_tier: 0,
             viewport_distance: 0,
         };
-        let upd_done = load_or_fetch_row_media_uncached(client, thumbs_dir.clone(), job_done, true, None).await;
+        let upd_done = load_or_fetch_row_media_uncached(client, thumbs_dir.clone(), job_done, true).await;
         let (w, h, _) = upd_done.thumb.expect("completed video should extract local thumbnail");
         assert_eq!((w, h), (144, 80));
         assert!(thumb_file(&thumbs_dir, 78).is_file());
@@ -9490,12 +9308,11 @@ mod tests {
             video_prefs: None,
             duration: None,
             quality: Some("720p".into()),
-            temp_tracks: Some(vec![
+            temp_tracks: vec![
                 "fallback.mp4.sdm-v.312.mp4".into(),
                 "fallback.mp4.sdm-a.234.m4a".into(),
-            ]),
+            ],
         });
-        assert!(item.temp_tracks_explicit);
         assert_eq!(item.temp_tracks.len(), 2);
 
         // Engine resumes and switches to an authoritative single-stream download at the same `dest`.
@@ -9516,21 +9333,20 @@ mod tests {
         }]);
 
         item.absorb(&stats);
-        assert!(!item.temp_tracks_explicit, "single-stream transition must clear temp_tracks_explicit");
         assert!(item.temp_tracks.is_empty(), "single-stream transition must clear obsolete temp_tracks");
 
         // 1. Preview immediately after pause MUST work and resolve to `dest`.
         assert!(
-            preview::has_playable_paused_video_owned(&dest, item.track_ownership(), Some(&item.url), None),
+            preview::has_playable_paused_video_owned(&dest, &item.temp_tracks, Some(&item.url)),
             "preview must remain available after multi->single pause"
         );
-        let paused_tracks = preview::resolve_preview_tracks_owned(&dest, item.track_ownership(), Some(&item.url), None, None);
+        let paused_tracks = preview::resolve_preview_tracks_owned(&dest, &item.temp_tracks, Some(&item.url), None, None);
         assert_eq!(paused_tracks.len(), 1);
         assert_eq!(paused_tracks[0].final_path, dest);
 
         // 2. Persist -> simulate stale history (`done = 0`) -> restart -> reconcile.
         let mut saved = item.saved();
-        assert_eq!(saved.temp_tracks, None, "single-stream item must not persist stale temp_tracks");
+        assert!(saved.temp_tracks.is_empty(), "single-stream item must not persist stale temp_tracks");
         saved.done = 0;
         let mut restarted = Item::from_saved(saved);
         let updates = run_startup_reconcile(collect_startup_reconcile_targets(std::slice::from_ref(&restarted)));
@@ -9552,7 +9368,6 @@ mod tests {
             dest: restarted.path.clone(),
             url: restarted.url.clone(),
             temp_tracks: restarted.temp_tracks.clone(),
-            temp_tracks_explicit: restarted.temp_tracks_explicit,
             thumb_url: None,
             allow_partial_video: true,
             need_thumb: true,
@@ -9560,7 +9375,7 @@ mod tests {
             priority_tier: 0,
             viewport_distance: 0,
         };
-        let upd = load_or_fetch_row_media_uncached(engine::client().unwrap(), thumbs_dir.clone(), job, false, None).await;
+        let upd = load_or_fetch_row_media_uncached(engine::client().unwrap(), thumbs_dir.clone(), job, false).await;
         let (w, h, _) = upd.thumb.expect("missing thumbnail must regenerate for multi->single paused download");
         assert_eq!((w, h), (144, 80));
         assert!(thumb_file(&thumbs_dir, restarted.id).is_file());
@@ -9581,7 +9396,6 @@ mod tests {
                 dest: None,
                 url: String::new(),
                 temp_tracks: Vec::new(),
-                temp_tracks_explicit: false,
                 thumb_url: None,
                 allow_partial_video: false,
                 need_thumb: true,
@@ -9622,7 +9436,7 @@ mod tests {
             video_prefs: None,
             duration: Some("12:34".into()),
             quality: Some("1080p".into()),
-            temp_tracks: None,
+            temp_tracks: Vec::new(),
         });
         assert!(download_row_eq(&it.row_mut(), &it.row()));
 
@@ -9901,7 +9715,7 @@ mod tests {
                     video_prefs: None,
                     duration: Some("10:00".into()),
                     quality: Some("1080p".into()),
-                    temp_tracks: None,
+                    temp_tracks: Vec::new(),
                 }
             })
             .collect();

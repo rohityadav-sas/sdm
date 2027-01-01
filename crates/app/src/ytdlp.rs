@@ -6783,10 +6783,10 @@ fn with_suffix(p: &Path, suffix: &str) -> PathBuf {
 
 const SDM_DEST_LOCK_MAGIC: &[u8] = b"SDM-DEST-LOCK-v1\n";
 
-fn remove_owned_dest_lock(dest: &Path, allow_legacy_empty: bool) {
+fn remove_owned_dest_lock(dest: &Path) {
     let lock = with_suffix(dest, ".sdm-lock");
     let Ok(bytes) = std::fs::read(&lock) else { return };
-    if bytes == SDM_DEST_LOCK_MAGIC || (allow_legacy_empty && bytes.is_empty()) {
+    if bytes == SDM_DEST_LOCK_MAGIC {
         let _ = std::fs::remove_file(&lock);
     }
 }
@@ -6956,15 +6956,11 @@ struct LegacyPartMeta {
     segments: Option<Vec<[u64; 2]>>,
 }
 
-fn parse_legacy_track_tag_and_fid<'a>(dest_name: &str, track_name: &'a str) -> Option<(&'a str, Option<&'a str>)> {
+fn parse_track_tag_and_fid<'a>(dest_name: &str, track_name: &'a str) -> Option<(&'a str, Option<&'a str>)> {
     let rest = track_name.strip_prefix(dest_name)?.strip_prefix(".sdm-")?;
     let (tag, after_sep) = if let Some(s) = rest.strip_prefix("v.") {
         ("v", s)
     } else if let Some(s) = rest.strip_prefix("a.") {
-        ("a", s)
-    } else if let Some(s) = rest.strip_prefix("v-") {
-        ("v", s)
-    } else if let Some(s) = rest.strip_prefix("a-") {
         ("a", s)
     } else {
         return None;
@@ -7017,40 +7013,6 @@ fn sdm_resume_key_matches(
     true
 }
 
-/// True if a legacy temp track (from an older SDM build before `Saved.temp_tracks`)
-/// is unlocked AND has corroborating SDM-owned resume metadata whose `ytdlp:` resume
-/// key matches this track's tag, format ID, and download identity.
-///
-/// Generic `.part.json` `url` strings and `.part.lock` files alone are never accepted;
-/// ambiguous files are always preserved.
-fn has_corroborating_sdm_metadata(
-    track_path: &Path,
-    dest_name: &str,
-    track_name: &str,
-    source_url: Option<&str>,
-) -> bool {
-    if engine::is_locked(track_path) {
-        return false;
-    }
-    let Some((tag, expected_fid)) = parse_legacy_track_tag_and_fid(dest_name, track_name) else {
-        return false;
-    };
-    let expected_vid = source_url.and_then(youtube_id);
-    if let Ok(bytes) = std::fs::read(with_suffix(track_path, ".hls.json"))
-        && let Ok(st) = serde_json::from_slice::<HlsState>(&bytes)
-        && sdm_resume_key_matches(&st.key, tag, expected_fid, expected_vid.as_deref())
-    {
-        return true;
-    }
-    if let Ok(bytes) = std::fs::read(with_suffix(track_path, ".part.json"))
-        && let Ok(meta) = serde_json::from_slice::<LegacyPartMeta>(&bytes)
-        && sdm_resume_key_matches(&meta.url, tag, expected_fid, expected_vid.as_deref())
-    {
-        return true;
-    }
-    false
-}
-
 /// True if existing recovery metadata (`.hls.json` or `.part.json`) on `track_path`
 /// contradicts the expected track identity (`dest_name`, `track_name`, `source_url`).
 ///
@@ -7063,7 +7025,7 @@ fn track_metadata_contradicts(
     source_url: Option<&str>,
 ) -> bool {
     let expected_vid = source_url.and_then(youtube_id);
-    let parsed_name = parse_legacy_track_tag_and_fid(dest_name, track_name);
+    let parsed_name = parse_track_tag_and_fid(dest_name, track_name);
 
     let hls_path = with_suffix(track_path, ".hls.json");
     if hls_path.exists() {
@@ -7215,24 +7177,6 @@ fn dest_has_foreign_or_active_track(dest: &Path, source_url: Option<&str>) -> bo
     false
 }
 
-/// Distinguishes legacy download records (no recorded `temp_tracks`) from records
-/// with an explicitly stored track list (even if every stored entry was invalid and
-/// filtered out, so invalid lists never silently fall back to legacy directory scans).
-#[derive(Clone, Copy, Debug)]
-pub enum TrackOwnership<'a> {
-    Legacy,
-    Explicit(&'a [String]),
-}
-
-/// Remove only the exact unfinished leftovers owned by `dest` and `ownership`.
-pub fn cleanup_with_ownership(dest: &Path, ownership: TrackOwnership<'_>, source_url: Option<&str>) {
-    let (owned_track_names, allow_legacy_scan): (&[String], bool) = match ownership {
-        TrackOwnership::Legacy => (&[], true),
-        TrackOwnership::Explicit(names) => (names, false),
-    };
-    cleanup_owned_inner(dest, owned_track_names, allow_legacy_scan, source_url);
-}
-
 /// Remove only the exact unfinished leftovers owned by `dest` and `owned_track_names`.
 ///
 /// - Checks exclusive `.part.lock` ownership BEFORE removing any file; actively locked
@@ -7241,51 +7185,18 @@ pub fn cleanup_with_ownership(dest: &Path, ownership: TrackOwnership<'_>, source
 ///   a filename appears in `owned_track_names` or at `dest` itself, preserving files that
 ///   belong to another download.
 /// - `owned_track_names` must be single-segment filenames inside `dest`'s directory
-///   matching `{dest_name}.sdm-(v|a)[.-]*`; traversal, absolute paths, unexpected
-///   filenames, and `dest` itself are strictly rejected.
-/// - Legacy directory scanning runs only when `owned_track_names` is empty and requires
-///   corroborating SDM resume keys matching the track tag/format ID (and `source_url`
-///   video ID when known); unrelated or ambiguous files are always preserved.
+///   matching `{dest_name}.sdm-(v|a).*`; traversal, absolute paths, unexpected
+///   filenames, and `dest` itself are strictly rejected. Never scans directories for
+///   unrecorded files.
 /// - Destination reservation (`.sdm-lock`) and destination-level sidecars are preserved
 ///   whenever `dest` or any sibling track is active or belongs to another download.
 pub fn cleanup_owned_for_url(dest: &Path, owned_track_names: &[String], source_url: Option<&str>) {
-    cleanup_owned_inner(dest, owned_track_names, owned_track_names.is_empty(), source_url);
-}
-
-fn cleanup_owned_inner(
-    dest: &Path,
-    owned_track_names: &[String],
-    allow_legacy_scan: bool,
-    source_url: Option<&str>,
-) {
     let dest_is_locked = engine::is_locked(dest);
     let mux_path = dest
         .extension()
         .and_then(|e| e.to_str())
         .filter(|e| !e.is_empty())
         .map(|ext| with_suffix(dest, &format!(".sdm-mux.{ext}")));
-    let mut dest_corroborated = false;
-    if !dest_is_locked && !dest_metadata_contradicts(dest, source_url) {
-        let expected_vid = source_url.and_then(youtube_id);
-        if let Ok(bytes) = std::fs::read(with_suffix(dest, ".hls.json"))
-            && let Ok(st) = serde_json::from_slice::<HlsState>(&bytes)
-            && expected_vid
-                .as_deref()
-                .is_none_or(|v| st.key.starts_with(&format!("ytdlp:{v}:")))
-        {
-            dest_corroborated = true;
-        } else if let Ok(bytes) = std::fs::read(with_suffix(dest, ".part.json"))
-            && let Ok(meta) = serde_json::from_slice::<LegacyPartMeta>(&bytes)
-            && (match expected_vid.as_deref() {
-                Some(v) => meta.url.starts_with(&format!("ytdlp:{v}:")),
-                None => meta.url.starts_with("ytdlp:"),
-            } || source_url.is_some_and(|u| meta.url == u || engine::same_signed_resource(&meta.url, u)))
-        {
-            dest_corroborated = true;
-        } else if mux_path.as_ref().is_some_and(|p| p.exists()) {
-            dest_corroborated = true;
-        }
-    }
 
     let mut validated: Vec<(PathBuf, String)> = Vec::new();
     let dest_name_opt = dest.file_name().and_then(|s| s.to_str());
@@ -7298,42 +7209,8 @@ fn cleanup_owned_inner(
                 }
             }
         }
-        if allow_legacy_scan
-            && let Ok(entries) = std::fs::read_dir(parent)
-        {
-            let mut legacy_seen: HashSet<PathBuf> = HashSet::new();
-            for entry in entries.flatten() {
-                let fname = entry.file_name();
-                let s = fname.to_string_lossy();
-                let mut base = s.as_ref();
-                for suf in [
-                    ".hls.json.tmp",
-                    ".hls.pending.tmp",
-                    ".hls.json",
-                    ".hls.pending",
-                    ".part.json",
-                    ".part.lock",
-                    ".part",
-                ] {
-                    if let Some(stripped) = base.strip_suffix(suf) {
-                        base = stripped;
-                        break;
-                    }
-                }
-                if validate_temp_track_filename(dest_name, base) {
-                    let candidate = parent.join(base);
-                    if candidate != dest
-                        && legacy_seen.insert(candidate.clone())
-                        && has_corroborating_sdm_metadata(&candidate, dest_name, base, source_url)
-                    {
-                        validated.push((candidate, base.to_string()));
-                    }
-                }
-            }
-        }
     }
 
-    let mut removed_tracks = 0usize;
     let mut skipped_protected_track = false;
     if let Some(dest_name) = dest_name_opt {
         for (tp, track_name) in validated {
@@ -7347,9 +7224,7 @@ fn cleanup_owned_inner(
                     }
                 },
             );
-            if discarded {
-                removed_tracks += 1;
-            } else {
+            if !discarded {
                 skipped_protected_track = true;
             }
         }
@@ -7360,7 +7235,7 @@ fn cleanup_owned_inner(
             dest,
             || !dest_metadata_contradicts(dest, source_url) && !dest_has_foreign_or_active_track(dest, source_url),
             || {
-                remove_owned_dest_lock(dest, dest_corroborated || removed_tracks > 0);
+                remove_owned_dest_lock(dest);
                 for suffix in [".hls.json", ".hls.json.tmp", ".hls.pending", ".hls.pending.tmp"] {
                     let _ = std::fs::remove_file(with_suffix(dest, suffix));
                 }
@@ -7377,8 +7252,7 @@ pub fn cleanup_owned(dest: &Path, owned_track_names: &[String]) {
     cleanup_owned_for_url(dest, owned_track_names, None);
 }
 
-/// Remove only the exact unfinished leftovers directly associated with `dest`
-/// (and legacy tracks only if corroborated by SDM metadata).
+/// Remove only the exact unfinished leftovers directly associated with `dest`.
 pub fn cleanup(dest: &Path) {
     cleanup_owned_for_url(dest, &[], None);
 }
@@ -7667,7 +7541,7 @@ async fn mux_and_embed(
         return Err(Error::External(if line.is_empty() { "ffmpeg merge failed".into() } else { line.into() }));
     }
     std::fs::rename(&mux_tmp, dest)?;
-    remove_owned_dest_lock(dest, true);
+    remove_owned_dest_lock(dest);
     match inputs {
         MuxInputs::Multi { video, audios } => {
             let _ = std::fs::remove_file(video);
@@ -8403,148 +8277,6 @@ pub fn saved_hls_ranges(track_path: &Path) -> Option<engine::DownloadedRanges> {
     saved_partial_hls_ranges(track_path)
 }
 
-fn strip_track_sidecar_suffix(name: &str) -> &str {
-    for suf in [
-        ".hls.json.tmp",
-        ".hls.pending.tmp",
-        ".hls.json",
-        ".hls.pending",
-        ".part.json",
-        ".part.lock",
-        ".part",
-    ] {
-        if let Some(stripped) = name.strip_suffix(suf) {
-            return stripped;
-        }
-    }
-    name
-}
-
-/// Single-pass index of `.sdm-(v|a)[.-]*` temporary track base filenames in one folder,
-/// keyed by the destination filename so startup reconciliation over many unfinished
-/// downloads in the same directory performs at most one `read_dir` pass per folder.
-#[derive(Default)]
-pub struct DirTrackIndex {
-    by_dest: HashMap<String, Vec<(bool, String)>>,
-}
-
-impl DirTrackIndex {
-    pub fn scan(dir: &Path) -> Self {
-        let mut by_dest: HashMap<String, Vec<(bool, String)>> = HashMap::new();
-        let Ok(entries) = std::fs::read_dir(dir) else { return Self { by_dest } };
-        for entry in entries.flatten() {
-            let fname = entry.file_name();
-            let s = fname.to_string_lossy();
-            let Some(pos) = s.rfind(".sdm-") else { continue };
-            if pos == 0 {
-                continue;
-            }
-            let dest_name = &s[..pos];
-            let rest = &s[pos + 5..];
-            let is_video = rest.starts_with("v-") || rest.starts_with("v.");
-            let is_audio = rest.starts_with("a-") || rest.starts_with("a.");
-            if !is_video && !is_audio {
-                continue;
-            }
-            let base_name = strip_track_sidecar_suffix(s.as_ref());
-            let list = by_dest.entry(dest_name.to_string()).or_default();
-            if !list.iter().any(|(_, existing)| existing == base_name) {
-                list.push((is_video, base_name.to_string()));
-            }
-        }
-        Self { by_dest }
-    }
-}
-
-fn collect_paused_tracks_from_candidates(
-    dest: &Path,
-    parent: &Path,
-    candidates: &[(bool, String)],
-) -> Vec<(bool, PathBuf, String, engine::DownloadedRanges)> {
-    let mut out: Vec<(bool, PathBuf, String, engine::DownloadedRanges)> = Vec::new();
-    for (is_video, base_name) in candidates {
-        let track_path = parent.join(base_name);
-        let ranges = engine::read_downloaded_ranges(&track_path).or_else(|| saved_hls_ranges(&track_path));
-        if let Some(r) = ranges
-            && r.verified_bytes() > 0
-        {
-            let ext = track_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or(if *is_video { "mp4" } else { "m4a" })
-                .to_ascii_lowercase();
-            out.push((*is_video, track_path, ext, r));
-        }
-    }
-    if !out.is_empty() {
-        out.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        return out;
-    }
-    if let Some(r) = engine::read_downloaded_ranges(dest).or_else(|| saved_hls_ranges(dest))
-        && r.verified_bytes() > 0
-    {
-        let ext = dest.extension().and_then(|e| e.to_str()).unwrap_or("mp4").to_ascii_lowercase();
-        out.push((true, dest.to_path_buf(), ext, r));
-    }
-    out
-}
-
-/// Discover verified downloaded tracks for a paused `dest` using a pre-scanned [`DirTrackIndex`]
-/// (zero additional `read_dir` syscalls).
-pub fn discover_paused_tracks_indexed(
-    dest: &Path,
-    index: &DirTrackIndex,
-) -> Vec<(bool, PathBuf, String, engine::DownloadedRanges)> {
-    if let (Some(parent), Some(name)) = (dest.parent(), dest.file_name().and_then(|s| s.to_str())) {
-        let candidates = index.by_dest.get(name).map(Vec::as_slice).unwrap_or(&[]);
-        return collect_paused_tracks_from_candidates(dest, parent, candidates);
-    }
-    if let Some(r) = engine::read_downloaded_ranges(dest).or_else(|| saved_hls_ranges(dest))
-        && r.verified_bytes() > 0
-    {
-        let ext = dest.extension().and_then(|e| e.to_str()).unwrap_or("mp4").to_ascii_lowercase();
-        return vec![(true, dest.to_path_buf(), ext, r)];
-    }
-    Vec::new()
-}
-
-/// Discover verified downloaded tracks for a paused (or partially downloaded) `dest` path.
-/// Returns `(is_video, track_path, ext, verified_ranges)` with the video track first.
-pub fn discover_paused_tracks(dest: &Path) -> Vec<(bool, PathBuf, String, engine::DownloadedRanges)> {
-    if let (Some(parent), Some(name)) = (dest.parent(), dest.file_name().and_then(|s| s.to_str())) {
-        let prefix = format!("{name}.sdm-");
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut candidates: Vec<(bool, String)> = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(parent) {
-            for entry in entries.flatten() {
-                let fname = entry.file_name();
-                let s = fname.to_string_lossy();
-                if !s.starts_with(&prefix) {
-                    continue;
-                }
-                let rest = &s[prefix.len()..];
-                let is_video = rest.starts_with("v-") || rest.starts_with("v.");
-                let is_audio = rest.starts_with("a-") || rest.starts_with("a.");
-                if !is_video && !is_audio {
-                    continue;
-                }
-                let base_name = strip_track_sidecar_suffix(s.as_ref());
-                if seen.insert(base_name.to_string()) {
-                    candidates.push((is_video, base_name.to_string()));
-                }
-            }
-        }
-        return collect_paused_tracks_from_candidates(dest, parent, &candidates);
-    }
-    if let Some(r) = engine::read_downloaded_ranges(dest).or_else(|| saved_hls_ranges(dest))
-        && r.verified_bytes() > 0
-    {
-        let ext = dest.extension().and_then(|e| e.to_str()).unwrap_or("mp4").to_ascii_lowercase();
-        return vec![(true, dest.to_path_buf(), ext, r)];
-    }
-    Vec::new()
-}
-
 /// Inspect saved HLS partial progress on disk (`hls.json` + header-only `hls.pending`),
 /// using the exact same resumability check as [`download_hls_track_with_budget`].
 /// Truncated `.part` files (`len < st.written`) reject the entire checkpoint (including
@@ -8598,107 +8330,75 @@ fn single_track_saved_progress(track_path: &Path) -> Option<(u64, Option<u64>)> 
     None
 }
 
-/// Resolve validated, unlocked, non-contradicting owned track paths for `dest`.
+/// Resolve validated, unlocked, non-contradicting explicitly owned track paths for `dest`.
 /// Shared across startup progress restoration, preview availability (`can_preview`),
 /// and paused playback resolution (`resolve_preview_tracks_owned`).
 ///
 /// Returns `(tracks, all_tracks_accounted)` where each track is `(is_video, track_path)`.
 fn resolve_owned_track_candidates(
     dest: &Path,
-    ownership: TrackOwnership<'_>,
+    owned_tracks: &[String],
     source_url: Option<&str>,
-    index: Option<&DirTrackIndex>,
 ) -> (Vec<(bool, PathBuf)>, bool) {
     let (Some(parent), Some(dest_name)) = (dest.parent(), dest.file_name().and_then(|s| s.to_str())) else {
         return (Vec::new(), false);
     };
+    if owned_tracks.is_empty() {
+        return (Vec::new(), false);
+    }
     let mut tracks: Vec<(bool, PathBuf)> = Vec::new();
     let mut all_tracks_accounted = true;
-
-    match ownership {
-        TrackOwnership::Explicit(names) => {
-            if names.is_empty() {
-                return (Vec::new(), false);
-            }
-            let mut seen: HashSet<PathBuf> = HashSet::new();
-            for raw in names {
-                if !validate_temp_track_filename(dest_name, raw) {
-                    all_tracks_accounted = false;
-                    continue;
-                }
-                let Some((tag, _)) = parse_legacy_track_tag_and_fid(dest_name, raw) else {
-                    all_tracks_accounted = false;
-                    continue;
-                };
-                let tp = parent.join(raw);
-                if tp == dest || tp.parent() != Some(parent) || !seen.insert(tp.clone()) {
-                    continue;
-                }
-                if engine::is_locked(&tp) || track_metadata_contradicts(&tp, dest_name, raw, source_url) {
-                    all_tracks_accounted = false;
-                    continue;
-                }
-                tracks.push((tag == "v", tp));
-            }
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    for raw in owned_tracks {
+        if !validate_temp_track_filename(dest_name, raw) {
+            all_tracks_accounted = false;
+            continue;
         }
-        TrackOwnership::Legacy => {
-            let owned_scan;
-            let idx = match index {
-                Some(i) => i,
-                None => {
-                    owned_scan = DirTrackIndex::scan(parent);
-                    &owned_scan
-                }
-            };
-            if let Some(candidates) = idx.by_dest.get(dest_name) {
-                for &(is_video, ref base_name) in candidates {
-                    if !validate_temp_track_filename(dest_name, base_name) {
-                        continue;
-                    }
-                    let tp = parent.join(base_name);
-                    if tp != dest
-                        && !tracks.iter().any(|(_, existing)| existing == &tp)
-                        && has_corroborating_sdm_metadata(&tp, dest_name, base_name, source_url)
-                    {
-                        tracks.push((is_video, tp));
-                    }
-                }
-            }
-            // Without an explicit `temp_tracks` list, a single discovered track cannot prove
-            // whether a sibling track (e.g. unstarted audio) is still missing.
-            if tracks.len() < 2 {
-                all_tracks_accounted = false;
-            }
+        let Some((tag, _)) = parse_track_tag_and_fid(dest_name, raw) else {
+            all_tracks_accounted = false;
+            continue;
+        };
+        let tp = parent.join(raw);
+        if tp == dest || tp.parent() != Some(parent) || !seen.insert(tp.clone()) {
+            continue;
         }
+        if engine::is_locked(&tp) || track_metadata_contradicts(&tp, dest_name, raw, source_url) {
+            all_tracks_accounted = false;
+            continue;
+        }
+        tracks.push((tag == "v", tp));
     }
     (tracks, all_tracks_accounted)
 }
 
-/// Discover verified downloaded tracks for a paused `dest` while enforcing full ownership
-/// protections (explicit vs legacy distinction, lock exclusion, and recovery metadata checks).
+/// Discover verified downloaded tracks for a paused `dest` while enforcing explicit
+/// ownership, lock exclusion, and recovery metadata checks (zero directory scans).
+///
+/// - When `owned_tracks` is empty (single-stream download): inspects only `dest`'s own
+///   partial recovery metadata (`.part` + `.part.json` or `.part` + `.hls.json`); bare
+///   destinations without recovery metadata are rejected.
+/// - When `owned_tracks` is non-empty (multi-track download): inspects only validated
+///   entries from `owned_tracks` without falling back to `dest` or directory scanning.
+///
 /// Returns `(is_video, track_path, ext, verified_ranges)` with the video track first.
-pub fn discover_owned_paused_tracks_indexed(
+pub fn discover_owned_paused_tracks(
     dest: &Path,
-    ownership: TrackOwnership<'_>,
+    owned_tracks: &[String],
     source_url: Option<&str>,
-    index: Option<&DirTrackIndex>,
 ) -> Vec<(bool, PathBuf, String, engine::DownloadedRanges)> {
-    // When ownership is Legacy / single-stream and `dest` itself has valid partial recovery
-    // metadata (`.part` + `.part.json` or `.part` + `.hls.json`), prefer that active
-    // single-stream destination (matching `run_startup_reconcile_with_indexes`) even if
-    // obsolete `.sdm-*` tracks from an earlier multi-track attempt remain on disk.
-    // Bare completed `dest` files lacking recovery metadata are never accepted here.
-    if matches!(ownership, TrackOwnership::Legacy)
-        && !engine::is_locked(dest)
-        && !dest_metadata_contradicts(dest, source_url)
-        && let Some(r) = engine::read_partial_downloaded_ranges(dest).or_else(|| saved_partial_hls_ranges(dest))
-        && r.verified_bytes() > 0
-    {
-        let ext = dest.extension().and_then(|e| e.to_str()).unwrap_or("mp4").to_ascii_lowercase();
-        return vec![(true, dest.to_path_buf(), ext, r)];
+    if owned_tracks.is_empty() {
+        if !engine::is_locked(dest)
+            && !dest_metadata_contradicts(dest, source_url)
+            && let Some(r) = engine::read_partial_downloaded_ranges(dest).or_else(|| saved_partial_hls_ranges(dest))
+            && r.verified_bytes() > 0
+        {
+            let ext = dest.extension().and_then(|e| e.to_str()).unwrap_or("mp4").to_ascii_lowercase();
+            return vec![(true, dest.to_path_buf(), ext, r)];
+        }
+        return Vec::new();
     }
 
-    let (tracks, _) = resolve_owned_track_candidates(dest, ownership, source_url, index);
+    let (tracks, _) = resolve_owned_track_candidates(dest, owned_tracks, source_url);
     let mut out: Vec<(bool, PathBuf, String, engine::DownloadedRanges)> = Vec::new();
     for (is_video, tp) in tracks {
         let ranges = engine::read_downloaded_ranges(&tp).or_else(|| saved_hls_ranges(&tp));
@@ -8717,19 +8417,18 @@ pub fn discover_owned_paused_tracks_indexed(
     out
 }
 
-/// Aggregate verified progress across all owned temporary tracks (`.sdm-v.*`, `.sdm-a.*`)
+/// Aggregate verified progress across all explicitly owned temporary tracks (`.sdm-v.*`, `.sdm-a.*`)
 /// for a paused multi-track download, including completed temp tracks, HTTP partials, and
 /// header-only HLS pending segments.
 ///
 /// Shares [`resolve_owned_track_candidates`] with paused preview discovery so progress
 /// restoration, preview availability, and playback always enforce identical ownership rules.
-pub fn saved_multi_track_progress_indexed(
+pub fn saved_multi_track_progress(
     dest: &Path,
-    ownership: TrackOwnership<'_>,
+    owned_tracks: &[String],
     source_url: Option<&str>,
-    index: Option<&DirTrackIndex>,
 ) -> Option<(u64, Option<u64>)> {
-    let (tracks, all_tracks_accounted) = resolve_owned_track_candidates(dest, ownership, source_url, index);
+    let (tracks, all_tracks_accounted) = resolve_owned_track_candidates(dest, owned_tracks, source_url);
     if tracks.is_empty() {
         return None;
     }
@@ -10168,7 +9867,7 @@ async fn run_subprocess(
             .find(|p| p.exists())
             .unwrap_or_else(|| dest.to_path_buf())
     };
-    remove_owned_dest_lock(dest, true);
+    remove_owned_dest_lock(dest);
     if let Ok(m) = std::fs::metadata(&final_path) {
         let len = m.len();
         stats.set_total(len);
@@ -10373,77 +10072,6 @@ async fn wait_cooldown(wait: Duration, phase: &phase::Phase, cancel: &Cancellati
     }
 }
 
-fn remove_track_sidecars(path: &Path) {
-    for ext in [".part", ".part.json", ".hls.json", ".hls.json.tmp", ".hls.pending", ".hls.pending.tmp"] {
-        let _ = std::fs::remove_file(with_suffix(path, ext));
-    }
-}
-
-fn track_meta_url(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(with_suffix(path, ".part.json")).ok()?;
-    serde_json::from_slice::<serde_json::Value>(&bytes)
-        .ok()?
-        .get("url")?
-        .as_str()
-        .map(str::to_string)
-}
-
-fn hls_meta_key(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(with_suffix(path, ".hls.json")).ok()?;
-    serde_json::from_slice::<HlsState>(&bytes).ok().map(|s| s.key)
-}
-
-/// Migrate pre-Y3 `.sdm-v.{ext}` / `.sdm-a.{ext}` track files to format-scoped paths
-/// when the resume key (or exact byte length for completed tracks) matches and yields more progress.
-fn adopt_legacy_track(new_path: &Path, legacy_path: &Path, expected_key: Option<&str>, exact_size: Option<u64>) {
-    if new_path == legacy_path || (new_path.exists() && !with_suffix(new_path, ".part").exists()) {
-        return;
-    }
-    let new_done = engine::saved_progress(new_path)
-        .or_else(|| saved_progress(new_path))
-        .map(|(d, _)| d)
-        .unwrap_or(0);
-
-    let leg_part = with_suffix(legacy_path, ".part");
-    let leg_meta = with_suffix(legacy_path, ".part.json");
-    if let Some(key) = expected_key {
-        if leg_part.exists() && leg_meta.exists() && track_meta_url(legacy_path).as_deref() == Some(key) {
-            let leg_done = engine::saved_progress(legacy_path).map(|(d, _)| d).unwrap_or(0);
-            if leg_done > new_done {
-                remove_track_sidecars(new_path);
-                if std::fs::rename(&leg_part, with_suffix(new_path, ".part")).is_ok() {
-                    let _ = std::fs::rename(&leg_meta, with_suffix(new_path, ".part.json"));
-                }
-            }
-            return;
-        }
-        let leg_hls = with_suffix(legacy_path, ".hls.json");
-        if leg_part.exists() && leg_hls.exists() && hls_meta_key(legacy_path).as_deref() == Some(key) {
-            let leg_done = saved_progress(legacy_path).map(|(d, _)| d).unwrap_or(0);
-            if leg_done > new_done {
-                remove_track_sidecars(new_path);
-                if std::fs::rename(&leg_part, with_suffix(new_path, ".part")).is_ok() {
-                    let _ = std::fs::rename(&leg_hls, with_suffix(new_path, ".hls.json"));
-                    let leg_pend = with_suffix(legacy_path, ".hls.pending");
-                    if leg_pend.exists() {
-                        let _ = std::fs::rename(leg_pend, with_suffix(new_path, ".hls.pending"));
-                    }
-                }
-            }
-            return;
-        }
-    }
-
-    if legacy_path.exists() && !leg_part.exists() && !with_suffix(legacy_path, ".hls.json").exists() {
-        if let Some(expected_sz) = exact_size {
-            if std::fs::metadata(legacy_path).is_ok_and(|m| m.len() == expected_sz) {
-                remove_track_sidecars(new_path);
-                let _ = std::fs::rename(legacy_path, new_path);
-            }
-        }
-    }
-}
-
 async fn download_with_tools(
     client: &Client,
     ytdlp: &Path,
@@ -10634,7 +10262,7 @@ async fn download_with_tools(
                 // Release only our exact lock file and exact temp track files created
                 // in the prior attempt (never scanning the folder by filename prefix)
                 // before reserving the updated container path (e.g. `.mp4` -> `.mkv`).
-                remove_owned_dest_lock(old_p, true);
+                remove_owned_dest_lock(old_p);
                 discard_exact_track_files(&mut last_track_paths);
                 let stem_title = prefs.filename_stem.as_deref().filter(|s| !s.is_empty()).unwrap_or(&title);
                 let picked = reserve_unique_dest(d, stem_title, &ext)?;
@@ -10789,10 +10417,6 @@ async fn download_with_tools(
                 let fmt = &tracks[idx];
                 let is_video = idx == 0;
                 let f_ext = fmt.ext.as_deref().unwrap_or(if is_video { "mp4" } else { "m4a" });
-                let prefix = if is_video { "v" } else { "a" };
-                if tracks.len() == 2 {
-                    adopt_legacy_track(&t_path, &with_suffix(&dest, &format!(".sdm-{prefix}.{f_ext}")), t_key.as_deref(), fmt.filesize);
-                }
                 let st = Arc::new(Stats::default());
                 if let Some((sz, ap)) = fmt.size_hint() {
                     st.set_total_approx(sz, ap);
@@ -10999,7 +10623,7 @@ async fn download_with_tools(
 
             match res {
                 Ok(Outcome::Done(p)) => {
-                    remove_owned_dest_lock(&dest, true);
+                    remove_owned_dest_lock(&dest);
                     if let Some(t) = sub.total() {
                         stats.set_total_approx(t, sub.is_total_approx());
                     }
@@ -12621,48 +12245,7 @@ exit 1
         let dl = root.join("dl");
         std::fs::create_dir_all(&dl).unwrap();
 
-        // 1a. Adopt matching legacy partial (.sdm-v.mp4 -> .sdm-v.401.mp4) when it has more progress.
-        let dest = dl.join("Clip.mp4");
-        let leg_v = with_suffix(&dest, ".sdm-v.mp4");
-        let new_v = with_suffix(&dest, ".sdm-v.401.mp4");
-        std::fs::write(with_suffix(&leg_v, ".part"), vec![1u8; 4096]).unwrap();
-        std::fs::write(
-            with_suffix(&leg_v, ".part.json"),
-            r#"{"url":"ytdlp:vid1:401:v","total":4096,"segments":[[2048,4096]]}"#,
-        )
-        .unwrap();
-        std::fs::write(with_suffix(&new_v, ".part"), vec![2u8; 4096]).unwrap();
-        std::fs::write(
-            with_suffix(&new_v, ".part.json"),
-            r#"{"url":"ytdlp:vid1:401:v","total":4096,"segments":[[512,4096]]}"#,
-        )
-        .unwrap();
-        adopt_legacy_track(&new_v, &leg_v, Some("ytdlp:vid1:401:v"), Some(4096));
-        assert!(!with_suffix(&leg_v, ".part").exists());
-        assert_eq!(engine::saved_progress(&new_v).unwrap().0, 2048);
-
-        // 1b. Do not adopt when legacy resume key belongs to a different format id.
-        let oth_v = with_suffix(&dest, ".sdm-v.137.mp4");
-        std::fs::write(with_suffix(&leg_v, ".part"), vec![3u8; 4096]).unwrap();
-        std::fs::write(
-            with_suffix(&leg_v, ".part.json"),
-            r#"{"url":"ytdlp:vid1:401:v","total":4096,"segments":[[2048,4096]]}"#,
-        )
-        .unwrap();
-        adopt_legacy_track(&oth_v, &leg_v, Some("ytdlp:vid1:137:v"), Some(4096));
-        assert!(with_suffix(&leg_v, ".part").exists(), "mismatched format must not be adopted");
-        assert!(!with_suffix(&oth_v, ".part").exists());
-
-        // 1c. Adopt completed legacy audio only on exact filesize match.
-        let leg_a = with_suffix(&dest, ".sdm-a.m4a");
-        let new_a = with_suffix(&dest, ".sdm-a.140.m4a");
-        std::fs::write(&leg_a, vec![7u8; 1234]).unwrap();
-        adopt_legacy_track(&new_a, &leg_a, Some("ytdlp:vid1:140:a"), Some(9999));
-        assert!(leg_a.exists() && !new_a.exists());
-        adopt_legacy_track(&new_a, &leg_a, Some("ytdlp:vid1:140:a"), Some(1234));
-        assert!(!leg_a.exists() && new_a.exists());
-
-        // 2. Cooldown retry turns an initial 403 into 200 on the exact same extracted URLs.
+        // Cooldown retry turns an initial 403 into 200 on the exact same extracted URLs.
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let hits = Arc::new(AtomicUsize::new(0));
@@ -15900,8 +15483,13 @@ esac
         // Unrelated non-empty `.sdm-lock` (without SDM magic) must also be preserved.
         std::fs::write(&sdm_lock, b"not-an-sdm-lock").unwrap();
 
+        // Empty owned_track_names must NEVER scan directories to delete unrecorded tracks.
         cleanup_owned_for_url(&dest, &[], Some(yt_url));
-        assert!(!legacy_v_part.exists(), "legacy track with matching SDM .hls.json must be cleaned");
+        assert!(legacy_v_part.exists(), "unrecorded track must not be deleted without explicit ownership");
+        assert!(legacy_v_hls.exists());
+        // Explicit ownership cleanly removes the matching owned track.
+        cleanup_owned_for_url(&dest, &["clip.mp4.sdm-v.312.mp4".into()], Some(yt_url));
+        assert!(!legacy_v_part.exists(), "explicitly owned track with matching SDM .hls.json must be cleaned");
         assert!(!legacy_v_hls.exists());
         assert!(ambiguous_sdm_v.exists(), "ambiguous file without SDM metadata must be preserved");
         assert!(foreign_meta_part.exists(), "track with generic .part.json must be preserved");
@@ -16745,89 +16333,6 @@ esac
     }
 
     #[test]
-    fn dir_track_index_matches_unindexed_discover_paused_tracks() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path();
-
-        // Multi-track HLS video + audio.
-        let dest1 = dir.join("clip.mp4");
-        let v1 = dir.join("clip.mp4.sdm-v.312.mp4");
-        let a1 = dir.join("clip.mp4.sdm-a.234.m4a");
-        std::fs::write(with_suffix(&v1, ".part"), vec![0u8; 96 * 1024]).unwrap();
-        save_hls_state(
-            &with_suffix(&v1, ".hls.json"),
-            &HlsState {
-                key: "ytdlp:abc:312:v".into(),
-                total_segs: 10,
-                next_seg: 1,
-                written: 96 * 1024,
-                init_bytes: 0,
-                media_done: 1,
-                media_bytes: 96 * 1024,
-                media_secs: 5.0,
-            },
-        )
-        .unwrap();
-        std::fs::write(with_suffix(&a1, ".part"), vec![0u8; 32 * 1024]).unwrap();
-        save_hls_state(
-            &with_suffix(&a1, ".hls.json"),
-            &HlsState {
-                key: "ytdlp:abc:234:a".into(),
-                total_segs: 10,
-                next_seg: 1,
-                written: 32 * 1024,
-                init_bytes: 0,
-                media_done: 1,
-                media_bytes: 32 * 1024,
-                media_secs: 5.0,
-            },
-        )
-        .unwrap();
-
-        // Filename containing `.sdm-` literally in the video title.
-        let dest2 = dir.join("my.sdm-demo.mp4");
-        let v2 = dir.join("my.sdm-demo.mp4.sdm-v.299.mp4");
-        std::fs::write(with_suffix(&v2, ".part"), vec![0u8; 80 * 1024]).unwrap();
-        save_hls_state(
-            &with_suffix(&v2, ".hls.json"),
-            &HlsState {
-                key: "ytdlp:xyz:299:v".into(),
-                total_segs: 5,
-                next_seg: 1,
-                written: 80 * 1024,
-                init_bytes: 0,
-                media_done: 1,
-                media_bytes: 80 * 1024,
-                media_secs: 4.0,
-            },
-        )
-        .unwrap();
-
-        // Single-stream paused video (no `.sdm-` track files, fallback to `dest`).
-        let dest3 = dir.join("single.mp4");
-        std::fs::File::create(with_suffix(&dest3, ".part")).unwrap().set_len(200 * 1024).unwrap();
-        std::fs::write(
-            with_suffix(&dest3, ".part.json"),
-            r#"{"url":"https://example.com/single.mp4","total":204800,"segments":[[102400,204800]]}"#,
-        )
-        .unwrap();
-
-        let index = DirTrackIndex::scan(dir);
-        for dest in [&dest1, &dest2, &dest3] {
-            let direct: Vec<_> = discover_paused_tracks(dest)
-                .into_iter()
-                .map(|(v, p, e, r)| (v, p, e, r.verified_bytes(), r.contiguous_prefix()))
-                .collect();
-            let indexed: Vec<_> = discover_paused_tracks_indexed(dest, &index)
-                .into_iter()
-                .map(|(v, p, e, r)| (v, p, e, r.verified_bytes(), r.contiguous_prefix()))
-                .collect();
-            assert_eq!(indexed, direct, "indexed discovery must match unindexed for {}", dest.display());
-            assert!(!indexed.is_empty());
-        }
-    }
-
-    #[test]
     fn multi_track_saved_progress_aggregates_owned_tracks_and_enforces_ownership() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
@@ -16852,51 +16357,40 @@ esac
         .unwrap();
         let owned1 = vec!["video1.mp4.sdm-v.312.mp4".into(), "video1.mp4.sdm-a.234.m4a".into()];
         assert_eq!(
-            saved_multi_track_progress_indexed(&dest1, TrackOwnership::Explicit(&owned1), Some(url_a), None),
+            saved_multi_track_progress(&dest1, &owned1, Some(url_a)),
             Some((128 * 1024, Some(640 * 1024)))
         );
 
         // Ownership protection: contradictory video ID must return None for BOTH progress AND paused preview discovery!
         assert_eq!(
-            saved_multi_track_progress_indexed(&dest1, TrackOwnership::Explicit(&owned1), Some(url_b), None),
+            saved_multi_track_progress(&dest1, &owned1, Some(url_b)),
             None,
             "contradictory video ID must never aggregate another download's tracks"
         );
         assert!(
-            discover_owned_paused_tracks_indexed(&dest1, TrackOwnership::Explicit(&owned1), Some(url_b), None).is_empty(),
+            discover_owned_paused_tracks(&dest1, &owned1, Some(url_b)).is_empty(),
             "contradictory video ID must never expose foreign tracks to preview"
         );
-        assert!(
-            discover_owned_paused_tracks_indexed(&dest1, TrackOwnership::Legacy, Some(url_b), None).is_empty(),
-            "legacy preview discovery must also reject contradictory video ID"
-        );
 
-        // Explicitly empty/invalid ownership (`TrackOwnership::Explicit(&[])`) must NEVER fall back to legacy discovery!
+        // Empty ownership (`&[]`) must NEVER scan the directory for unrecorded tracks!
         assert_eq!(
-            saved_multi_track_progress_indexed(&dest1, TrackOwnership::Explicit(&[]), Some(url_a), None),
+            saved_multi_track_progress(&dest1, &[], Some(url_a)),
             None,
-            "invalid explicit temp_tracks must not fall back to legacy directory discovery"
+            "empty temp_tracks must not scan directory for unrecorded tracks"
         );
         assert!(
-            discover_owned_paused_tracks_indexed(&dest1, TrackOwnership::Explicit(&[]), Some(url_a), None).is_empty(),
-            "invalid explicit temp_tracks must not fall back to legacy preview discovery"
+            discover_owned_paused_tracks(&dest1, &[], Some(url_a)).is_empty(),
+            "empty temp_tracks must not expose unrecorded tracks to preview"
         );
 
         // Ownership protection: actively locked track must be skipped (and combined total marked incomplete).
         let lock = engine::ActiveLock::try_acquire_path(&v1).unwrap().unwrap();
         assert_eq!(
-            saved_multi_track_progress_indexed(&dest1, TrackOwnership::Explicit(&owned1), Some(url_a), None),
+            saved_multi_track_progress(&dest1, &owned1, Some(url_a)),
             Some((64 * 1024, None)),
             "actively locked track must be skipped and total left None"
         );
         drop(lock);
-
-        // Legacy discovery (absent temp_tracks) via DirTrackIndex must recover the exact same 128 KiB / 640 KiB.
-        let idx = DirTrackIndex::scan(dir);
-        assert_eq!(
-            saved_multi_track_progress_indexed(&dest1, TrackOwnership::Legacy, Some(url_a), Some(&idx)),
-            Some((128 * 1024, Some(640 * 1024)))
-        );
 
         // Case 2: Completed temp audio track (128 KiB) + paused HLS video track (32 KiB written + 32 KiB pending, est 512 KiB).
         let dest2 = dir.join("video2.mp4");
@@ -16921,7 +16415,7 @@ esac
         write_synthetic_hls_pending(&with_suffix(&v2, ".hls.pending"), 1, 32 * 1024);
         let owned2 = vec!["video2.mp4.sdm-v.312.mp4".into(), "video2.mp4.sdm-a.234.m4a".into()];
         assert_eq!(
-            saved_multi_track_progress_indexed(&dest2, TrackOwnership::Explicit(&owned2), Some(url_a), None),
+            saved_multi_track_progress(&dest2, &owned2, Some(url_a)),
             Some((192 * 1024, Some(640 * 1024)))
         );
 
@@ -16938,7 +16432,7 @@ esac
             "truncated HLS .part must not report playable ranges"
         );
         assert_eq!(
-            saved_multi_track_progress_indexed(&dest2, TrackOwnership::Explicit(&owned2), Some(url_a), None),
+            saved_multi_track_progress(&dest2, &owned2, Some(url_a)),
             Some((128 * 1024, None)),
             "truncated HLS video track must contribute 0 and leave combined total unreliable"
         );
@@ -16961,7 +16455,7 @@ esac
         )
         .unwrap();
         assert_eq!(
-            saved_multi_track_progress_indexed(&dest2, TrackOwnership::Explicit(&owned2), Some(url_a), None),
+            saved_multi_track_progress(&dest2, &owned2, Some(url_a)),
             Some((192 * 1024, None)),
             "unreliable HLS total must return None so caller preserves existing total"
         );
