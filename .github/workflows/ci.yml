@@ -4,7 +4,10 @@ name: ci
 on:
   push:
     branches: [main]
+    paths-ignore: ['README.md', 'assets/preview-*.png']
   pull_request:
+  # Manual dispatch and pushes marked [ci benchmark] build and test ZIPs without publishing.
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -16,9 +19,10 @@ env:
 
 jobs:
   version:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     outputs:
+      dry_run: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[ci benchmark]') }}
       tag: ${{ steps.check.outputs.tag }}
       release: ${{ steps.check.outputs.release }}
     steps:
@@ -27,6 +31,7 @@ jobs:
           sparse-checkout: Cargo.toml
           sparse-checkout-cone-mode: false
       - id: check
+        if: github.event_name == 'push' && !contains(github.event.head_commit.message, '[ci benchmark]')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -55,7 +60,10 @@ jobs:
           key: test
       - name: Linux system libraries
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig1-dev fonts-dejavu-core xvfb
+        run: |
+          if ! pkg-config --exists fontconfig || ! fc-match 'DejaVu Sans' | grep -q DejaVu; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig1-dev fonts-dejavu-core
+          fi
       - uses: actions/setup-node@v7
         if: runner.os == 'Linux'
         with: { node-version: 22 }
@@ -65,10 +73,10 @@ jobs:
       - name: Rust tests
         run: cargo test --workspace --locked
 
-  # Runs in parallel with `test`, and only when there is a release to publish.
+  # Runs in parallel with tests. Manual builds are dry runs.
   build:
     needs: version
-    if: needs.version.outputs.release == 'true'
+    if: needs.version.outputs.release == 'true' || needs.version.outputs.dry_run == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -80,17 +88,38 @@ jobs:
             target: windows-x86_64
             triple: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
+    env:
+      # Optimize each crate in parallel, so cached dependencies don't need
+      # whole-program LLVM optimization again at every release.
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@master
+        id: rust
         with:
+          toolchain: nightly-2027-01-01
           components: rust-src
-      - uses: Swatinem/rust-cache@v2
+      # Cargo metadata doesn't list build-std crates. Cache their outputs too,
+      # keeping the key stable across version-only changes to workspace crates.
+      - id: deps
+        shell: bash
+        run: |
+          hash=$(tr -d '\r' < Cargo.lock | sed '/^name = "\(engine\|sdm-app\|testkit\)"$/{n;d;}' | sha256sum)
+          echo "hash=${hash%% *}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        id: cache
         with:
-          key: build-min
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target/release
+            target/${{ matrix.triple }}/release
+          key: release-v1-${{ matrix.triple }}-${{ steps.rust.outputs.cachekey }}-${{ steps.deps.outputs.hash }}
+          restore-keys: release-v1-${{ matrix.triple }}-${{ steps.rust.outputs.cachekey }}-
       - name: Linux system libraries
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig1-dev
+        run: pkg-config --exists fontconfig || (sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig1-dev)
       - name: Release build
         shell: bash
         run: |
@@ -129,7 +158,7 @@ jobs:
           fi
           RUSTC_WRAPPER="${GITHUB_WORKSPACE}/target/rustc_wrap$ext" \
           RUSTFLAGS="-Zunstable-options -Cpanic=immediate-abort -Zlocation-detail=none -Zfmt-debug=none $extra" \
-            cargo build --release -p sdm-app --locked \
+            cargo build --release -p sdm-app --locked --timings -Z checksum-freshness \
               --target "${{ matrix.triple }}" \
               -Z build-std=std,panic_abort \
               -Z build-std-features=optimize_for_size
@@ -140,6 +169,10 @@ jobs:
           fi
           cp "$bin" "dist/sdm-${{ matrix.target }}$ext"
           ls -lh "dist/sdm-${{ matrix.target }}$ext"
+      - name: Keep only dependencies in the release cache
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: cargo clean --release --target "${{ matrix.triple }}" -p sdm-app -p engine
       - name: Test Quick Install with Windows PowerShell
         if: runner.os == 'Windows'
         shell: powershell
@@ -201,7 +234,7 @@ jobs:
           path: dist/*
 
   release:
-    if: needs.version.outputs.release == 'true'
+    if: needs.version.outputs.release == 'true' || needs.version.outputs.dry_run == 'true'
     needs: [version, test, build]
     runs-on: ubuntu-latest
     permissions:
@@ -222,12 +255,14 @@ jobs:
           cd release
           sha256sum sdm-* > SHA256SUMS
           sha256sum --check SHA256SUMS
+          wc -c *.zip
       - name: Test Quick Install with the Linux release ZIP
         run: |
           export HOME="$RUNNER_TEMP/sdm-home" SDM_NO_OPEN=1
           sed "s|^base=.*|base=file://$PWD/release|" scripts/install.sh | sh
           cmp "$HOME/.local/bin/sdm" dist/sdm-linux-x86_64
       - name: Publish GitHub Release
+        if: github.event_name == 'push' && needs.version.outputs.release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.version.outputs.tag }}
