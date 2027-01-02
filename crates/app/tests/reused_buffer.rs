@@ -113,4 +113,42 @@ fn header_title_and_sidebar_badges_repaint_under_reused_buffer() {
         header_videos, header_compressed,
         "HeaderBar title stayed stale at 'Videos' after TextLayoutCache::sweep()"
     );
+
+    // 3) Windows custom-frame caption buttons render cleanly and Escape closes
+    // modal dialogs (even immediately after Ctrl+N while the open animation starts).
+    ui.set_show_min_max(true);
+    ui.set_squared(false);
+    render_into(&win, &mut buf, w);
+
+    let send_key = |win: &MinimalSoftwareWindow, text: slint::SharedString| {
+        win.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        win.dispatch_event(WindowEvent::KeyReleased { text });
+    };
+
+    // Open AddDialog via Ctrl+N (sets dialog_open = true while p is still 0.0).
+    let ctrl: slint::SharedString = slint::platform::Key::Control.into();
+    win.dispatch_event(WindowEvent::KeyPressed { text: ctrl.clone() });
+    send_key(&win, "n".into());
+    win.dispatch_event(WindowEvent::KeyReleased { text: ctrl.clone() });
+    assert!(ui.get_dialog_open(), "Ctrl+N should open New Download dialog");
+    render_into(&win, &mut buf, w);
+
+    // Pressing Escape must close AddDialog immediately and restore focus to MainWindow.
+    let esc: slint::SharedString = slint::platform::Key::Escape.into();
+    send_key(&win, esc.clone());
+    assert!(!ui.get_dialog_open(), "Escape should close New Download dialog");
+
+    // Verify MainWindow regained focus so Ctrl+N works again without clicking.
+    win.dispatch_event(WindowEvent::KeyPressed { text: ctrl.clone() });
+    send_key(&win, "n".into());
+    win.dispatch_event(WindowEvent::KeyReleased { text: ctrl });
+    assert!(ui.get_dialog_open(), "Ctrl+N should work again after closing dialog with Escape");
+    send_key(&win, esc.clone());
+    assert!(!ui.get_dialog_open(), "Escape should close New Download dialog on second open");
+
+    // Non-entry modal dialog (DeleteDialog) should also close on Escape.
+    ui.set_delete_dialog_open(true);
+    render_into(&win, &mut buf, w);
+    send_key(&win, esc);
+    assert!(!ui.get_delete_dialog_open(), "Escape should close DeleteDialog");
 }

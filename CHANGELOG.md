@@ -1,5 +1,11 @@
 # Changelog
 
+## v4.0.1
+
+- **Windows 10/11 custom-frame click alignment**: Default Windows custom-frame mode to Slint's CPU software renderer (while still honoring explicit `SLINT_BACKEND` and `SDM_SYSTEM_TITLEBAR` overrides), eliminating the Windows 10 OpenGL/WGL `(8 px, 31 px)` non-client presentation offset on Intel and other WGL drivers without increasing binary size.
+- **Windows custom header window controls**: Added matching Minimize and Maximize/Restore buttons (with tooltips) alongside Close in both the main window and standalone Video Download Options window on Windows, with centered dialog header titles, double-click-to-maximize, and deferred maximized/squared corner & resize-grip synchronization.
+- **Reliable `Esc` dismissal for modal dialogs**: Fixed an animation-frame visibility race (`visible: root.open || root.p > 0.001`) that prevented `AddDialog` and other modal overlays from receiving keyboard focus on open, and restored main-window keyboard focus on close so `Ctrl+N` / `Esc` work consistently.
+
 ## v4.0.0
 
 - **Breaking — Removed pre-4.0 legacy compatibility**:

@@ -227,6 +227,16 @@ fn run_gui(url: Option<String>, background: bool) -> Result<(), Box<dyn std::err
     }
 
     let selector = slint::BackendSelector::new();
+    #[cfg(windows)]
+    let selector = if std::env::var_os("SDM_SYSTEM_TITLEBAR").is_none()
+        && std::env::var_os("SLINT_BACKEND").is_none_or(|backend| backend.is_empty())
+    {
+        // The Windows OpenGL renderer can draw the custom frame offset from
+        // Slint's pointer targets. The software renderer keeps them aligned.
+        selector.renderer_name("software".into())
+    } else {
+        selector
+    };
     #[cfg(target_os = "linux")]
     let x11 = use_x11();
     #[cfg(target_os = "linux")]

@@ -1,7 +1,7 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { DownloadItem, GroupedSection, Status, FileKind, UpdateState, ExtState, ResizeDir, VideoQualityOption, VideoAudioItem, VideoSubtitleItem, PlaylistVideoItem, ToolItem, ToolState } from "types.slint";
-import { IconButton, Icons, Button, Entry, Card, ClippedCard, SidebarItem, MenuItem, MenuButton, TipState, Glyph, VectorIcon, PixelGrid } from "components.slint";
+import { IconButton, Icons, Button, Entry, Card, ClippedCard, SidebarItem, MenuItem, MenuButton, TipState, Glyph, VectorIcon, PixelGrid, WindowButtons } from "components.slint";
 import { DownloadRow } from "row.slint";
 import { AddDialog, VideoDialog, VideoDialogPanel, ToolsSetupDialog, UninstallDialog, DeleteDialog, ClearAllDialog, UpdatedDialog, Toast } from "overlays.slint";
 import { PreferencesPage, ExtensionPage } from "pages.slint";
@@ -13,8 +13,11 @@ component HeaderBar inherits Rectangle {
     in property <string> title;
     /// Show a close button at the end (only with SDM's own window frame).
     in property <bool> closable;
+    in property <bool> show-min-max;
+    in property <bool> maximized;
     callback drag();
     callback toggle-max();
+    callback minimize();
     callback close();
     in property <bool> show-divider: true;
     height: 56px;
@@ -40,7 +43,13 @@ component HeaderBar inherits Rectangle {
         @children
         if root.closable : VerticalLayout {
             alignment: center;
-            IconButton { icon: Glyph.x; clicked => { root.close(); } }
+            WindowButtons {
+                show-min-max: root.show-min-max;
+                maximized: root.maximized;
+                minimize => { root.minimize(); }
+                toggle-maximize => { root.toggle-max(); }
+                close => { root.close(); }
+            }
         }
     }
     if root.show-divider : Rectangle { y: parent.height - 1px; height: 1px; background: Theme.border; }
@@ -155,6 +164,7 @@ export component MainWindow inherits Window {
     // 0 all, 1 videos, 2 audio, 3 compressed, 4 documents, 5 images, 6 programs, 7 other, 8 preferences, 9 browser extension
     in-out property <int> page: 0;
     in-out property <bool> custom-frame: true;
+    in property <bool> show-min-max;
     in property <bool> squared: false;
     in property <string> version: "";
     in property <string> update-status: "";
@@ -218,6 +228,7 @@ export component MainWindow inherits Window {
     callback begin-drag();
     callback begin-resize(ResizeDir);
     callback toggle-maximize();
+    callback minimize-window();
     callback close-window();
     callback frame-changed();
     callback check-update();
@@ -236,6 +247,13 @@ export component MainWindow inherits Window {
     changed speed-limit => { root.settings-changed(); root.limits-changed(); }
     changed page => { root.page-changed(root.page); }
     changed link-text => { root.link-edited(root.link-text); }
+    changed dialog-open => { if (!root.dialog-open) { fs.focus(); } }
+    changed video-dialog-open => { if (!root.video-dialog-open) { fs.focus(); } }
+    changed tools-dialog-open => { if (!root.tools-dialog-open) { fs.focus(); } }
+    changed uninstall-dialog-open => { if (!root.uninstall-dialog-open) { fs.focus(); } }
+    changed delete-dialog-open => { if (!root.delete-dialog-open) { fs.focus(); } }
+    changed clear-all-dialog-open => { if (!root.clear-all-dialog-open) { fs.focus(); } }
+    changed update-dialog-open => { if (!root.update-dialog-open) { fs.focus(); } }
     changed width => { root.frame-changed(); }
     changed height => { root.frame-changed(); }
 
@@ -406,6 +424,9 @@ export component MainWindow inherits Window {
                         HeaderBar {
                             title: root.titles[root.page];
                             closable: root.custom-frame;
+                            show-min-max: root.show-min-max;
+                            maximized: root.squared;
+                            minimize => { root.minimize-window(); }
                             show-divider: false;
                             drag => { root.begin-drag(); }
                             toggle-max => { root.toggle-maximize(); }
@@ -625,6 +646,9 @@ export component MainWindow inherits Window {
                         HeaderBar {
                             title: "Preferences";
                             closable: root.custom-frame;
+                            show-min-max: root.show-min-max;
+                            maximized: root.squared;
+                            minimize => { root.minimize-window(); }
                             drag => { root.begin-drag(); }
                             toggle-max => { root.toggle-maximize(); }
                             close => { root.close-window(); }
@@ -668,6 +692,9 @@ export component MainWindow inherits Window {
                         HeaderBar {
                             title: "Browser Extension";
                             closable: root.custom-frame;
+                            show-min-max: root.show-min-max;
+                            maximized: root.squared;
+                            minimize => { root.minimize-window(); }
                             drag => { root.begin-drag(); }
                             toggle-max => { root.toggle-maximize(); }
                             close => { root.close-window(); }
@@ -867,6 +894,8 @@ export component VideoDialogWindow inherits Window {
     default-font-size: 14px;
 
     in-out property <bool> custom-frame: true;
+    in property <bool> show-min-max;
+    in property <bool> squared;
     in-out property <string> video-dialog-url;
     in property <bool> video-dialog-loading: false;
     in property <string> video-dialog-status;
@@ -915,20 +944,31 @@ export component VideoDialogWindow inherits Window {
     callback cancel-video-dialog();
     callback begin-drag();
     callback begin-resize(ResizeDir);
+    callback minimize-window();
+    callback toggle-maximize();
+    callback frame-changed();
+
+    changed width => { root.frame-changed(); }
+    changed height => { root.frame-changed(); }
+    init => { panel.focus-panel(); }
 
     Rectangle {
         width: root.width;
         height: root.height;
         background: Theme.window;
-        border-radius: root.custom-frame ? 16px : 0px;
-        border-width: root.custom-frame ? 1px : 0px;
+        border-radius: root.custom-frame && !root.squared ? 16px : 0px;
+        border-width: root.custom-frame && !root.squared ? 1px : 0px;
         border-color: Theme.border;
         clip: true;
 
-        VideoDialogPanel {
+        panel := VideoDialogPanel {
             width: 100%;
             height: 100%;
             background: transparent;
+            show-min-max: root.custom-frame && root.show-min-max;
+            maximized: root.squared;
+            minimize => { root.minimize-window(); }
+            toggle-maximize => { root.toggle-maximize(); }
             url <=> root.video-dialog-url;
             loading: root.video-dialog-loading;
             status-text: root.video-dialog-status;
@@ -977,7 +1017,7 @@ export component VideoDialogWindow inherits Window {
             begin-drag => { root.begin-drag(); }
         }
 
-        if root.custom-frame : Rectangle {
+        if root.custom-frame && !root.squared : Rectangle {
             Grip { x: 18px; y: 0px; width: parent.width - 36px; height: 8px; mouse-cursor: ns-resize; dir: ResizeDir.n; resize(d) => { root.begin-resize(d); } }
             Grip { x: 18px; y: parent.height - 8px; width: parent.width - 36px; height: 8px; mouse-cursor: ns-resize; dir: ResizeDir.s; resize(d) => { root.begin-resize(d); } }
             Grip { x: 0px; y: 18px; width: 8px; height: parent.height - 36px; mouse-cursor: ew-resize; dir: ResizeDir.w; resize(d) => { root.begin-resize(d); } }

@@ -17,7 +17,9 @@ export enum Glyph {
     image,
     inbox,
     link,
+    maximize,
     menu,
+    minimize,
     more,
     music,
     package,
@@ -26,6 +28,7 @@ export enum Glyph {
     play,
     plus,
     puzzle,
+    restore,
     retry,
     settings,
     trash,
@@ -43,6 +46,21 @@ export component VectorIcon inherits Rectangle {
     horizontal-stretch: 0;
     vertical-stretch: 0;
     background: transparent;
+
+    if root.glyph == Glyph.minimize || root.glyph == Glyph.maximize || root.glyph == Glyph.restore : Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: root.size * root.stroke-ratio;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        commands: root.glyph == Glyph.minimize ? "M5 17h14"
+            : root.glyph == Glyph.maximize ? "M5 5h14v14H5Z"
+            : "M5 9h10v10H5Z M9 9V5h10v10h-4";
+    }
 
     if root.glyph == Glyph.activity : Path {
         width: parent.width;

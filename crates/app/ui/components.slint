@@ -145,6 +145,29 @@ export component IconButton inherits Rectangle {
     }
 }
 
+/// Caption buttons shared by SDM's custom desktop window headers.
+export component WindowButtons inherits HorizontalLayout {
+    in property <bool> show-min-max;
+    in property <bool> maximized;
+    callback minimize();
+    callback toggle-maximize();
+    callback close();
+
+    spacing: 4px;
+    horizontal-stretch: 0;
+    if root.show-min-max : IconButton {
+        icon: Glyph.minimize;
+        tip: "Minimize";
+        clicked => { root.minimize(); }
+    }
+    if root.show-min-max : IconButton {
+        icon: root.maximized ? Glyph.restore : Glyph.maximize;
+        tip: root.maximized ? "Restore" : "Maximize";
+        clicked => { root.toggle-maximize(); }
+    }
+    IconButton { icon: Glyph.x; tip: "Close"; clicked => { root.close(); } }
+}
+
 /// Default / suggested (blue) / destructive (red) button.
 export component Button inherits Rectangle {
     in property <string> text;

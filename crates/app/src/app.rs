@@ -4736,6 +4736,52 @@ impl Ctl {
         let vw = VideoDialogWindow::new().ok()?;
         vw.window().set_size(slint::LogicalSize::new(760.0, 630.0));
         vw.set_custom_frame(std::env::var_os("SDM_SYSTEM_TITLEBAR").is_none());
+        vw.set_show_min_max(cfg!(windows));
+        let sync_squared = {
+            let weak = vw.as_weak();
+            move || {
+                if let Some(vw) = weak.upgrade() {
+                    let squared = vw
+                        .window()
+                        .with_winit_window(|win| win.is_maximized() || win.fullscreen().is_some())
+                        .unwrap_or(false);
+                    if vw.get_squared() != squared {
+                        vw.set_squared(squared);
+                    }
+                }
+            }
+        };
+        let sync_squared_later = {
+            let sync = sync_squared.clone();
+            let t_fast = Rc::new(Timer::default());
+            let t_slow = Rc::new(Timer::default());
+            move || {
+                sync();
+                let s1 = sync.clone();
+                t_fast.start(TimerMode::SingleShot, Duration::from_millis(80), move || s1());
+                let s2 = sync.clone();
+                t_slow.start(TimerMode::SingleShot, Duration::from_millis(240), move || s2());
+            }
+        };
+        {
+            let weak = vw.as_weak();
+            vw.on_minimize_window(move || {
+                if let Some(vw) = weak.upgrade() {
+                    vw.window().set_minimized(true);
+                }
+            });
+        }
+        {
+            let weak = vw.as_weak();
+            let later = sync_squared_later.clone();
+            vw.on_toggle_maximize(move || {
+                if let Some(vw) = weak.upgrade() {
+                    vw.window().with_winit_window(|win| win.set_maximized(!win.is_maximized()));
+                }
+                later();
+            });
+        }
+        vw.on_frame_changed(sync_squared_later);
         if let Some(ui) = self.ui.upgrade() {
             vw.set_cookie_browsers(ui.get_cookie_browsers());
         }
@@ -7359,6 +7405,7 @@ impl App {
         ui.set_notifications(s.notifications);
         ui.set_background_mode(s.keep_running);
         ui.set_custom_frame(std::env::var_os("SDM_SYSTEM_TITLEBAR").is_none());
+        ui.set_show_min_max(cfg!(windows));
         ui.set_version(ipc::VERSION.into());
         let main_logical = if s.window_width >= 760 && s.window_height >= 560 {
             ui.window().set_size(slint::LogicalSize::new(s.window_width as f32, s.window_height as f32));
@@ -7661,6 +7708,14 @@ impl App {
                     ui.window().with_winit_window(|win| win.set_maximized(!win.is_maximized()));
                 }
                 later();
+            }
+        });
+        ui.on_minimize_window({
+            let w = ui.as_weak();
+            move || {
+                if let Some(ui) = w.upgrade() {
+                    ui.window().set_minimized(true);
+                }
             }
         });
         ui.on_begin_resize({
