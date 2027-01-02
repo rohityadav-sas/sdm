@@ -102,6 +102,12 @@ jobs:
       - id: deps
         shell: bash
         run: |
+          # rustup installs identical rust-src files with fresh timestamps on
+          # each runner. build-std checks mtimes even with checksum-freshness.
+          # Only normalize this compiler's sources, keyed by rustc below.
+          sysroot=$(rustc --print sysroot)
+          if [ "$RUNNER_OS" = Windows ]; then sysroot=$(cygpath -u "$sysroot"); fi
+          find "$sysroot/lib/rustlib/src/rust/library" -type f -exec touch -t 200001010000 {} +
           hash=$(tr -d '\r' < Cargo.lock | sed '/^name = "\(engine\|sdm-app\|testkit\)"$/{n;d;}' | sha256sum)
           echo "hash=${hash%% *}" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v6
