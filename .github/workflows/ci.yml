@@ -88,11 +88,8 @@ jobs:
             target: windows-x86_64
             triple: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
-    env:
-      # Optimize each crate in parallel, so cached dependencies don't need
-      # whole-program LLVM optimization again at every release.
-      CARGO_PROFILE_RELEASE_LTO: "false"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+    # Preserve Cargo.toml's release profile (full LTO, one codegen unit).
+    # Accelerate dependency reuse without changing the optimized executable.
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
@@ -158,7 +155,7 @@ jobs:
           fi
           RUSTC_WRAPPER="${GITHUB_WORKSPACE}/target/rustc_wrap$ext" \
           RUSTFLAGS="-Zunstable-options -Cpanic=immediate-abort -Zlocation-detail=none -Zfmt-debug=none $extra" \
-            cargo build --release -p sdm-app --locked --timings -Z checksum-freshness \
+            cargo build --release -p sdm-app --locked -Z checksum-freshness \
               --target "${{ matrix.triple }}" \
               -Z build-std=std,panic_abort \
               -Z build-std-features=optimize_for_size
@@ -168,7 +165,8 @@ jobs:
             strip --strip-all -R .comment -R .gnu.build.attributes -R .annobin.notes "$bin"
           fi
           cp "$bin" "dist/sdm-${{ matrix.target }}$ext"
-          ls -lh "dist/sdm-${{ matrix.target }}$ext"
+          wc -c "dist/sdm-${{ matrix.target }}$ext"
+          sha256sum "dist/sdm-${{ matrix.target }}$ext"
       - name: Keep only dependencies in the release cache
         if: steps.cache.outputs.cache-hit != 'true'
         shell: bash
